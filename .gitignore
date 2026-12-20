@@ -26,6 +26,12 @@ out/
 models/
 packs/
 
+# ── Golden-trace capture kit (phase 2) — venv + capture outputs ─
+# The kit (run.sh/capture.py/README) is local tooling; only the finished
+# trace artifact gets committed (into tests/golden/ or docs/, decided at
+# check-in time — see golden/README.md).
+golden/
+
 # ── Python glue (python/: calibration + import only) ──────────
 __pycache__/
 *.py[cod]
