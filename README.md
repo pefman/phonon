@@ -1,33 +1,73 @@
+<p align="center">
+  <img src="docs/assets/banner.jpg" alt="phonon" width="920">
+</p>
+
+<p align="center">
+  <a href="https://github.com/pefman/phonon/actions/workflows/ci.yml"><img src="https://github.com/pefman/phonon/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  &nbsp;
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1f6feb" alt="MIT license"></a>
+  &nbsp;
+  <a href="docs/spec/pp1.md"><img src="https://img.shields.io/badge/format-PhononPack%20PP1-0b3d91" alt="PhononPack PP1"></a>
+</p>
+
 # phonon
 
-> A lightning-fast, MoE-only Rust LLM engine for Blackwell GPUs (sm_120 / RTX 50-series) that reads its own open model format — **PhononPack (PP1)** — with ironclad test-and-measure discipline.
+A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-written CUDA on the hot path and its own open weight format, [PhononPack (PP1)](docs/spec/pp1.md).
 
-**Status:** pre-alpha. Design settled — see [PLAN.md](PLAN.md). Phase 0 done (2026-12-20): workspace skeleton, hello sm_120 kernel launched on the RTX 5080, CI skeleton, benchmark stub ([docs/benchmarks/](docs/benchmarks/)). First release with tokens is v0.2.0 (bare greedy CLI).
+**Pre-alpha.** [v0.1.0](docs/benchmarks/v0.1.0-ca0c9b1.md) is a verified pack on disk. `ph` converts, inspects, and verifies it. The first tokens are v0.2.0. There is no chat server yet, and no speed number to quote.
 
-*Not related to other "phonon" projects (fermionresearch/phonon speech recognition, gradium Phonon TTS). Different niche: text-MoE inference on NVIDIA Blackwell.*
+## What you can run
 
-## Why phonon
+Linux. Rust. The converter is host-only. GPU tests need CUDA and an sm_120 card (RTX 50-series).
 
-- **MoE-only.** Built for mixture-of-experts models (Qwen4-35B-A3B class) on a single consumer GPU. Dense *models* are not a target — dense *kernels* (attention, embeddings, router) still are.
-- **Blackwell-first.** Hand-written CUDA hot-path kernels: grouped GEMM, NVFP4 MMA/dequant, attention, gather/scatter. cuBLAS is a correctness reference only, never the hot path.
-- **Honest speed.** Every version ships a reproducible benchmark log ([docs/benchmarks/](docs/benchmarks/)); every optimization ships an OPT note with its measured delta ([docs/notes/](docs/notes/)). The answer to the community's "684 tok/s is a trap" culture war.
-- **Open format.** [PhononPack (PP1)](docs/spec/pp1.md): sectioned, dual-hash verified, expert-aware, open codec registry — NVFP4 on Blackwell, MXFP4 elsewhere, GGUF K/IQ byte-mirror import.
+```bash
+cargo build -p phonon-tool --release
+./target/release/ph convert <source-dir> out.pp1
+./target/release/ph inspect out.pp1
+./target/release/ph verify out.pp1 --sample 8
+```
 
-## Canonical target
+The v1 checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (Apache 2.0). Weights are not in this repository. A full conversion of that checkpoint finished in 89 s and wrote a 42.83 GiB pack (`docs/benchmarks/v0.1.0-ca0c9b1.md`). Two runs were byte-identical.
 
-`nvidia/Qwen4-35B-A3B-NVFP4` (Apache 2.0) — 40 layers (30 Gated DeltaNet + 10 Qwen Sparse Attention), 256 experts top-8, NVFP4 W4A4 experts, FP8 PLE table, NVFP4 KV on the QSA layers. Golden-output reference: a frozen vLLM / SGLang trace of that checkpoint, same prompts, same seed policy.
+## Design
+
+- **MoE models only.** Dense kernels stay (attention, embeddings, the router, shared experts). Dense models are not a target.
+- **Blackwell first.** Hot-path kernels are hand-written CUDA for sm_120. cuBLAS is a correctness reference, never the hot path.
+- **Measured speed.** Each version appends a benchmark log under [docs/benchmarks/](docs/benchmarks/). Each optimization ships with the delta it actually measured. Nothing is fast until that file says so.
+- **One open format at runtime.** The engine reads PhononPack only. Safetensors is an import source. There is no GGUF runtime in v1. The spec is [docs/spec/pp1.md](docs/spec/pp1.md) (CC-BY-4.0): sectioned, dual-hash (BLAKE3 and SHA-256), expert-aware.
+
+Text only, one GPU, Linux only. A version ships when its exit gate passes. There is no calendar. The full record is [PLAN.md](PLAN.md).
+
+## The checkpoint
+
+40 layers (30 Gated DeltaNet, 10 Qwen Sparse Attention), 256 experts top-8, NVFP4 W4A4 experts, an FP8 n-gram table, NVFP4 KV on the ten attention layers. Correctness for tokens will be a frozen vLLM trace of this checkpoint, already checked in under [tests/golden/](tests/golden/README.md).
 
 ## Hardware
 
-- Support floor: 12 GB VRAM / 16 GB RAM — runs, degraded speed.
-- Sweet spot: 16 GB+ VRAM / 32 GB+ RAM (RTX 5070 Ti / 5080 class).
-- Linux-only. Dev and test on a Linux machine (RTX 5080, 64 GB RAM class). Single GPU.
-
-## License
-
-- Code (engine + tooling): **MIT** — see [LICENSE](LICENSE).
-- Docs and the PP1 spec: **CC-BY-4.0** — [docs/spec/pp1.md](docs/spec/pp1.md), license file at [docs/spec/LICENSE](docs/spec/LICENSE).
+| Machine | What v1 promises |
+|---|---|
+| Under 12 GB VRAM | Out of scope. A smaller pack is a later, demand-driven option. |
+| 12 GB VRAM, 16 GB RAM | Support floor. It runs, slower. |
+| 16 GB VRAM, 32 GB RAM | The mainstream case (RTX 5070 Ti / 5080 class). |
+| 16 GB VRAM, 64 GB RAM | Experts and the n-gram table fit in host RAM. This is the dev and test machine (RTX 5080). |
 
 ## Roadmap
 
-No calendar deadlines. Phases and versions gated by quality exit gates — see [PLAN.md](PLAN.md) §7.
+| Version | Exit gate |
+|---|---|
+| **v0.1.0** | Pack on disk. Done. |
+| v0.2.0 | Greedy tokens on one Blackwell GPU, matched to the frozen trace. Allowed to be slow. |
+| v0.3.0 | Hand-written NVFP4 grouped GEMM, same numerics, with a measured delta. |
+| v0.4.0 | Memory tiering so smaller machines run. |
+| v0.5.0 | OpenAI-compatible chat completions, 128K context. |
+| v1.0.0 | Anthropic-compatible messages and an MCP server. |
+
+Later, and only if someone needs them: speculative decoding, a slim pack, the vision tower, multi-GPU.
+
+## License
+
+Engine and tooling are [MIT](LICENSE). Docs and the PP1 spec are [CC-BY-4.0](docs/spec/LICENSE).
+
+---
+
+*Not the speech projects that share this name. phonon is text mixture-of-experts inference on NVIDIA Blackwell.*
