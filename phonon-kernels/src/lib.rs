@@ -102,6 +102,18 @@ mod cuda {
         fn phonon_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         fn phonon_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         fn phonon_cuda_sync() -> i32;
+        fn phonon_w4a4_expert_host(
+            act_codes: *const u8,
+            act_scales: *const u8,
+            w_codes: *const u8,
+            w_codes_len: usize,
+            w_scales_tiled: *const u8,
+            w_scales_len: usize,
+            out: *mut f32,
+            n: i32,
+            k16: i32,
+            alpha: f32,
+        ) -> i32;
     }
 
     fn check(code: i32) -> Result<(), CudaError> {
@@ -169,6 +181,38 @@ mod cuda {
         let n = i32::try_from(buf.len()).map_err(|_| CudaError(1))?;
         check(unsafe { phonon_hello_inplace(buf.as_mut_ptr(), n) })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4a4_expert_host(
+        act_codes: &[u8],
+        act_scales: &[u8],
+        w_codes: &[u8],
+        w_scales_tiled: &[u8],
+        out: &mut [f32],
+        n: usize,
+        k16: usize,
+        alpha: f32,
+    ) -> Result<(), CudaError> {
+        if act_codes.len() < k16 * 8 || act_scales.len() < k16 || out.len() < n {
+            return Err(CudaError(1));
+        }
+        let n_i = i32::try_from(n).map_err(|_| CudaError(1))?;
+        let k16_i = i32::try_from(k16).map_err(|_| CudaError(1))?;
+        check(unsafe {
+            phonon_w4a4_expert_host(
+                act_codes.as_ptr(),
+                act_scales.as_ptr(),
+                w_codes.as_ptr(),
+                w_codes.len(),
+                w_scales_tiled.as_ptr(),
+                w_scales_tiled.len(),
+                out.as_mut_ptr(),
+                n_i,
+                k16_i,
+                alpha,
+            )
+        })
+    }
 }
 
 #[cfg(phonon_no_cuda)]
@@ -206,10 +250,25 @@ mod cuda {
     pub fn hello_inplace(_buf: &mut [f32]) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4a4_expert_host(
+        _act_codes: &[u8],
+        _act_scales: &[u8],
+        _w_codes: &[u8],
+        _w_scales_tiled: &[u8],
+        _out: &mut [f32],
+        _n: usize,
+        _k16: usize,
+        _alpha: f32,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
 }
 
 pub use cuda::{
     alloc_bytes, download_bytes, download_f32, hello_inplace, sync, upload_bytes, upload_f32,
+    w4a4_expert_host,
 };
 
 #[cfg(all(test, phonon_has_cuda))]

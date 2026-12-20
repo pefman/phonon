@@ -9,7 +9,7 @@ use std::{
     process::Command,
 };
 
-const SRCS: &[&str] = &["src/hello.cu", "src/mem.cu", "src/dense.cu"];
+const SRCS: &[&str] = &["src/hello.cu", "src/mem.cu", "src/dense.cu", "src/w4a4.cu"];
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
