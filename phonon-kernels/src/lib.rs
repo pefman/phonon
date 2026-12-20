@@ -1,60 +1,221 @@
-//! phonon-kernels — hand-written CUDA kernels for the phonon engine.
+//! phonon-kernels — hand-written CUDA kernels and device memory FFI for phonon.
 //!
-//! Phase 0: the sm_120 hello gate (PLAN.md §7). Build rules (AGENTS.md):
-//! hot-path kernels are hand-written CUDA compiled by `build.rs` with nvcc;
-//! cuBLAS is a correctness reference only, never the hot path.
-//!
-//! Machines without nvcc (CI runners) build the crate host-only under
-//! `phonon_no_cuda`; the kernel gate runs locally on the Linux dev machine.
+//! Build rules (AGENTS.md): hot-path kernels are hand-written CUDA compiled by
+//! `build.rs` with nvcc for sm_120; cuBLAS is a correctness reference only.
+//! Machines without nvcc build host-only under `phonon_no_cuda`.
 
-#[cfg(phonon_has_cuda)]
-mod cuda {
-    /// A `cudaError_t` code surfaced from a kernel launch (0 = success).
-    #[derive(Debug, PartialEq)]
-    pub struct CudaError(pub i32);
+use std::ffi::c_void;
 
-    impl std::fmt::Display for CudaError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let name = match self.0 {
-                0 => "cudaSuccess",
-                1 => "cudaErrorInvalidValue",
-                2 => "cudaErrorMemoryAllocation",
-                _ => "cudaError (unknown code)",
-            };
-            write!(f, "CUDA error {}: {name}", self.0)
-        }
+/// A `cudaError_t` code surfaced from a kernel launch or memory op (0 = success).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaError(pub i32);
+
+impl std::fmt::Display for CudaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self.0 {
+            0 => "cudaSuccess",
+            1 => "cudaErrorInvalidValue",
+            2 => "cudaErrorMemoryAllocation",
+            -1 => "cudaUnavailable (built with phonon_no_cuda)",
+            _ => "cudaError",
+        };
+        write!(f, "CUDA error {}: {name}", self.0)
     }
+}
 
-    impl std::error::Error for CudaError {}
+impl std::error::Error for CudaError {}
 
+/// Returns true when compiled with nvcc / CUDA support (`phonon_has_cuda`).
+pub const fn has_cuda() -> bool {
+    cfg!(phonon_has_cuda)
+}
+
+/// Page-lock a host buffer in RAM via POSIX `mlock`.
+pub fn page_lock(host: &[u8]) -> std::io::Result<()> {
+    if host.is_empty() {
+        return Ok(());
+    }
     unsafe extern "C" {
-        fn phonon_hello_inplace(buf: *mut f32, n: i32) -> i32;
+        fn mlock(addr: *const c_void, len: usize) -> i32;
+    }
+    let rc = unsafe { mlock(host.as_ptr() as *const c_void, host.len()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Unlock a previously page-locked host buffer via POSIX `munlock`.
+pub fn page_unlock(host: &[u8]) -> std::io::Result<()> {
+    if host.is_empty() {
+        return Ok(());
+    }
+    unsafe extern "C" {
+        fn munlock(addr: *const c_void, len: usize) -> i32;
+    }
+    let rc = unsafe { munlock(host.as_ptr() as *const c_void, host.len()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// RAII handle to a CUDA device buffer allocated via `cudaMalloc`.
+#[derive(Debug)]
+pub struct DeviceBuf {
+    ptr: *mut c_void,
+    len_bytes: usize,
+}
+
+// Device pointers are safe to move/share across host threads (CUDA runtime API is thread-safe).
+unsafe impl Send for DeviceBuf {}
+unsafe impl Sync for DeviceBuf {}
+
+impl DeviceBuf {
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ptr
     }
 
-    /// Launch the phase-0 hello kernel: every element of `buf` is mapped
-    /// `x -> 2x + 1` on the device, then copied back in place.
-    ///
-    /// An empty buffer is rejected (`cudaErrorInvalidValue`), matching the
-    /// kernel-side contract for `n <= 0`.
-    pub fn hello_inplace(buf: &mut [f32]) -> Result<(), CudaError> {
-        let n = i32::try_from(buf.len()).map_err(|_| CudaError(1))?;
-        let status = unsafe { phonon_hello_inplace(buf.as_mut_ptr(), n) };
-        match status {
-            0 => Ok(()),
-            code => Err(CudaError(code)),
-        }
+    pub fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.ptr
+    }
+
+    pub fn len_bytes(&self) -> usize {
+        self.len_bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len_bytes == 0
     }
 }
 
 #[cfg(phonon_has_cuda)]
-pub use cuda::{CudaError, hello_inplace};
+mod cuda {
+    use super::*;
+
+    unsafe extern "C" {
+        fn phonon_hello_inplace(buf: *mut f32, n: i32) -> i32;
+        fn phonon_cuda_malloc(out: *mut *mut c_void, bytes: usize) -> i32;
+        fn phonon_cuda_free(ptr: *mut c_void) -> i32;
+        fn phonon_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+        fn phonon_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+        fn phonon_cuda_sync() -> i32;
+    }
+
+    fn check(code: i32) -> Result<(), CudaError> {
+        if code == 0 { Ok(()) } else { Err(CudaError(code)) }
+    }
+
+    impl Drop for DeviceBuf {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    let _ = phonon_cuda_free(self.ptr);
+                }
+                self.ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub fn alloc_bytes(bytes: usize) -> Result<DeviceBuf, CudaError> {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        check(unsafe { phonon_cuda_malloc(&mut ptr, bytes) })?;
+        Ok(DeviceBuf { ptr, len_bytes: bytes })
+    }
+
+    pub fn upload_bytes(host: &[u8]) -> Result<DeviceBuf, CudaError> {
+        let mut buf = alloc_bytes(host.len())?;
+        if !host.is_empty() {
+            check(unsafe {
+                phonon_cuda_memcpy_h2d(buf.as_mut_ptr(), host.as_ptr() as *const c_void, host.len())
+            })?;
+        }
+        Ok(buf)
+    }
+
+    pub fn upload_f32(host: &[f32]) -> Result<DeviceBuf, CudaError> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(host.as_ptr() as *const u8, std::mem::size_of_val(host))
+        };
+        upload_bytes(bytes)
+    }
+
+    pub fn download_bytes(dev: &DeviceBuf, out: &mut [u8]) -> Result<(), CudaError> {
+        if out.len() != dev.len_bytes {
+            return Err(CudaError(1));
+        }
+        if !out.is_empty() {
+            check(unsafe {
+                phonon_cuda_memcpy_d2h(out.as_mut_ptr() as *mut c_void, dev.as_ptr(), out.len())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn download_f32(dev: &DeviceBuf, out: &mut [f32]) -> Result<(), CudaError> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, std::mem::size_of_val(out))
+        };
+        download_bytes(dev, bytes)
+    }
+
+    pub fn sync() -> Result<(), CudaError> {
+        check(unsafe { phonon_cuda_sync() })
+    }
+
+    pub fn hello_inplace(buf: &mut [f32]) -> Result<(), CudaError> {
+        let n = i32::try_from(buf.len()).map_err(|_| CudaError(1))?;
+        check(unsafe { phonon_hello_inplace(buf.as_mut_ptr(), n) })
+    }
+}
+
+#[cfg(phonon_no_cuda)]
+mod cuda {
+    use super::*;
+
+    impl Drop for DeviceBuf {
+        fn drop(&mut self) {}
+    }
+
+    pub fn alloc_bytes(_bytes: usize) -> Result<DeviceBuf, CudaError> {
+        Err(CudaError(-1))
+    }
+
+    pub fn upload_bytes(_host: &[u8]) -> Result<DeviceBuf, CudaError> {
+        Err(CudaError(-1))
+    }
+
+    pub fn upload_f32(_host: &[f32]) -> Result<DeviceBuf, CudaError> {
+        Err(CudaError(-1))
+    }
+
+    pub fn download_bytes(_dev: &DeviceBuf, _out: &mut [u8]) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
+    pub fn download_f32(_dev: &DeviceBuf, _out: &mut [f32]) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
+    pub fn sync() -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
+    pub fn hello_inplace(_buf: &mut [f32]) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+}
+
+pub use cuda::{
+    alloc_bytes, download_bytes, download_f32, hello_inplace, sync, upload_bytes, upload_f32,
+};
 
 #[cfg(all(test, phonon_has_cuda))]
 mod tests {
     use super::*;
 
-    /// The phase-0 exit gate: the hello sm_120 kernel launches on this box's
-    /// RTX 5080 and computes correctly (PLAN.md §7).
     #[test]
     fn hello_kernel_launches_on_sm_120_and_maps_2x_plus_1() {
         const N: usize = 4096;
@@ -71,5 +232,20 @@ mod tests {
         let mut buf: Vec<f32> = Vec::new();
         let err = hello_inplace(&mut buf).expect_err("empty buffer must be rejected");
         assert_eq!(err, CudaError(1), "expected cudaErrorInvalidValue, got {err}");
+    }
+
+    #[test]
+    fn memory_ffi_roundtrip() {
+        assert!(has_cuda());
+        let src: Vec<f32> = (0..4096).map(|i| (i as f32) * 0.25 - 10.0).collect();
+        let dev = upload_f32(&src).expect("upload_f32");
+        let mut dst = vec![0.0f32; src.len()];
+        download_f32(&dev, &mut dst).expect("download_f32");
+        assert_eq!(src, dst);
+        sync().expect("cuda sync");
+
+        let host = vec![0x42u8; 64 * 1024];
+        page_lock(&host).expect("page_lock");
+        page_unlock(&host).expect("page_unlock");
     }
 }

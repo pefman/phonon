@@ -1,11 +1,7 @@
-//! Build script: compile the CUDA kernels with nvcc for sm_120 (the RTX
-//! 5080's compute capability 12.0) and archive them into a static lib that
-//! rustc links.
+//! Build script: compile all CUDA kernels in `SRCS` with nvcc for sm_120
+//! (RTX 5080, compute capability 12.0) and archive them into `libphonon_kernels.a`.
 //!
-//! No nvcc → the crate builds host-only under `phonon_no_cuda`: CI runners
-//! have no GPU, and the kernel gate is local-only on the Linux dev machine
-//! (PLAN.md §5, §7). Set `NVCC` to override the compiler path and
-//! `CUDA_HOME` to point at the toolkit root.
+//! No nvcc -> host-only build under `phonon_no_cuda` (CI runners).
 
 use std::{
     env,
@@ -13,11 +9,13 @@ use std::{
     process::Command,
 };
 
-const SRC: &str = "src/hello.cu";
+const SRCS: &[&str] = &["src/hello.cu", "src/mem.cu", "src/dense.cu"];
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rerun-if-changed={SRC}");
+    for src in SRCS {
+        println!("cargo::rerun-if-changed={src}");
+    }
     println!("cargo::rustc-check-cfg=cfg(phonon_has_cuda)");
     println!("cargo::rustc-check-cfg=cfg(phonon_no_cuda)");
 
@@ -32,72 +30,65 @@ fn main() {
             .unwrap_or(false)
     }) else {
         println!(
-            "cargo:warning=phonon-kernels: nvcc not found — building host-only (no CUDA kernels). The sm_120 kernel gate runs on the Linux dev machine (PLAN.md §5)."
+            "cargo:warning=phonon-kernels: nvcc not found — building host-only (no CUDA kernels)."
         );
         println!("cargo:rustc-cfg=phonon_no_cuda");
         return;
     };
 
-    let src = Path::new(SRC);
-    if !src.is_file() {
-        panic!(
-            "phonon-kernels: {SRC} not found — the phase-0 hello kernel is this crate's first production artifact"
-        );
-    }
-
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let obj = out_dir.join("hello.o");
-    let archive = out_dir.join("libphonon_hello.a");
+    let mut objs = Vec::with_capacity(SRCS.len());
 
-    // sm_120 = compute capability 12.0 (RTX 5080). PTX for compute_120 is
-    // embedded too, so a future 12.x device can JIT it.
-    let status = Command::new(&nvcc)
-        .args([
-            "-gencode",
-            "arch=compute_120,code=sm_120",
-            "-gencode",
-            "arch=compute_120,code=compute_120",
-            "-O2",
-            "-std=c++17",
-            "-c",
-            SRC,
-            "-o",
-        ])
-        .arg(&obj)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to run {nvcc:?}: {e}"));
-    if !status.success() {
-        panic!("nvcc failed to compile {SRC}");
+    for src_str in SRCS {
+        let src = Path::new(src_str);
+        if !src.is_file() {
+            panic!("phonon-kernels: {src_str} not found");
+        }
+        let stem = src.file_stem().expect("cu stem").to_string_lossy();
+        let obj = out_dir.join(format!("{stem}.o"));
+        let status = Command::new(&nvcc)
+            .args([
+                "-gencode",
+                "arch=compute_120,code=sm_120",
+                "-gencode",
+                "arch=compute_120,code=compute_120",
+                "-O3",
+                "-std=c++17",
+                "-c",
+                src_str,
+                "-o",
+            ])
+            .arg(&obj)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {nvcc:?}: {e}"));
+        if !status.success() {
+            panic!("nvcc failed to compile {src_str}");
+        }
+        objs.push(obj);
     }
 
-    let status = Command::new("ar")
-        .args(["rcs"])
-        .arg(&archive)
-        .arg(&obj)
-        .status()
-        .expect("failed to run `ar`");
+    let archive = out_dir.join("libphonon_kernels.a");
+    let mut ar = Command::new("ar");
+    ar.arg("rcs").arg(&archive);
+    for obj in &objs {
+        ar.arg(obj);
+    }
+    let status = ar.status().expect("failed to run ar");
     if !status.success() {
-        panic!("`ar` failed to archive {:?}", obj);
+        panic!("ar failed to archive {:?}", objs);
     }
 
     let lib_dir = toolkit_lib_dir(&nvcc);
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=phonon_hello");
+    println!("cargo:rustc-link-lib=static=phonon_kernels");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=cudart");
-    // The `<<<>>>` launch stubs nvcc generates are C++ and reference
-    // __cxa_guard_abort / __gxx_personality_v0; rustc does not link the C++
-    // runtime on its own, so pull in libstdc++ explicitly.
     println!("cargo:rustc-link-lib=dylib=stdc++");
-    // Belt-and-braces: test binaries find libcudart even where ldconfig has
-    // not been told about the toolkit.
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
     println!("cargo:rustc-cfg=phonon_has_cuda");
 }
 
-/// Resolve the nvcc path: absolute or prefixed paths are used as-is, bare
-/// names are searched on `PATH` (readlink does not search PATH).
 fn resolve_nvcc(nvcc: &Path) -> Option<PathBuf> {
     if nvcc.is_absolute() || nvcc.components().count() > 1 {
         return nvcc.is_file().then_some(nvcc.to_path_buf());
@@ -108,8 +99,6 @@ fn resolve_nvcc(nvcc: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Locate the toolkit's runtime library dir: `$CUDA_HOME`, else
-/// `<root>/lib64` where `<root>/bin/nvcc` is the (resolved) compiler path.
 fn toolkit_lib_dir(nvcc: &Path) -> PathBuf {
     if let Some(home) = env::var_os("CUDA_HOME") {
         let home = PathBuf::from(home);
@@ -128,16 +117,8 @@ fn toolkit_lib_dir(nvcc: &Path) -> PathBuf {
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(PathBuf::from)
-        .and_then(|p| {
-            p.parent()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-        })
-        .or_else(|| {
-            nvcc.parent()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-        })
+        .and_then(|p| p.parent().and_then(Path::parent).map(Path::to_path_buf))
+        .or_else(|| nvcc.parent().and_then(Path::parent).map(Path::to_path_buf))
         .unwrap_or_default();
     for name in ["lib64", "lib"] {
         let candidate = root.join(name);
