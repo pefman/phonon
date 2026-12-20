@@ -5,6 +5,9 @@
 
 use std::path::Path;
 
+// Used by the slice.rs binary (synthetic e2e); full.rs doesn't need it —
+// allow so each test binary compiles warning-free.
+#[allow(unused_imports)]
 pub use phonon_convert::fixture::build_synthetic_model;
 
 /// Reference E2M1 decode — independent of `phonon_codecs::nvfp4::e2m1`.
@@ -38,6 +41,9 @@ pub fn ref_e4m3(b: u8) -> f32 {
 }
 
 /// Reference untile: 128×4 tile grid → row-major `[n, k16]`.
+// Used by slice.rs; dead in the full.rs binary — allow keeps each test
+// binary warning-free.
+#[allow(dead_code)]
 pub fn ref_untile(tiled: &[u8], n: usize, k16: usize) -> Vec<u8> {
     let padded_cols = k16.div_ceil(4) * 4;
     let mut out = vec![0u8; n * k16];
@@ -106,6 +112,7 @@ pub fn values_are_e2m1_representable(
 
 /// Write a minimal safetensors dir with `tensors` (name, dtype, shape, data)
 /// + index — used by the stray-tensor test.
+#[allow(dead_code)]
 pub fn write_minimal_dir(dir: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
     let mut header = serde_json::Map::new();
     let mut data = Vec::new();
