@@ -3,6 +3,7 @@
 pub mod registry;
 pub mod dense;
 pub mod experts;
+pub mod gdn;
 pub mod loader;
 pub mod tokenizer;
 
