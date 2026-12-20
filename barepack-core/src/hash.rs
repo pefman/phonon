@@ -39,6 +39,12 @@ impl Default for DualHasher {
     }
 }
 
+impl std::fmt::Debug for DualHasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DualHasher").finish_non_exhaustive()
+    }
+}
+
 /// One-shot dual hash of a byte slice.
 pub fn dual_hash(data: &[u8]) -> (String, String) {
     let mut h = DualHasher::new();

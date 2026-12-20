@@ -7,11 +7,18 @@ pub mod codec;
 pub mod error;
 pub mod header;
 pub mod hash;
+pub mod writer;
 
 pub use codec::*;
 pub use error::{BpError, Result};
 pub use hash::{blake3_128_hex, dual_hash, DualHasher};
 pub use header::{ExpertRecord, Header, ModelInfo, NgramInfo, ProjectionRecord, SectionRecord, TensorRecord};
+pub use writer::PackWriter;
+
+/// Round `x` up to the next multiple of `a` (`a` must be a power of two).
+pub fn align_up(x: usize, a: usize) -> usize {
+    (x + a - 1) / a * a
+}
 
 /// Pack file magic, bytes 0..8.
 pub const MAGIC: [u8; 8] = *b"BAREPKG1";
