@@ -9,6 +9,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "barepack-codecs"
+version = "0.0.0"
+
+[[package]]
 name = "barepack-core"
 version = "0.0.0"
 dependencies = [
