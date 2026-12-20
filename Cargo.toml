@@ -1,3 +1,3 @@
 [workspace]
-members = ["phonon-kernels", "xtask"]
+members = ["phonon-kernels", "xtask", "barepack-core"]
 resolver = "3"

@@ -1,0 +1,25 @@
+//! BP1 pack format core: header types, codec registry, dual hash, pack writer.
+//!
+//! Physical layout (format 1, frozen in docs/spec/bp1.md):
+//! 20-byte preheader → JSON header (zero-padded to 4096) → 2 MiB-aligned sections.
+
+pub mod codec;
+pub mod error;
+pub mod header;
+pub mod hash;
+
+pub use codec::*;
+pub use error::{BpError, Result};
+pub use hash::{blake3_128_hex, dual_hash, DualHasher};
+pub use header::{ExpertRecord, Header, ModelInfo, NgramInfo, ProjectionRecord, SectionRecord, TensorRecord};
+
+/// Pack file magic, bytes 0..8.
+pub const MAGIC: [u8; 8] = *b"BAREPKG1";
+/// BP1 format version this crate writes. Readers accept N and N−1.
+pub const FORMAT_VERSION: u32 = 1;
+/// JSON header is zero-padded to a multiple of this many bytes.
+pub const HEADER_ALIGN: usize = 4096;
+/// Sections start at multiples of this many bytes and are never split.
+pub const SECTION_ALIGN: usize = 2 * 1024 * 1024;
+/// Header flags for format version 1.
+pub const FLAGS_V1: u32 = 0;
