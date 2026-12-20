@@ -1,0 +1,49 @@
+//! phonon-engine — Qwen4-35B-A3B-NVFP4 inference engine over PP1 packs.
+
+use std::fmt;
+
+/// Engine-level error type.
+#[derive(Debug)]
+pub enum EngineError {
+    Io(std::io::Error),
+    Pack(phonon_core::PhError),
+    Json(serde_json::Error),
+    Tokenizer(String),
+    Cuda(String),
+    Invalid(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineError::Io(e) => write!(f, "I/O error: {e}"),
+            EngineError::Pack(e) => write!(f, "pack error: {e}"),
+            EngineError::Json(e) => write!(f, "JSON error: {e}"),
+            EngineError::Tokenizer(s) => write!(f, "tokenizer error: {s}"),
+            EngineError::Cuda(s) => write!(f, "CUDA error: {s}"),
+            EngineError::Invalid(s) => write!(f, "invalid engine state: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<std::io::Error> for EngineError {
+    fn from(e: std::io::Error) -> Self {
+        EngineError::Io(e)
+    }
+}
+
+impl From<phonon_core::PhError> for EngineError {
+    fn from(e: phonon_core::PhError) -> Self {
+        EngineError::Pack(e)
+    }
+}
+
+impl From<serde_json::Error> for EngineError {
+    fn from(e: serde_json::Error) -> Self {
+        EngineError::Json(e)
+    }
+}
+
+pub type EngineResult<T> = std::result::Result<T, EngineError>;

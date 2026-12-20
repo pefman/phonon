@@ -1,0 +1,16 @@
+[package]
+name = "phonon-engine"
+version = "0.2.0"
+edition = "2024"
+description = "Phonon v0.2.0 inference engine for Qwen4-35B-A3B-NVFP4 on PP1"
+license = "MIT"
+
+[dependencies]
+phonon-core = { path = "../phonon-core" }
+phonon-codecs = { path = "../phonon-codecs" }
+phonon-mmap = { path = "../phonon-mmap" }
+phonon-kernels = { path = "../phonon-kernels" }
+tokenizers = "1.0"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,3 +1,13 @@
 [workspace]
-members = ["phonon-kernels", "xtask", "phonon-core", "phonon-mmap", "phonon-codecs", "phonon-convert", "phonon-tool"]
+members = [
+    "phonon-kernels",
+    "xtask",
+    "phonon-core",
+    "phonon-mmap",
+    "phonon-codecs",
+    "phonon-convert",
+    "phonon-tool",
+    "phonon-engine",
+    "phonon-cli",
+]
 resolver = "3"

@@ -1,0 +1,13 @@
+[package]
+name = "phonon-cli"
+version = "0.2.0"
+edition = "2024"
+description = "CLI for the phonon LLM engine (phonon)"
+license = "MIT"
+
+[[bin]]
+name = "phonon"
+path = "src/main.rs"
+
+[dependencies]
+phonon-engine = { path = "../phonon-engine" }
