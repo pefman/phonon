@@ -1,0 +1,652 @@
+//! Full Qwen4-35B-A3B-NVFP4 forward pass and greedy decode loop (v0.2.0).
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Instant;
+
+use phonon_codecs::bf16_to_f32;
+use phonon_kernels::DeviceBuf;
+
+use crate::dense::{
+    bf16_slice_to_f32, hc_combine_cpu, hc_mix_cpu, linear_bf16_cpu, linear_bf16_gpu_dev, sigmoid,
+    silu_and_mul_cpu,
+};
+use crate::gdn::{gdn_core_seq, GdnConfig, GdnState, GdnWeights};
+use crate::hooks::HookBus;
+use crate::kv::KvCache;
+use crate::loader::{EngineWeights, KvMode, PlacementOpts};
+use crate::moe::{eval_w4a4_expert, topk_softmax, ExpertProjView};
+use crate::ple::{
+    compute_ngram_ids, lookup_ngram_embeddings, ple_dilated_conv_seq, ple_gate_cpu, PleState,
+};
+use crate::qsa::{qsa_core_forward, QsaConfig};
+use crate::registry::{LayerKind, Registry};
+use crate::tokenizer::Tok;
+use crate::{EngineError, EngineResult};
+
+/// Engine construction options.
+#[derive(Debug, Clone, Copy)]
+pub struct EngineOpts {
+    pub kv_mode: KvMode,
+    pub max_seq_len: usize,
+    pub mlock_host: bool,
+    pub upload_dense_to_vram: bool,
+}
+
+impl Default for EngineOpts {
+    fn default() -> Self {
+        Self {
+            kv_mode: KvMode::Nvfp4,
+            max_seq_len: 8192,
+            mlock_host: true,
+            upload_dense_to_vram: phonon_kernels::has_cuda(),
+        }
+    }
+}
+
+/// Generation options.
+#[derive(Debug, Clone, Copy)]
+pub struct GenerateOpts {
+    pub max_tokens: usize,
+    pub stop_on_eos: bool,
+    pub record_routed_experts: bool,
+}
+
+impl Default for GenerateOpts {
+    fn default() -> Self {
+        Self {
+            max_tokens: 64,
+            stop_on_eos: false,
+            record_routed_experts: false,
+        }
+    }
+}
+
+/// Output of one `Engine::generate` call.
+#[derive(Debug, Clone)]
+pub struct Generation {
+    pub token_ids: Vec<u32>,
+    /// Rank-1 log-probability at each generated step.
+    pub logprobs: Vec<f32>,
+    /// Top-5 `(token_id, logprob)` at each generated step.
+    pub top5: Vec<Vec<(u32, f32)>>,
+    /// Routed top-8 expert IDs per processed token per layer: `[prompt_len + steps - 1][40][8]`.
+    pub routed_experts: Vec<Vec<Vec<u32>>>,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+}
+
+/// Cached dense weight: either resident BF16 in VRAM or raw mmap bytes (fallback).
+enum DenseMat {
+    Vram(DeviceBuf),
+    HostOnly,
+}
+
+/// Loaded Qwen4-35B-A3B-NVFP4 inference engine.
+pub struct Engine {
+    reg: Registry,
+    weights: EngineWeights,
+    tok: Option<Tok>,
+    opts: EngineOpts,
+    /// Resident VRAM BF16 matrices for 2D projections (excluding embed_tokens).
+    vram_mats: HashMap<String, DenseMat>,
+    /// Pre-decoded f32 1D / small weights (norms, biases, conv1d, A_log, dt_bias, HC weights).
+    f32_weights: HashMap<String, Vec<f32>>,
+    // Per-sequence recurrent / KV states (reset between prompts).
+    gdn_states: Vec<Option<GdnState>>,
+    kv_caches: Vec<Option<KvCache>>,
+    ple_state: PleState,
+    pos_cursor: usize,
+}
+
+impl Engine {
+    /// Load pack + optional tokenizer and upload resident dense weights to VRAM.
+    pub fn load(
+        pack_path: &Path,
+        tokenizer_dir: Option<&Path>,
+        opts: EngineOpts,
+    ) -> EngineResult<Self> {
+        let reg = Registry::build();
+        let placement = PlacementOpts {
+            kv_mode: opts.kv_mode,
+            mlock_host: opts.mlock_host,
+        };
+        let weights = EngineWeights::open(pack_path, &placement)?;
+        let tok = match tokenizer_dir {
+            Some(dir) => Some(Tok::load(dir)?),
+            None => None,
+        };
+
+        let mut vram_mats = HashMap::new();
+        let mut f32_weights = HashMap::new();
+
+        // Pre-decode small 1D/HC/conv weights to f32, and upload large 2D BF16 projections to VRAM.
+        for name in reg.all_named_tensors() {
+            if name == reg.embed_tokens || name.contains(".ngram_embedding.shard_") {
+                continue;
+            }
+            let (rec, bytes) = weights.tensor_bytes(name)?;
+            let is_small_f32 = rec.shape.len() <= 1
+                || name.ends_with(".conv1d.weight")
+                || name.contains("hyper_connection");
+            if is_small_f32 {
+                f32_weights.insert(name.to_string(), bf16_slice_to_f32(bytes));
+            } else if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+                let buf = phonon_kernels::upload_bytes(bytes)
+                    .map_err(|e| EngineError::Cuda(format!("upload {name}: {e}")))?;
+                vram_mats.insert(name.to_string(), DenseMat::Vram(buf));
+            } else {
+                vram_mats.insert(name.to_string(), DenseMat::HostOnly);
+            }
+        }
+
+        let gdn_cfg = GdnConfig::qwen4_default();
+        let qsa_cfg = QsaConfig::qwen4_default();
+        let mut gdn_states = Vec::with_capacity(reg.dims.num_layers);
+        let mut kv_caches = Vec::with_capacity(reg.dims.num_layers);
+        for l in &reg.layers {
+            match l.kind {
+                LayerKind::Gdn => {
+                    gdn_states.push(Some(GdnState::new(gdn_cfg)));
+                    kv_caches.push(None);
+                }
+                LayerKind::Qsa => {
+                    gdn_states.push(None);
+                    kv_caches.push(Some(KvCache::new(
+                        opts.kv_mode,
+                        qsa_cfg.num_kv_heads,
+                        qsa_cfg.head_dim,
+                        opts.max_seq_len,
+                        qsa_cfg.indexer_compress_ratio,
+                        qsa_cfg.indexer_head_dim,
+                    )));
+                }
+            }
+        }
+
+        let ple_state = PleState::new(
+            reg.dims.hc_count * reg.dims.hidden_size,
+            reg.dims.ple_conv_kernel_size,
+            reg.dims.ngram_size,
+            reg.dims.eos_token_id,
+        );
+
+        Ok(Self {
+            reg,
+            weights,
+            tok,
+            opts,
+            vram_mats,
+            f32_weights,
+            gdn_states,
+            kv_caches,
+            ple_state,
+            pos_cursor: 0,
+        })
+    }
+
+    pub fn tokenizer(&self) -> Option<&Tok> {
+        self.tok.as_ref()
+    }
+
+    pub fn opts(&self) -> &EngineOpts {
+        &self.opts
+    }
+
+    /// Reset all recurrent (GDN, PLE) and KV-cache states for a new prompt.
+    pub fn reset_state(&mut self) {
+        for s in self.gdn_states.iter_mut().flatten() {
+            s.reset();
+        }
+        for kv in self.kv_caches.iter_mut().flatten() {
+            kv.reset();
+        }
+        self.ple_state.reset();
+        self.pos_cursor = 0;
+    }
+
+    /// Run a BF16 linear projection `x [m, k] @ W[n, k]^T -> [m, n]` (VRAM if uploaded, else CPU).
+    fn linear(&self, name: &str, x: &[f32], m: usize, n: usize, k: usize) -> EngineResult<Vec<f32>> {
+        if let Some(DenseMat::Vram(buf)) = self.vram_mats.get(name) {
+            return linear_bf16_gpu_dev(x, buf, m, n, k);
+        }
+        let (_, bytes) = self.weights.tensor_bytes(name)?;
+        Ok(linear_bf16_cpu(x, bytes, m, n, k))
+    }
+
+    fn f32_w(&self, name: &str) -> &[f32] {
+        self.f32_weights
+            .get(name)
+            .unwrap_or_else(|| panic!("missing pre-decoded f32 weight {name}"))
+    }
+
+    /// Look up token embeddings `[t, hidden_size]` directly from the mmap'd `embed_tokens`.
+    fn embed(&self, token_ids: &[u32]) -> EngineResult<Vec<f32>> {
+        let h = self.reg.dims.hidden_size;
+        let (_, bytes) = self.weights.tensor_bytes(&self.reg.embed_tokens)?;
+        let mut out = vec![0.0f32; token_ids.len() * h];
+        for (ti, &tid) in token_ids.iter().enumerate() {
+            let row_off = (tid as usize) * h * 2;
+            let row_bytes = &bytes[row_off..row_off + h * 2];
+            let dst = &mut out[ti * h..(ti + 1) * h];
+            for i in 0..h {
+                dst[i] = bf16_to_f32(u16::from_le_bytes([row_bytes[2 * i], row_bytes[2 * i + 1]]));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run one forward step over `token_ids` (prefill: `t = prompt_len`, decode: `t = 1`).
+    /// Returns the vocab logits `[vocab_size]` for the **last** token in `token_ids`,
+    /// plus optional routed expert IDs `[t][40][8]`.
+    fn forward_chunk(
+        &mut self,
+        token_ids: &[u32],
+        hooks: &mut HookBus,
+        record_routed: bool,
+    ) -> EngineResult<(Vec<f32>, Vec<Vec<Vec<u32>>>)> {
+        let t = token_ids.len();
+        let h = self.reg.dims.hidden_size;
+        let hc = self.reg.dims.hc_count;
+        let hdim = hc * h;
+        let lowrank = self.reg.dims.hc_lowrank;
+        let eps = self.reg.dims.rms_norm_eps;
+        let num_layers = self.reg.dims.num_layers;
+
+        // 1. Embeddings + repeat across 4 hyper-connection streams.
+        let emb = self.embed(token_ids)?;
+        hooks.record("embed", &[t, h], &emb);
+
+        let mut hidden = vec![0.0f32; t * hdim];
+        for tok in 0..t {
+            let src = &emb[tok * h..(tok + 1) * h];
+            for s in 0..hc {
+                let dst = &mut hidden[tok * hdim + s * h..tok * hdim + (s + 1) * h];
+                dst.copy_from_slice(src);
+            }
+        }
+
+        // Positions for mRoPE (text-only: all 3 axes equal the 1D sequence position).
+        let positions_3d: Vec<[u32; 3]> = (0..t)
+            .map(|i| {
+                let p = (self.pos_cursor + i) as u32;
+                [p, p, p]
+            })
+            .collect();
+
+        let mut routed_chunk = if record_routed {
+            vec![vec![Vec::new(); num_layers]; t]
+        } else {
+            Vec::new()
+        };
+
+        let layer_dump_set = [0usize, 1, 2, 3, 39];
+        let qsa_cfg = QsaConfig::qwen4_default();
+
+        // 2. 40 decoder layers.
+        for li in 0..num_layers {
+            let layer = self.reg.layers[li].clone();
+
+            // PLE injection at layer 1 (before attn_hc.mix).
+            if let Some(ple) = &layer.ple {
+                let ngram_info = self
+                    .weights
+                    .ngram_info()
+                    .ok_or_else(|| EngineError::Invalid("missing ngram header info".into()))?
+                    .clone();
+                let ids = compute_ngram_ids(
+                    token_ids,
+                    &self.ple_state.ngram_context,
+                    self.reg.dims.eos_token_id,
+                    self.reg.dims.heads_per_ngram,
+                    &ngram_info.layer_multipliers,
+                    &ngram_info.heads_vocab_sizes,
+                    &ngram_info.heads_offsets,
+                );
+                let num_heads = (self.reg.dims.ngram_size - 1) * self.reg.dims.heads_per_ngram;
+                let shard_rows = ngram_info.shard_shape[0];
+                let head_dim = ngram_info.shard_shape[1];
+                let ple_emb = lookup_ngram_embeddings(
+                    &ids,
+                    num_heads,
+                    shard_rows,
+                    head_dim,
+                    ngram_info.embedding_weight_scale,
+                    |s| {
+                        self.weights
+                            .tensor_bytes(&ple.ngram_shards[s])
+                            .expect("ngram shard")
+                            .1
+                    },
+                );
+                hooks.record("ple_ple_embedding", &[t, h], &ple_emb);
+
+                let key = self.linear(&ple.key_proj, &ple_emb, t, hdim, h)?;
+                let val = self.linear(&ple.value_proj, &ple_emb, t, h, h)?;
+                if hooks.is_enabled() {
+                    let mut kv_cat = Vec::with_capacity(t * (hdim + h));
+                    for tok in 0..t {
+                        kv_cat.extend_from_slice(&key[tok * hdim..(tok + 1) * hdim]);
+                        kv_cat.extend_from_slice(&val[tok * h..(tok + 1) * h]);
+                    }
+                    hooks.record("ple_kv_proj", &[t, hdim + h], &kv_cat);
+                }
+
+                let (gated, conv_in) = ple_gate_cpu(
+                    &key,
+                    &val,
+                    &hidden,
+                    self.f32_w(&ple.norm_key),
+                    self.f32_w(&ple.norm_query),
+                    self.f32_w(&ple.norm_conv),
+                    t,
+                    hc,
+                    h,
+                    eps,
+                );
+                let conv_w = self.f32_w(&ple.conv1d_weight).to_vec();
+                hidden = ple_dilated_conv_seq(
+                    &mut self.ple_state,
+                    &conv_in,
+                    &conv_w,
+                    &gated,
+                    &hidden,
+                    t,
+                );
+                self.ple_state.advance_ngram_context(token_ids);
+                hooks.record("ple_ple", &[t, hdim], &hidden);
+            }
+
+            // Attention hyper-connection mix.
+            let (attn_in, attn_normed) = hc_mix_cpu(
+                &hidden,
+                self.f32_w(&layer.attn_hc.hc_norm),
+                self.f32_w(&layer.attn_hc.input_mix_weight_down),
+                self.f32_w(&layer.attn_hc.input_mix_weight_up),
+                t,
+                hc,
+                h,
+                lowrank,
+                eps,
+            );
+
+            // Attention block: GDN or QSA.
+            let attn_out = match layer.kind {
+                LayerKind::Gdn => {
+                    let g = layer.gdn.as_ref().unwrap();
+                    let qkv = self.linear(&g.in_proj_qkv, &attn_in, t, 8192, h)?;
+                    let a = self.linear(&g.in_proj_a, &attn_in, t, 32, h)?;
+                    let b = self.linear(&g.in_proj_b, &attn_in, t, 32, h)?;
+                    let z = self.linear(&g.in_proj_z, &attn_in, t, 4096, h)?;
+                    let conv_w = self.f32_w(&g.conv1d_weight).to_vec();
+                    let a_log = self.f32_w(&g.a_log).to_vec();
+                    let dt_bias = self.f32_w(&g.dt_bias).to_vec();
+                    let norm_w = self.f32_w(&g.norm_weight).to_vec();
+                    let gw = GdnWeights {
+                        conv1d_weight: &conv_w,
+                        a_log: &a_log,
+                        dt_bias: &dt_bias,
+                        norm_weight: &norm_w,
+                    };
+                    let core = gdn_core_seq(
+                        self.gdn_states[li].as_mut().unwrap(),
+                        &qkv,
+                        &a,
+                        &b,
+                        &z,
+                        t,
+                        &gw,
+                    );
+                    self.linear(&g.out_proj, &core, t, h, 4096)?
+                }
+                LayerKind::Qsa => {
+                    let q = layer.qsa.as_ref().unwrap();
+                    let q_gate = self.linear(&q.q_proj, &attn_in, t, 8192, h)?;
+                    let k = self.linear(&q.k_proj, &attn_in, t, 512, h)?;
+                    let v = self.linear(&q.v_proj, &attn_in, t, 512, h)?;
+                    let q_norm_w = self.f32_w(&q.q_norm).to_vec();
+                    let k_norm_w = self.f32_w(&q.k_norm).to_vec();
+                    let core = qsa_core_forward(
+                        &qsa_cfg,
+                        self.kv_caches[li].as_mut().unwrap(),
+                        &q_gate,
+                        &k,
+                        &v,
+                        &q_norm_w,
+                        &k_norm_w,
+                        &positions_3d,
+                        t,
+                    );
+                    self.linear(&q.o_proj, &core, t, h, 4096)?
+                }
+            };
+
+            // Attention hyper-connection combine.
+            hidden = hc_combine_cpu(
+                &hidden,
+                &attn_normed,
+                &attn_out,
+                self.f32_w(layer.attn_hc.block_inject_weight.as_ref().unwrap()),
+                t,
+                hc,
+                h,
+            );
+
+            // Hook l{NNN}_out matches nvidia/model.py:450 (post-attn_hc.combine, pre-mlp_hc.combine).
+            if hooks.is_enabled() && layer_dump_set.contains(&li) {
+                hooks.record(&format!("l{li:03}_out"), &[t, hdim], &hidden);
+            }
+
+            // MLP hyper-connection mix.
+            let (mlp_in, mlp_normed) = hc_mix_cpu(
+                &hidden,
+                self.f32_w(&layer.mlp_hc.hc_norm),
+                self.f32_w(&layer.mlp_hc.input_mix_weight_down),
+                self.f32_w(&layer.mlp_hc.input_mix_weight_up),
+                t,
+                hc,
+                h,
+                lowrank,
+                eps,
+            );
+
+            // MoE router logits [t, 256] (hook router_l{NNN}).
+            let rlogits = self.linear(
+                &layer.moe_dense.router_gate,
+                &mlp_in,
+                t,
+                self.reg.dims.num_experts,
+                h,
+            )?;
+            if hooks.is_enabled() {
+                hooks.record(
+                    &format!("router_l{li:03}"),
+                    &[t, self.reg.dims.num_experts],
+                    &rlogits,
+                );
+            }
+
+            // Routed W4A4 experts.
+            let mut mlp_out = vec![0.0f32; t * h];
+            let inter = self.reg.dims.moe_intermediate_size;
+            for tok in 0..t {
+                let row_logits = &rlogits
+                    [tok * self.reg.dims.num_experts..(tok + 1) * self.reg.dims.num_experts];
+                let (eids, eweights) = topk_softmax(row_logits, self.reg.dims.num_experts_per_tok, true);
+                if record_routed {
+                    routed_chunk[tok][li] = eids.clone();
+                }
+                let x_tok = &mlp_in[tok * h..(tok + 1) * h];
+                let out_tok = &mut mlp_out[tok * h..(tok + 1) * h];
+                for (&eid, &ew) in eids.iter().zip(eweights.iter()) {
+                    let erec = self
+                        .weights
+                        .expert_record(li, eid as usize)
+                        .ok_or_else(|| {
+                            EngineError::Invalid(format!("missing expert ({li}, {eid})"))
+                        })?;
+                    let (gc, gs) = self.weights.expert_slices(&erec.gate)?;
+                    let (uc, us) = self.weights.expert_slices(&erec.up)?;
+                    let (dc, ds) = self.weights.expert_slices(&erec.down)?;
+                    let e_out = eval_w4a4_expert(
+                        x_tok,
+                        &ExpertProjView {
+                            codes: gc,
+                            scales_tiled: gs,
+                            scale2: erec.gate.scale2,
+                            input_scale: erec.gate.input_scale,
+                        },
+                        &ExpertProjView {
+                            codes: uc,
+                            scales_tiled: us,
+                            scale2: erec.up.scale2,
+                            input_scale: erec.up.input_scale,
+                        },
+                        &ExpertProjView {
+                            codes: dc,
+                            scales_tiled: ds,
+                            scale2: erec.down.scale2,
+                            input_scale: erec.down.input_scale,
+                        },
+                        h,
+                        inter,
+                    )?;
+                    for i in 0..h {
+                        out_tok[i] += ew * e_out[i];
+                    }
+                }
+            }
+
+            // Shared expert (VRAM BF16 linear) + sigmoid scalar gate.
+            let sh_inter = self.reg.dims.shared_expert_intermediate_size;
+            let sg = self.linear(&layer.moe_dense.shared_gate_proj, &mlp_in, t, sh_inter, h)?;
+            let su = self.linear(&layer.moe_dense.shared_up_proj, &mlp_in, t, sh_inter, h)?;
+            let smid = silu_and_mul_cpu(&sg, &su);
+            let sd = self.linear(&layer.moe_dense.shared_down_proj, &smid, t, h, sh_inter)?;
+            let sgate = self.linear(&layer.moe_dense.shared_expert_gate, &mlp_in, t, 1, h)?;
+            for tok in 0..t {
+                let g_val = sigmoid(sgate[tok]);
+                for i in 0..h {
+                    mlp_out[tok * h + i] += g_val * sd[tok * h + i];
+                }
+            }
+
+            // MLP hyper-connection combine.
+            hidden = hc_combine_cpu(
+                &hidden,
+                &mlp_normed,
+                &mlp_out,
+                self.f32_w(layer.mlp_hc.block_inject_weight.as_ref().unwrap()),
+                t,
+                hc,
+                h,
+            );
+        }
+
+        // 3. Final hyper_connection_mixer (only need the last token for lm_head!).
+        let last_hidden = &hidden[(t - 1) * hdim..t * hdim];
+        let (final_h, _) = hc_mix_cpu(
+            last_hidden,
+            self.f32_w(&self.reg.final_hc_mixer.hc_norm),
+            self.f32_w(&self.reg.final_hc_mixer.input_mix_weight_down),
+            self.f32_w(&self.reg.final_hc_mixer.input_mix_weight_up),
+            1,
+            hc,
+            h,
+            lowrank,
+            eps,
+        );
+
+        // 4. LM head -> vocab logits [248320].
+        let logits = self.linear(&self.reg.lm_head, &final_h, 1, self.reg.dims.vocab_size, h)?;
+        self.pos_cursor += t;
+
+        Ok((logits, routed_chunk))
+    }
+
+    /// Greedy-generate up to `gen_opts.max_tokens` tokens starting from `prompt_ids`.
+    /// Resets KV/GDN/PLE state before prefill so each call is an independent sequence.
+    pub fn generate(
+        &mut self,
+        prompt_ids: &[u32],
+        gen_opts: GenerateOpts,
+        hooks: &mut HookBus,
+    ) -> EngineResult<Generation> {
+        if prompt_ids.is_empty() {
+            return Err(EngineError::Invalid("prompt_ids must not be empty".into()));
+        }
+        self.reset_state();
+
+        let mut token_ids = Vec::with_capacity(gen_opts.max_tokens);
+        let mut logprobs = Vec::with_capacity(gen_opts.max_tokens);
+        let mut top5 = Vec::with_capacity(gen_opts.max_tokens);
+        let mut routed_experts = Vec::new();
+
+        // Prefill
+        let t0 = Instant::now();
+        let (mut logits, mut rchunk) =
+            self.forward_chunk(prompt_ids, hooks, gen_opts.record_routed_experts)?;
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if gen_opts.record_routed_experts {
+            routed_experts.append(&mut rchunk);
+        }
+
+        let t_dec = Instant::now();
+        for step in 0..gen_opts.max_tokens {
+            let (next_id, lp, t5) = sample_greedy_top5(&logits);
+            token_ids.push(next_id);
+            logprobs.push(lp);
+            top5.push(t5);
+
+            if gen_opts.stop_on_eos && next_id == self.reg.dims.eos_token_id {
+                break;
+            }
+            if step + 1 < gen_opts.max_tokens {
+                let (next_logits, mut rc) =
+                    self.forward_chunk(&[next_id], hooks, gen_opts.record_routed_experts)?;
+                logits = next_logits;
+                if gen_opts.record_routed_experts {
+                    routed_experts.append(&mut rc);
+                }
+            }
+        }
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(Generation {
+            token_ids,
+            logprobs,
+            top5,
+            routed_experts,
+            prefill_ms,
+            decode_ms,
+        })
+    }
+}
+
+/// Compute exact log_softmax over `logits` and return `(argmax_id, rank1_logprob, top5)`.
+pub fn sample_greedy_top5(logits: &[f32]) -> (u32, f32, Vec<(u32, f32)>) {
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum_exp = 0.0f64;
+    for &l in logits {
+        sum_exp += ((l - max_l) as f64).exp();
+    }
+    let lse = (max_l as f64) + sum_exp.ln();
+
+    // Maintain top-5 (id, logit) in descending order.
+    let mut best: Vec<(u32, f32)> = Vec::with_capacity(6);
+    for (id, &l) in logits.iter().enumerate() {
+        if best.len() < 5 || l > best[4].1 {
+            best.push((id as u32, l));
+            best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            if best.len() > 5 {
+                best.truncate(5);
+            }
+        }
+    }
+    let top5: Vec<(u32, f32)> = best
+        .into_iter()
+        .map(|(id, l)| (id, ((l as f64) - lse) as f32))
+        .collect();
+    let (best_id, best_lp) = top5[0];
+    (best_id, best_lp, top5)
+}
