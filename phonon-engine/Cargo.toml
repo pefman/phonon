@@ -10,7 +10,7 @@ phonon-core = { path = "../phonon-core" }
 phonon-codecs = { path = "../phonon-codecs" }
 phonon-mmap = { path = "../phonon-mmap" }
 phonon-kernels = { path = "../phonon-kernels" }
-tokenizers = "1.0"
+tokenizers = { version = "1.0", features = ["regex"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
