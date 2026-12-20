@@ -11,7 +11,7 @@
 - **MoE-only.** Built for mixture-of-experts models (Qwen4-35B-A3B class) on a single consumer GPU. Dense *models* are not a target — dense *kernels* (attention, embeddings, router) still are.
 - **Blackwell-first.** Hand-written CUDA hot-path kernels: grouped GEMM, NVFP4 MMA/dequant, attention, gather/scatter. cuBLAS is a correctness reference only, never the hot path.
 - **Honest speed.** Every version ships a reproducible benchmark log ([docs/benchmarks/](docs/benchmarks/)); every optimization ships an OPT note with its measured delta ([docs/notes/](docs/notes/)). The answer to the community's "684 tok/s is a trap" culture war.
-- **Open format.** [PhononPack (PP1)](docs/spec/): sectioned, dual-hash verified, expert-aware, open codec registry — NVFP4 on Blackwell, MXFP4 elsewhere, GGUF K/IQ byte-mirror import.
+- **Open format.** [PhononPack (PP1)](docs/spec/pp1.md): sectioned, dual-hash verified, expert-aware, open codec registry — NVFP4 on Blackwell, MXFP4 elsewhere, GGUF K/IQ byte-mirror import.
 
 ## Canonical target
 
@@ -26,7 +26,7 @@
 ## License
 
 - Code (engine + tooling): **MIT** — see [LICENSE](LICENSE).
-- Docs and the PP1 spec: **CC-BY-4.0** (the spec's license file lands with the spec, phase 1).
+- Docs and the PP1 spec: **CC-BY-4.0** — [docs/spec/pp1.md](docs/spec/pp1.md), license file at [docs/spec/LICENSE](docs/spec/LICENSE).
 
 ## Roadmap
 
