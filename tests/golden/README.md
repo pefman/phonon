@@ -24,11 +24,18 @@ Captured 2026-12-20 (UTC evening), first clean full trace.
 - `trace.json` — provenance (versions, driver, GPU, model hashes, the exact
   engine kwargs that worked), prompts + tokenizations, greedy token ids
   (`temperature=0.0`, `seed=42`, `max_new_tokens=64`), top-5 logprobs per
-  step, routed-expert selections, coherence canary, capture manifest, timings.
+  step, `routed_experts_repr` (uint8, `(prompt_len + 63, 40, 8)` — every
+  processed token × 40 layers × top-8), coherence canary, capture manifest,
+  timings.
 - `captures/*.pt` — 196 hook dumps: embeddings, decoder-layer outputs for
   layers 0/1/2/3/39 (first Gated DeltaNet, PLE layer, first QSA, final),
-  PLE modules (`ple`, `ple_embedding`, `kv_proj`), **all 40 MoE router gates**
-  (raw pre-softmax logits), lm_head logits — prefill + first decode steps.
+  PLE modules (`ple`, `ple_embedding`, `kv_proj`), and **all 40 MoE router
+  gates** (raw pre-softmax logits) — **prompt 0 only, first 4 forwards per
+  tag** (prefill + first 3 decode steps; the kit's `GOLDEN_MAX_CALLS=4`
+  budget exhausts on the first prompt of sequential generation). The lm_head
+  hook was registered but captured **zero** dumps (the kit's tensor walk
+  skipped its output — corrected 2026-12-21); the logit-level answer key is
+  the per-step top-5 logprob vectors in `trace.json`.
   `captures/manifest.jsonl` maps file → module tag/shape/dtype.
 - Prompts (3, the kit default): "Explain in one sentence what a phonon is.",
   "The capital of France is", "List the first five prime numbers, one per line."
