@@ -7,9 +7,11 @@ license = "MIT"
 
 [dependencies]
 barepack-core = { path = "../barepack-core" }
+barepack-codecs = { path = "../barepack-codecs" }
 memmap2 = "0.9"
 serde = "1"
 serde_json = "1"
 
 [dev-dependencies]
+barepack-mmap = { path = "../barepack-mmap" }
 tempfile = "3"
