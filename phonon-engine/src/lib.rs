@@ -6,6 +6,7 @@ pub mod experts;
 pub mod gdn;
 pub mod kv;
 pub mod loader;
+pub mod ple;
 pub mod qsa;
 pub mod tokenizer;
 
