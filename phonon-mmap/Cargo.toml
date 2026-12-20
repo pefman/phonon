@@ -1,0 +1,11 @@
+[package]
+name = "phonon-mmap"
+version = "0.0.0"
+edition = "2024"
+description = "Zero-copy PP1 pack reader (mmap) with dual-hash verify"
+license = "MIT"
+
+[dependencies]
+phonon-core = { path = "../phonon-core" }
+memmap2 = "0.9"
+serde_json = "1"

@@ -1,6 +1,6 @@
 # phonon
 
-> A lightning-fast, MoE-only Rust LLM engine for Blackwell GPUs (sm_120 / RTX 50-series) that reads its own open model format — **BarePack (BP1)** — with ironclad test-and-measure discipline.
+> A lightning-fast, MoE-only Rust LLM engine for Blackwell GPUs (sm_120 / RTX 50-series) that reads its own open model format — **PhononPack (PP1)** — with ironclad test-and-measure discipline.
 
 **Status:** pre-alpha. Design settled — see [PLAN.md](PLAN.md). Phase 0 done (2026-12-20): workspace skeleton, hello sm_120 kernel launched on the RTX 5080, CI skeleton, benchmark stub ([docs/benchmarks/](docs/benchmarks/)). First release with tokens is v0.2.0 (bare greedy CLI).
 
@@ -11,7 +11,7 @@
 - **MoE-only.** Built for mixture-of-experts models (Qwen4-35B-A3B class) on a single consumer GPU. Dense *models* are not a target — dense *kernels* (attention, embeddings, router) still are.
 - **Blackwell-first.** Hand-written CUDA hot-path kernels: grouped GEMM, NVFP4 MMA/dequant, attention, gather/scatter. cuBLAS is a correctness reference only, never the hot path.
 - **Honest speed.** Every version ships a reproducible benchmark log ([docs/benchmarks/](docs/benchmarks/)); every optimization ships an OPT note with its measured delta ([docs/notes/](docs/notes/)). The answer to the community's "684 tok/s is a trap" culture war.
-- **Open format.** [BarePack (BP1)](docs/spec/): sectioned, dual-hash verified, expert-aware, open codec registry — NVFP4 on Blackwell, MXFP4 elsewhere, GGUF K/IQ byte-mirror import.
+- **Open format.** [PhononPack (PP1)](docs/spec/): sectioned, dual-hash verified, expert-aware, open codec registry — NVFP4 on Blackwell, MXFP4 elsewhere, GGUF K/IQ byte-mirror import.
 
 ## Canonical target
 
@@ -26,7 +26,7 @@
 ## License
 
 - Code (engine + tooling): **MIT** — see [LICENSE](LICENSE).
-- Docs and the BP1 spec: **CC-BY-4.0** (the spec's license file lands with the spec, phase 1).
+- Docs and the PP1 spec: **CC-BY-4.0** (the spec's license file lands with the spec, phase 1).
 
 ## Roadmap
 

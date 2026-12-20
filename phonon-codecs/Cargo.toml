@@ -1,0 +1,8 @@
+[package]
+name = "phonon-codecs"
+version = "0.0.0"
+edition = "2024"
+description = "PP1 codec mirrors: NVFP4 tiling/dequant reference, E4M3, BF16 (pure std)"
+license = "MIT"
+
+[dependencies]

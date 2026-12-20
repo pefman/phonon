@@ -9,40 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
-name = "barepack-codecs"
-version = "0.0.0"
-
-[[package]]
-name = "barepack-convert"
-version = "0.0.0"
-dependencies = [
- "barepack-core",
- "memmap2",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "barepack-core"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "barepack-mmap"
-version = "0.0.0"
-dependencies = [
- "barepack-core",
- "memmap2",
- "serde_json",
-]
-
-[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -216,8 +182,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "phonon-codecs"
+version = "0.0.0"
+
+[[package]]
+name = "phonon-convert"
+version = "0.0.0"
+dependencies = [
+ "memmap2",
+ "phonon-codecs",
+ "phonon-core",
+ "phonon-mmap",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "phonon-core"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "phonon-kernels"
 version = "0.0.0"
+
+[[package]]
+name = "phonon-mmap"
+version = "0.0.0"
+dependencies = [
+ "memmap2",
+ "phonon-core",
+ "serde_json",
+]
 
 [[package]]
 name = "proc-macro2"

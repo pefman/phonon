@@ -1,0 +1,147 @@
+//! Codec mirrors: E2M1 table, E4M3FN hand values, NVFP4 tiling round-trips,
+//! nibble-order pin, synthetic dequant, BF16 mirror.
+//!
+//! Rulings (see .superpowers/sdd ledger):
+//! - Nibble order: low nibble = even element (pinned by
+//!   `nibble_order_low_first_pinned`).
+//! - `dequant_synthetic_known`: the plan's nibble list `[1, 8, 4, 0]` is a
+//!   slip — −1.0 is nibble 10 (sign 1, magnitude index 2); nibble 8 is −0.0.
+//!   The pinned *outputs* `[1.0, -2.0, 4.0, 0.0, …]` are normative →
+//!   codes `[0xA1, 0x04, 0x00 × 6]`.
+
+use phonon_codecs::e4m3::e4m3_to_f32;
+use phonon_codecs::nvfp4::{dequant, tile_scales, untile_scales, Nvfp4View};
+use phonon_codecs::{bf16_bytes_to_f32, bf16_to_f32, e2m1};
+
+/// Deterministic pseudo-random bytes: LCG (Knuth multiplier), high byte.
+fn lcg_bytes(n: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push((state >> 56) as u8);
+    }
+    out
+}
+
+/// scales_tiled for a 1×1 tile grid holding one scale byte at [0], zero-pad
+/// to the full 128×4 tile (n=1, k16=1 → out len 128*4 = 512).
+fn single_scale_tiled(scale_byte: u8) -> Vec<u8> {
+    let mut tiled = vec![0u8; 128 * 4];
+    tiled[0] = scale_byte;
+    tiled
+}
+
+#[test]
+fn e2m1_table() {
+    let mag = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    for i in 0..8u8 {
+        assert_eq!(e2m1(i), mag[i as usize], "nibble {i}");
+    }
+    // Negatives: sign bit = nibble >> 3, same magnitudes.
+    for i in 0..8u8 {
+        let neg = e2m1(8 + i);
+        assert_eq!(neg.abs(), mag[i as usize], "nibble {}", 8 + i);
+    }
+    // nibble 8 = -0.0: sign must be pinned, not just magnitude.
+    assert!(e2m1(8).is_sign_negative(), "nibble 8 is -0.0");
+    assert_eq!(e2m1(15), -6.0, "nibble 15 = -6.0");
+    assert_eq!(e2m1(9), -0.5, "nibble 9 = -0.5");
+}
+
+#[test]
+fn e4m3_hand_values() {
+    assert_eq!(e4m3_to_f32(0x00), 0.0, "0x00 = +0.0");
+    assert_eq!(e4m3_to_f32(0x38), 1.0, "0x38 = 1.0 (exp 7, man 0)");
+    assert_eq!(e4m3_to_f32(0x3C), 1.5, "0x3C = 1.5 (exp 7, man 4)");
+    assert_eq!(
+        e4m3_to_f32(0x01),
+        2.0f32.powi(-9),
+        "0x01 = subnormal 1 × 2^-9"
+    );
+    assert_eq!(e4m3_to_f32(0x7E), 448.0, "0x7E = max normal 448");
+    assert!(e4m3_to_f32(0x7F).is_nan(), "0x7F = NaN");
+    assert!(e4m3_to_f32(0xFF).is_nan(), "0xFF = NaN");
+    assert_eq!(e4m3_to_f32(0xB8), -1.0, "0xB8 = -1.0");
+}
+
+#[test]
+fn nibble_order_low_first_pinned() {
+    // codes = [0x21]: low nibble 1 → e2m1(1) = 0.5; high nibble 2 → 1.0.
+    // Scale 0x38 = 1.0, scale2 = 1.0 → out = [0.5, 1.0, ...].
+    let codes = [0x21u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let view = Nvfp4View {
+        codes: &codes,
+        scales_tiled: &single_scale_tiled(0x38),
+        n: 1,
+        k16: 1,
+        scale2: 1.0,
+    };
+    let mut out = [0.0f32; 16];
+    dequant(&view, &mut out);
+    assert_eq!(out[0], 0.5, "low nibble = element 0");
+    assert_eq!(out[1], 1.0, "high nibble = element 1");
+}
+
+#[test]
+fn tile_untile_roundtrip_nonmultiples() {
+    // n=130, k16=33 → grid 2×9 tiles → out 256×36 = 9216 bytes.
+    let rows = lcg_bytes(130 * 33, 4242);
+    let tiled = tile_scales(&rows, 130, 33);
+    assert_eq!(tiled.len(), 256 * 36, "padded tile grid size");
+    let back = untile_scales(&tiled, 130, 33);
+    assert_eq!(back.len(), rows.len());
+    assert_eq!(back, rows, "tile/untile round-trip");
+    // Padding must be zeros: row 130 (≥ n) lives in tile-row 1; its columns
+    // 33..36 of the last 4-col group are pad cells.
+    let out_cols = 36;
+    for ic in 33..36 {
+        assert_eq!(tiled[130 * out_cols + ic], 0, "pad cell (130, {ic})");
+    }
+}
+
+#[test]
+fn tile_known_single_tile() {
+    // n=128, k16=4 → exactly one 128×4 tile; tiled == input.
+    let rows = lcg_bytes(128 * 4, 7);
+    let tiled = tile_scales(&rows, 128, 4);
+    assert_eq!(tiled.len(), 512);
+    assert_eq!(tiled, rows, "single tile is the identity");
+}
+
+#[test]
+fn dequant_synthetic_known() {
+    // Elements [0.5, -1.0, 2.0, 0.0, 0.0, …] × scale 1.0 × scale2 2.0
+    // → [1.0, -2.0, 4.0, 0.0, 0.0, …].
+    // Nibbles (low-first): [1, 10, 4, 0, 0, …] → codes [0xA1, 0x04, 0×6].
+    let codes = [0xA1u8, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let view = Nvfp4View {
+        codes: &codes,
+        scales_tiled: &single_scale_tiled(0x38),
+        n: 1,
+        k16: 1,
+        scale2: 2.0,
+    };
+    let mut out = [0.0f32; 16];
+    dequant(&view, &mut out);
+    assert_eq!(out[0], 1.0, "0.5 × 2.0");
+    assert_eq!(out[1], -2.0, "-1.0 × 2.0");
+    assert_eq!(out[2], 4.0, "2.0 × 2.0");
+    for (i, v) in out.iter().enumerate().skip(3) {
+        assert_eq!(*v, 0.0, "element {i} is zero");
+    }
+}
+
+#[test]
+fn bf16_mirror() {
+    assert_eq!(bf16_to_f32(0x3F80), 1.0);
+    assert_eq!(bf16_to_f32(0x4000), 2.0);
+    assert_eq!(bf16_to_f32(0x0000), 0.0);
+    assert!(bf16_to_f32(0x7FC0).is_nan(), "NaN bits stay NaN");
+    assert_eq!(bf16_to_f32(0xBF80), -1.0);
+    // LE byte pairs: [0x00, 0x3F] → 0x3F00 → 0.5.
+    let v = bf16_bytes_to_f32(&[0x00, 0x3F, 0x00, 0x40]);
+    assert_eq!(v, vec![0.5, 2.0]);
+}

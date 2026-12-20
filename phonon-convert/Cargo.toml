@@ -1,0 +1,17 @@
+[package]
+name = "phonon-convert"
+version = "0.0.0"
+edition = "2024"
+description = "PP1 importer side: safetensors + hf_quant_config parsing"
+license = "MIT"
+
+[dependencies]
+phonon-core = { path = "../phonon-core" }
+phonon-codecs = { path = "../phonon-codecs" }
+memmap2 = "0.9"
+serde = "1"
+serde_json = "1"
+
+[dev-dependencies]
+phonon-mmap = { path = "../phonon-mmap" }
+tempfile = "3"

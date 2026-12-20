@@ -18,7 +18,7 @@ build/
 out/
 
 # ── Model packs & weights — NEVER commit (multi-GB) ───────────
-*.bp1
+*.pp1
 *.safetensors
 *.gguf
 *.ckpt
