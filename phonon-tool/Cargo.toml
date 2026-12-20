@@ -1,0 +1,20 @@
+[package]
+name = "phonon-tool"
+version = "0.0.0"
+edition = "2024"
+description = "ph — PhononPack CLI: convert / inspect / verify"
+license = "MIT"
+
+[[bin]]
+name = "ph"
+path = "src/main.rs"
+
+[dependencies]
+phonon-core = { path = "../phonon-core" }
+phonon-codecs = { path = "../phonon-codecs" }
+phonon-mmap = { path = "../phonon-mmap" }
+phonon-convert = { path = "../phonon-convert" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
