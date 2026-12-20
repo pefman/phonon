@@ -1,0 +1,29 @@
+# phonon CI skeleton (PLAN.md §7 phase 0; §5 discipline).
+#
+# GitHub runners have no GPU: phonon-kernels' build.rs detects the missing
+# nvcc and builds host-only under `phonon_no_cuda`, so this workflow is the
+# Linux compile + unit-test half of the gate. The GPU half — the hello sm_120
+# kernel launching on the RTX 5080 — runs locally on the Linux dev machine
+# (PLAN.md §5, §7); it is cfg'd out on runners, not skipped with a failure.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test:
+    name: build + unit tests (Linux, no GPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build workspace
+        run: cargo build --workspace --locked
+      - name: Unit tests
+        run: cargo test --workspace --locked

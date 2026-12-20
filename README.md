@@ -2,7 +2,7 @@
 
 > A lightning-fast, MoE-only Rust LLM engine for Blackwell GPUs (sm_120 / RTX 50-series) that reads its own open model format — **BarePack (BP1)** — with ironclad test-and-measure discipline.
 
-**Status:** pre-alpha. Design settled — see [PLAN.md](PLAN.md). Toolchain is on the Linux dev machine. Phase 0 still owes the crate skeleton, a hello sm_120 kernel, and the benchmark stub. First release with tokens is v0.2.0 (bare greedy CLI).
+**Status:** pre-alpha. Design settled — see [PLAN.md](PLAN.md). Phase 0 done (2026-12-20): workspace skeleton, hello sm_120 kernel launched on the RTX 5080, CI skeleton, benchmark stub ([docs/benchmarks/](docs/benchmarks/)). First release with tokens is v0.2.0 (bare greedy CLI).
 
 *Not related to other "phonon" projects (fermionresearch/phonon speech recognition, gradium Phonon TTS). Different niche: text-MoE inference on NVIDIA Blackwell.*
 
