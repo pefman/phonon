@@ -27,10 +27,12 @@ models/
 packs/
 
 # ── Golden-trace capture kit (phase 2) — venv + capture outputs ─
-# The kit (run.sh/capture.py/README) is local tooling; only the finished
-# trace artifact gets committed (into tests/golden/ or docs/, decided at
-# check-in time — see golden/README.md).
+# The kit (run.sh/capture.py/README) is local tooling; the finished trace
+# artifact is committed under tests/golden/ (decided at check-in,
+# 2026-12-20 — see tests/golden/README.md). The bare `golden/` pattern
+# matches at any depth, so re-include the checked-in trace dir explicitly.
 golden/
+!tests/golden/
 
 # ── Python glue (python/: calibration + import only) ──────────
 __pycache__/
