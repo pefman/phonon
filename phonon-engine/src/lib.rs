@@ -1,5 +1,7 @@
 //! phonon-engine — Qwen4-35B-A3B-NVFP4 inference engine over PP1 packs.
 
+pub mod registry;
+
 use std::fmt;
 
 /// Engine-level error type.
