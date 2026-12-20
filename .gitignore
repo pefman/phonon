@@ -1,0 +1,52 @@
+# ── Rust / Cargo ──────────────────────────────────────────────
+/target/
+# NOTE: Cargo.lock is intentionally COMMITTED — phonon ships binaries (bp, engine CLI, server).
+
+# ── CUDA / native build artifacts ─────────────────────────────
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.cubin
+*.ptx
+*.fatbin
+build/
+out/
+
+# ── Model packs & weights — NEVER commit (multi-GB) ───────────
+*.bp1
+*.safetensors
+*.gguf
+*.ckpt
+*.onnx
+models/
+packs/
+
+# ── Python glue (python/: calibration + import only) ──────────
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# ── Editors / OS ──────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# ── Secrets / local config ────────────────────────────────────
+.env
+.env.*
+*.pem
+
+# NOTE: docs/benchmarks/ and docs/notes/ ARE committed — that is the
+# versioned speed history + OPT notes (PLAN.md §5–§6). Do not ignore them.
