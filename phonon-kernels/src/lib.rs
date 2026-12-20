@@ -102,6 +102,10 @@ mod cuda {
         fn phonon_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         fn phonon_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         fn phonon_cuda_sync() -> i32;
+        fn phonon_gemm_f32_host(a: *const f32, b: *const f32, c: *mut f32, m: i32, n: i32, k: i32) -> i32;
+        fn phonon_linear_bf16_w_dev(a_dev: *const f32, b_bf16_dev: *const c_void, c_dev: *mut f32, m: i32, n: i32, k: i32) -> i32;
+        fn phonon_gemma_rmsnorm_host(x: *const f32, w: *const f32, out: *mut f32, rows: i32, dim: i32, eps: f32) -> i32;
+        fn phonon_silu_mul_host(gate: *const f32, up: *const f32, out: *mut f32, n: i32) -> i32;
         fn phonon_w4a4_expert_host(
             act_codes: *const u8,
             act_scales: *const u8,
@@ -183,6 +187,50 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f32_host(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize) -> Result<(), CudaError> {
+        if a.len() < m * k || b.len() < n * k || c.len() < m * n {
+            return Err(CudaError(1));
+        }
+        check(unsafe {
+            phonon_gemm_f32_host(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), m as i32, n as i32, k as i32)
+        })
+    }
+
+    pub fn linear_bf16_w_dev(a_dev: &DeviceBuf, b_bf16_dev: &DeviceBuf, c_dev: &mut DeviceBuf, m: usize, n: usize, k: usize) -> Result<(), CudaError> {
+        if a_dev.len_bytes() < m * k * 4 || b_bf16_dev.len_bytes() < n * k * 2 || c_dev.len_bytes() < m * n * 4 {
+            return Err(CudaError(1));
+        }
+        check(unsafe {
+            phonon_linear_bf16_w_dev(
+                a_dev.as_ptr() as *const f32,
+                b_bf16_dev.as_ptr(),
+                c_dev.as_mut_ptr() as *mut f32,
+                m as i32,
+                n as i32,
+                k as i32,
+            )
+        })
+    }
+
+    pub fn gemma_rmsnorm_host(x: &[f32], w: &[f32], out: &mut [f32], rows: usize, dim: usize, eps: f32) -> Result<(), CudaError> {
+        if x.len() < rows * dim || w.len() < dim || out.len() < rows * dim {
+            return Err(CudaError(1));
+        }
+        check(unsafe {
+            phonon_gemma_rmsnorm_host(x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), rows as i32, dim as i32, eps)
+        })
+    }
+
+    pub fn silu_mul_host(gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<(), CudaError> {
+        let n = gate.len();
+        if up.len() != n || out.len() != n {
+            return Err(CudaError(1));
+        }
+        check(unsafe {
+            phonon_silu_mul_host(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), n as i32)
+        })
+    }
+
     pub fn w4a4_expert_host(
         act_codes: &[u8],
         act_scales: &[u8],
@@ -252,6 +300,22 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f32_host(_a: &[f32], _b: &[f32], _c: &mut [f32], _m: usize, _n: usize, _k: usize) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
+    pub fn linear_bf16_w_dev(_a_dev: &DeviceBuf, _b_bf16_dev: &DeviceBuf, _c_dev: &mut DeviceBuf, _m: usize, _n: usize, _k: usize) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
+    pub fn gemma_rmsnorm_host(_x: &[f32], _w: &[f32], _out: &mut [f32], _rows: usize, _dim: usize, _eps: f32) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
+    pub fn silu_mul_host(_gate: &[f32], _up: &[f32], _out: &mut [f32]) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
     pub fn w4a4_expert_host(
         _act_codes: &[u8],
         _act_scales: &[u8],
@@ -268,7 +332,7 @@ mod cuda {
 
 pub use cuda::{
     alloc_bytes, download_bytes, download_f32, hello_inplace, sync, upload_bytes, upload_f32,
-    w4a4_expert_host,
+    gemm_f32_host, gemma_rmsnorm_host, linear_bf16_w_dev, silu_mul_host, w4a4_expert_host,
 };
 
 #[cfg(all(test, phonon_has_cuda))]

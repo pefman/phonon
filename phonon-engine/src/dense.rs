@@ -1,0 +1,374 @@
+//! Dense math ops: CPU reference oracles and CUDA dispatch.
+//!
+//! Includes GemmaRMSNorm (grouped & ungrouped), standard RMSNorm, partial mRoPE,
+//! f32/BF16 linear projections, SiLU-mul, and 4-stream hyper-connection mix/combine.
+
+use phonon_codecs::bf16_to_f32;
+use phonon_kernels::DeviceBuf;
+
+use crate::{EngineError, EngineResult};
+
+#[inline]
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+pub fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+/// Convert raw little-endian BF16 bytes into `Vec<f32>`.
+pub fn bf16_slice_to_f32(bytes: &[u8]) -> Vec<f32> {
+    assert_eq!(bytes.len() % 2, 0);
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for ch in bytes.chunks_exact(2) {
+        out.push(bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]])));
+    }
+    out
+}
+
+/// Round an f32 to BF16 precision (matches PyTorch BF16 intermediate rounding).
+#[inline]
+pub fn round_bf16(x: f32) -> f32 {
+    if x.is_nan() {
+        return x;
+    }
+    let bits = x.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb) & 0xFFFF_0000;
+    f32::from_bits(rounded)
+}
+
+/// GemmaRMSNorm (offset-by-1 affine weight):
+/// `out[r, i] = x[r, i] * rsqrt(mean(x[r]^2) + eps) * (1.0 + w[i])`.
+pub fn gemma_rmsnorm_cpu(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f32) -> Vec<f32> {
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(w.len(), dim);
+    let mut out = vec![0.0f32; rows * dim];
+    for r in 0..rows {
+        let xr = &x[r * dim..(r + 1) * dim];
+        let orow = &mut out[r * dim..(r + 1) * dim];
+        let mean_sq: f32 = xr.iter().map(|&v| v * v).sum::<f32>() / (dim as f32);
+        let inv_rms = 1.0 / (mean_sq + eps).sqrt();
+        for i in 0..dim {
+            orow[i] = xr[i] * inv_rms * (1.0 + w[i]);
+        }
+    }
+    out
+}
+
+/// GroupedGemmaRMSNorm (`common/hyperconnection.py`):
+/// normalizes each `group_size` chunk independently, then scales by `1.0 + w[i]`
+/// where `w` has length `dim = num_groups * group_size`.
+pub fn grouped_gemma_rmsnorm_cpu(
+    x: &[f32],
+    w: &[f32],
+    rows: usize,
+    dim: usize,
+    group_size: usize,
+    eps: f32,
+) -> Vec<f32> {
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(w.len(), dim);
+    assert_eq!(dim % group_size, 0);
+    let num_groups = dim / group_size;
+    let mut out = vec![0.0f32; rows * dim];
+    for r in 0..rows {
+        for g in 0..num_groups {
+            let base = r * dim + g * group_size;
+            let w_base = g * group_size;
+            let xr = &x[base..base + group_size];
+            let mean_sq: f32 = xr.iter().map(|&v| v * v).sum::<f32>() / (group_size as f32);
+            let inv_rms = 1.0 / (mean_sq + eps).sqrt();
+            for i in 0..group_size {
+                out[base + i] = xr[i] * inv_rms * (1.0 + w[w_base + i]);
+            }
+        }
+    }
+    out
+}
+
+/// Standard RMSNorm: `out[r, i] = x[r, i] * rsqrt(mean(x[r]^2) + eps) * w[i]`.
+pub fn rmsnorm_cpu(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f32) -> Vec<f32> {
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(w.len(), dim);
+    let mut out = vec![0.0f32; rows * dim];
+    for r in 0..rows {
+        let xr = &x[r * dim..(r + 1) * dim];
+        let orow = &mut out[r * dim..(r + 1) * dim];
+        let mean_sq: f32 = xr.iter().map(|&v| v * v).sum::<f32>() / (dim as f32);
+        let inv_rms = 1.0 / (mean_sq + eps).sqrt();
+        for i in 0..dim {
+            orow[i] = xr[i] * inv_rms * w[i];
+        }
+    }
+    out
+}
+
+/// Partial mRoPE (NeoX split-half convention) in place on `x` of shape `[T, n_heads, head_dim]`.
+///
+/// Rotates only the first `rotary_dim = (head_dim as f32 * partial_rotary_factor) as usize`
+/// dimensions; the remaining `head_dim - rotary_dim` dimensions are untouched.
+/// For 1D text positions, pass `pos_3d = [p, p, p]` (all 3 mRoPE axes equal).
+pub fn rope_partial_mrope_cpu(
+    x: &mut [f32],
+    t: usize,
+    n_heads: usize,
+    head_dim: usize,
+    positions_3d: &[[u32; 3]],
+    partial_rotary_factor: f32,
+    theta: f64,
+    mrope_section: [usize; 3],
+    interleaved: bool,
+) {
+    assert_eq!(x.len(), t * n_heads * head_dim);
+    assert_eq!(positions_3d.len(), t);
+    let rotary_dim = ((head_dim as f32) * partial_rotary_factor).round() as usize;
+    let half = rotary_dim / 2;
+    assert_eq!(mrope_section.iter().sum::<usize>(), half);
+
+    // Build axis map for each channel in 0..half (matches cpu/qsa_indexer.py::_mrope_axes).
+    let mut axes = vec![0usize; half];
+    if interleaved {
+        for c in 0..half {
+            if c % 3 == 1 && c < mrope_section[1] * 3 {
+                axes[c] = 1;
+            } else if c % 3 == 2 && c < mrope_section[2] * 3 {
+                axes[c] = 2;
+            } else {
+                axes[c] = 0;
+            }
+        }
+    } else {
+        let mut idx = 0;
+        for (ax, &cnt) in mrope_section.iter().enumerate() {
+            for _ in 0..cnt {
+                axes[idx] = ax;
+                idx += 1;
+            }
+        }
+    }
+
+    let inv_freq: Vec<f64> = (0..half)
+        .map(|i| 1.0 / theta.powf((2 * i) as f64 / (rotary_dim as f64)))
+        .collect();
+
+    for tok in 0..t {
+        let pos = positions_3d[tok];
+        let mut cos_v = vec![0.0f32; half];
+        let mut sin_v = vec![0.0f32; half];
+        for i in 0..half {
+            let angle = (pos[axes[i]] as f64) * inv_freq[i];
+            cos_v[i] = angle.cos() as f32;
+            sin_v[i] = angle.sin() as f32;
+        }
+        for h in 0..n_heads {
+            let base = (tok * n_heads + h) * head_dim;
+            for i in 0..half {
+                let x1 = x[base + i];
+                let x2 = x[base + half + i];
+                x[base + i] = x1 * cos_v[i] - x2 * sin_v[i];
+                x[base + half + i] = x2 * cos_v[i] + x1 * sin_v[i];
+            }
+        }
+    }
+}
+
+/// CPU f32 GEMM: `C[m, n] = A[m, k] @ B[n, k]^T`.
+pub fn gemm_f32_cpu(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    assert_eq!(a.len(), m * k);
+    assert_eq!(b.len(), n * k);
+    let mut c = vec![0.0f32; m * n];
+    for r in 0..m {
+        let ar = &a[r * k..(r + 1) * k];
+        for col in 0..n {
+            let br = &b[col * k..(col + 1) * k];
+            let mut acc = 0.0f32;
+            for i in 0..k {
+                acc += ar[i] * br[i];
+            }
+            c[r * n + col] = acc;
+        }
+    }
+    c
+}
+
+/// CPU BF16-weight linear projection: `C[m, n] = A_f32[m, k] @ B_bf16[n, k]^T`.
+pub fn linear_bf16_cpu(a: &[f32], b_bf16: &[u8], m: usize, n: usize, k: usize) -> Vec<f32> {
+    assert_eq!(a.len(), m * k);
+    assert_eq!(b_bf16.len(), n * k * 2);
+    let mut c = vec![0.0f32; m * n];
+    for r in 0..m {
+        let ar = &a[r * k..(r + 1) * k];
+        for col in 0..n {
+            let row_bytes = &b_bf16[col * k * 2..(col + 1) * k * 2];
+            let mut acc = 0.0f32;
+            for i in 0..k {
+                let w = bf16_to_f32(u16::from_le_bytes([row_bytes[2 * i], row_bytes[2 * i + 1]]));
+                acc += ar[i] * w;
+            }
+            c[r * n + col] = acc;
+        }
+    }
+    c
+}
+
+/// CPU SiLU(gate) * up.
+pub fn silu_and_mul_cpu(gate: &[f32], up: &[f32]) -> Vec<f32> {
+    assert_eq!(gate.len(), up.len());
+    gate.iter()
+        .zip(up.iter())
+        .map(|(&g, &u)| silu(g) * u)
+        .collect()
+}
+
+/// GatedResidual hyper-connection `mix` (`common/hyperconnection.py:213-232`).
+///
+/// Inputs:
+/// - `hyper_input`: `[T, hc_count * hidden]`
+/// - `hc_norm_w`: `[hc_count * hidden]` (with `hc_per_branch_norm = true`)
+/// - `mix_down_w`: `[lowrank, hc_count * hidden]`
+/// - `mix_up_w`: `[hc_count * hidden, lowrank]`
+///
+/// Returns `(mixed_input [T, hidden], hyper_input_normed [T, hc_count * hidden])`.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_mix_cpu(
+    hyper_input: &[f32],
+    hc_norm_w: &[f32],
+    mix_down_w: &[f32],
+    mix_up_w: &[f32],
+    t: usize,
+    hc_count: usize,
+    hidden: usize,
+    lowrank: usize,
+    eps: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let hdim = hc_count * hidden;
+    let normed = grouped_gemma_rmsnorm_cpu(hyper_input, hc_norm_w, t, hdim, hidden, eps);
+
+    // gate_down = silu((normed @ mix_down_w^T) / hc_count)
+    let mut gate_down = gemm_f32_cpu(&normed, mix_down_w, t, lowrank, hdim);
+    let inv_hc = 1.0 / (hc_count as f32);
+    for v in &mut gate_down {
+        *v = silu(*v * inv_hc);
+    }
+
+    // gate_up = sigmoid(gate_down @ mix_up_w^T)
+    let mut gate_up = gemm_f32_cpu(&gate_down, mix_up_w, t, hdim, lowrank);
+    for v in &mut gate_up {
+        *v = sigmoid(*v);
+    }
+
+    // mixed[tok, h] = mean_{s in 0..hc_count} (gate_up[tok, s, h] * normed[tok, s, h])
+    let mut mixed = vec![0.0f32; t * hidden];
+    for tok in 0..t {
+        for h in 0..hidden {
+            let mut sum = 0.0f32;
+            for s in 0..hc_count {
+                let idx = tok * hdim + s * hidden + h;
+                sum += gate_up[idx] * normed[idx];
+            }
+            mixed[tok * hidden + h] = sum * inv_hc;
+        }
+    }
+    (mixed, normed)
+}
+
+/// GatedResidual hyper-connection `combine` (`common/hyperconnection.py:234-252`).
+///
+/// `injection = 2.0 * sigmoid((hyper_input_normed @ block_inject_w^T) / hc_count)`
+/// `out[tok, s, h] = hyper_input[tok, s, h] + block_output[tok, h] * injection[tok, s]`.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_combine_cpu(
+    hyper_input: &[f32],
+    hyper_input_normed: &[f32],
+    block_output: &[f32],
+    block_inject_w: &[f32],
+    t: usize,
+    hc_count: usize,
+    hidden: usize,
+) -> Vec<f32> {
+    let hdim = hc_count * hidden;
+    assert_eq!(hyper_input.len(), t * hdim);
+    assert_eq!(hyper_input_normed.len(), t * hdim);
+    assert_eq!(block_output.len(), t * hidden);
+    assert_eq!(block_inject_w.len(), hc_count * hdim);
+
+    let inv_hc = 1.0 / (hc_count as f32);
+    let mut inj = gemm_f32_cpu(hyper_input_normed, block_inject_w, t, hc_count, hdim);
+    for v in &mut inj {
+        *v = 2.0 * sigmoid(*v * inv_hc);
+    }
+
+    let mut out = hyper_input.to_vec();
+    for tok in 0..t {
+        for s in 0..hc_count {
+            let w = inj[tok * hc_count + s];
+            let base = tok * hdim + s * hidden;
+            let b_base = tok * hidden;
+            for h in 0..hidden {
+                out[base + h] += block_output[b_base + h] * w;
+            }
+        }
+    }
+    out
+}
+
+/// GPU-dispatched f32 GEMM (falls back to CPU under `phonon_no_cuda`).
+pub fn gemm_f32_gpu(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> EngineResult<Vec<f32>> {
+    if !phonon_kernels::has_cuda() {
+        return Ok(gemm_f32_cpu(a, b, m, n, k));
+    }
+    let mut c = vec![0.0f32; m * n];
+    phonon_kernels::gemm_f32_host(a, b, &mut c, m, n, k)
+        .map_err(|e| EngineError::Cuda(e.to_string()))?;
+    Ok(c)
+}
+
+/// GPU-dispatched GemmaRMSNorm (falls back to CPU under `phonon_no_cuda`).
+pub fn gemma_rmsnorm_gpu(
+    x: &[f32],
+    w: &[f32],
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) -> EngineResult<Vec<f32>> {
+    if !phonon_kernels::has_cuda() {
+        return Ok(gemma_rmsnorm_cpu(x, w, rows, dim, eps));
+    }
+    let mut out = vec![0.0f32; rows * dim];
+    phonon_kernels::gemma_rmsnorm_host(x, w, &mut out, rows, dim, eps)
+        .map_err(|e| EngineError::Cuda(e.to_string()))?;
+    Ok(out)
+}
+
+/// GPU-dispatched SiLU-mul (falls back to CPU under `phonon_no_cuda`).
+pub fn silu_and_mul_gpu(gate: &[f32], up: &[f32]) -> EngineResult<Vec<f32>> {
+    if !phonon_kernels::has_cuda() {
+        return Ok(silu_and_mul_cpu(gate, up));
+    }
+    let mut out = vec![0.0f32; gate.len()];
+    phonon_kernels::silu_mul_host(gate, up, &mut out)
+        .map_err(|e| EngineError::Cuda(e.to_string()))?;
+    Ok(out)
+}
+
+/// Run a resident-VRAM BF16-weight linear projection: `a_host [m, k] @ w_bf16_dev [n, k]^T -> [m, n]`.
+pub fn linear_bf16_gpu_dev(
+    a_host: &[f32],
+    w_bf16_dev: &DeviceBuf,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> EngineResult<Vec<f32>> {
+    let a_dev = phonon_kernels::upload_f32(a_host).map_err(|e| EngineError::Cuda(e.to_string()))?;
+    let mut c_dev =
+        phonon_kernels::alloc_bytes(m * n * 4).map_err(|e| EngineError::Cuda(e.to_string()))?;
+    phonon_kernels::linear_bf16_w_dev(&a_dev, w_bf16_dev, &mut c_dev, m, n, k)
+        .map_err(|e| EngineError::Cuda(e.to_string()))?;
+    let mut out = vec![0.0f32; m * n];
+    phonon_kernels::download_f32(&c_dev, &mut out)
+        .map_err(|e| EngineError::Cuda(e.to_string()))?;
+    Ok(out)
+}
