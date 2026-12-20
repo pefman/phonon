@@ -4,7 +4,9 @@ pub mod registry;
 pub mod dense;
 pub mod experts;
 pub mod gdn;
+pub mod kv;
 pub mod loader;
+pub mod qsa;
 pub mod tokenizer;
 
 use std::fmt;
