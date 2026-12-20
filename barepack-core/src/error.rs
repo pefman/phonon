@@ -24,6 +24,8 @@ pub enum BpError {
     /// section, section overlap, …).
     Bounds { what: String },
     UnknownSection(String),
+    /// A tensor name is not in the header's tensor map.
+    UnknownTensor(String),
     UnknownCodec(u16),
     /// Model-map / quant-config cross-check failure (importer-side).
     Config(String),
@@ -48,6 +50,7 @@ impl fmt::Display for BpError {
             ),
             BpError::Bounds { what } => write!(f, "bounds violation: {what}"),
             BpError::UnknownSection(name) => write!(f, "unknown section: {name}"),
+            BpError::UnknownTensor(name) => write!(f, "unknown tensor: {name}"),
             BpError::UnknownCodec(id) => write!(f, "unknown codec id: {id}"),
             BpError::Config(e) => write!(f, "config error: {e}"),
         }
