@@ -2,7 +2,7 @@
 
 > A lightning-fast, MoE-only Rust LLM engine for Blackwell GPUs (sm_120 / RTX 50-series) that reads its own open model format — **BarePack (BP1)** — with ironclad test-and-measure discipline.
 
-**Status:** pre-alpha. Design settled — see [PLAN.md](PLAN.md). Phase 0 (toolchain + repo foundations) is next.
+**Status:** pre-alpha. Design settled — see [PLAN.md](PLAN.md). Toolchain is on the Linux dev machine. Phase 0 still owes the crate skeleton, a hello sm_120 kernel, and the benchmark stub. First release with tokens is v0.2.0 (bare greedy CLI).
 
 *Not related to other "phonon" projects (fermionresearch/phonon speech recognition, gradium Phonon TTS). Different niche: text-MoE inference on NVIDIA Blackwell.*
 
@@ -15,13 +15,13 @@
 
 ## Canonical target
 
-`nvidia/Qwen4-35B-A3B-NVFP4` (Apache 2.0) — 40 layers, 256 experts top-8, NVFP4 W4A4 experts, FP8 PLE table. Golden-output reference: vLLM / SGLang on the same checkpoint, same prompts, same seed policy.
+`nvidia/Qwen4-35B-A3B-NVFP4` (Apache 2.0) — 40 layers (30 Gated DeltaNet + 10 Qwen Sparse Attention), 256 experts top-8, NVFP4 W4A4 experts, FP8 PLE table, NVFP4 KV on the QSA layers. Golden-output reference: a frozen vLLM / SGLang trace of that checkpoint, same prompts, same seed policy.
 
 ## Hardware
 
 - Support floor: 12 GB VRAM / 16 GB RAM — runs, degraded speed.
 - Sweet spot: 16 GB+ VRAM / 32 GB+ RAM (RTX 5070 Ti / 5080 class).
-- Linux-first, WSL2 dev loop, single GPU.
+- Linux-only. Dev and test on a Linux machine (RTX 5080, 64 GB RAM class). Single GPU.
 
 ## License
 
