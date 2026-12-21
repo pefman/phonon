@@ -4,6 +4,8 @@
 
 <p align="center">
   &nbsp;
+  <a href="https://github.com/pefman/phonon/actions/workflows/ci.yml"><img src="https://github.com/pefman/phonon/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  &nbsp;
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1f6feb" alt="MIT license"></a>
   &nbsp;
   <a href="docs/spec/phonon-format-v1.md"><img src="https://img.shields.io/badge/format-Phonon%20v1-0b3d91" alt="Phonon format v1"></a>

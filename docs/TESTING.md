@@ -11,7 +11,7 @@ Referenced by `AGENTS.md`, `PLAN.md §9.5`, and `docs/superpowers/specs/2026-12-
 cargo test --workspace --locked
 ```
 
-- Hermetic unit and integration tests must pass with zero skips on every commit (local gate; there is no GitHub CI).
+- Hermetic unit and integration tests must pass with zero skips on every commit (local gate). A basic build-only GitHub CI (no GPU) also checks formatting, the release build with the CUDA kernels, and the tests that need no GPU or model pack on every push and pull request; GPU and model tests run only on the local gate.
 - Real-pack and full-model GPU tests are marked `#[ignore]` so the default workspace gate stays fast and safe in any terminal.
 
 ## 2. Real-pack and GPU test rules (GPU machine)
