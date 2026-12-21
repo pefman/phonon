@@ -62,7 +62,7 @@ Text only, one GPU, Linux only. A version ships when its exit gate passes. There
 | v0.5.0 | OpenAI-compatible chat completions, 128K context. | — | — | — | — | — | — |
 | v1.0.0 | Anthropic-compatible messages and an MCP server. | — | — | — | — | — | — |
 
-Speeds are the median of 5 timed runs (after 3 warmups) on the fixed prompt set, per [docs/TESTING.md](docs/TESTING.md) §5. TTFT is the mean across the 3 prompts. Rows are append-only.
+Speeds are the median of 5 timed runs (after 3 warmups) on the fixed prompt set, per [docs/TESTING.md](docs/TESTING.md) §5. TTFT is the mean across the 3 prompts. Rows are append-only. In the v0.3.0 benchmark, the §6 mid-chat and long-context results are **reduced size (approved by Peter 2026-12-21)**: mid-chat ran at 293 prompt tokens instead of ~2K and long-context at 620 instead of ~8K (commit 1f2dc99), because GDN/QSA attention still runs single-threaded on the CPU and the full-size prompts were impractically slow. The full ~2K / ~8K prompts remain the PLAN.md §6 rule and come back once attention runs on the GPU. These two rows are not comparable to future full-size §6 results. The table numbers above (3 golden prompts) are unaffected.
 
 Later, and only if someone needs them: speculative decoding, a slim pack, the vision tower, multi-GPU.
 
