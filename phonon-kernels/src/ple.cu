@@ -200,3 +200,62 @@ extern "C" int phonon_ple_dilated_conv_dev(
     );
     return static_cast<int>(cudaGetLastError());
 }
+
+__global__ void ple_dilated_conv_step_kernel(
+    const float* __restrict__ state_in,
+    float* __restrict__ state_out,
+    const float* __restrict__ conv_input,
+    const float* __restrict__ conv_weight,
+    const float* __restrict__ gated,
+    const float* __restrict__ outer_residual,
+    float* __restrict__ out,
+    int tok, int ch, int klen, int dil, int slen
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+
+    const float* s_in = state_in + static_cast<size_t>(c) * slen;
+    float* s_out = state_out + static_cast<size_t>(c) * slen;
+    const size_t idx = static_cast<size_t>(tok) * ch + c;
+    const float x_cur = conv_input[idx];
+
+    float acc = 0.0f;
+    for (int k = 0; k < klen - 1; ++k) {
+        acc += s_in[k * dil] * conv_weight[static_cast<size_t>(c) * klen + k];
+    }
+    acc += x_cur * conv_weight[static_cast<size_t>(c) * klen + (klen - 1)];
+
+    const float silu_acc = acc / (1.0f + expf(-acc));
+    out[idx] = outer_residual[idx] + gated[idx] + silu_acc;
+
+    for (int i = 0; i < slen - 1; ++i) {
+        s_out[i] = s_in[i + 1];
+    }
+    if (slen > 0) {
+        s_out[slen - 1] = x_cur;
+    }
+}
+
+extern "C" int phonon_ple_dilated_conv_step_dev(
+    const float* state_in_dev,
+    float* state_out_dev,
+    const float* conv_input_dev,
+    const float* conv_weight_dev,
+    const float* gated_dev,
+    const float* outer_residual_dev,
+    float* out_dev,
+    int tok, int ch, int klen, int dil, int slen,
+    void* stream
+) {
+    if (!state_in_dev || !state_out_dev || !conv_input_dev || !conv_weight_dev || !gated_dev ||
+        !outer_residual_dev || !out_dev || tok < 0 || ch <= 0 || klen <= 0 || klen > 8 || slen > 16) {
+        return 1;
+    }
+    const int threads = 256;
+    const int blocks = (ch + threads - 1) / threads;
+    ple_dilated_conv_step_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        state_in_dev, state_out_dev, conv_input_dev, conv_weight_dev, gated_dev, outer_residual_dev,
+        out_dev, tok, ch, klen, dil, slen
+    );
+    return static_cast<int>(cudaGetLastError());
+}

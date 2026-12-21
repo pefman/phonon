@@ -161,6 +161,8 @@ def build_server_cmd(
     port: int,
     context: int,
     kv_cache: str,
+    mtp: str = "off",
+    mtp_draft: int = 1,
 ) -> list[str]:
     cmd = [str(server_bin)]
     if style == "unified":
@@ -175,6 +177,8 @@ def build_server_cmd(
     ]
     if tokenizer is not None:
         cmd += ["--tokenizer", str(tokenizer)]
+    if mtp == "on":
+        cmd += ["--mtp", "on", "--mtp-draft", str(mtp_draft)]
     return cmd
 
 
@@ -811,6 +815,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--label", required=True, help="Output file stem (writes <out>/<label>.md and .json)")
     p.add_argument("--out", default=str(REPO_ROOT / "docs/benchmarks"), help="Output directory")
     p.add_argument("--kv-cache", choices=("nvfp4", "bf16"), default="nvfp4")
+    p.add_argument("--mtp", choices=("on", "off"), default="off", help="MTP speculative decoding (default: off)")
+    p.add_argument("--mtp-draft", type=int, default=1, choices=(1, 2, 3), help="MTP draft length (1..3, default: 1)")
     p.add_argument("--context", type=int, default=0, help="Context length (default: 16384 standard, 36864 extended)")
     p.add_argument("--port", type=int, default=0, help="Local HTTP port (0 = auto ephemeral)")
     p.add_argument("--seed", type=int, default=42)
@@ -827,7 +833,7 @@ def main(argv: list[str] | None = None) -> int:
     port = args.port or find_free_port()
 
     style, server_bin, cli_bin = detect_cli_style(bin_path, srv_arg)
-    server_cmd = build_server_cmd(style, server_bin, model_path, tok_path, port, context, args.kv_cache)
+    server_cmd = build_server_cmd(style, server_bin, model_path, tok_path, port, context, args.kv_cache, args.mtp, args.mtp_draft)
 
     if args.dry_run:
         plan = {

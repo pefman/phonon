@@ -159,6 +159,7 @@ pub struct ModelObject {
     pub owned_by: &'static str,
     pub context_length: usize,
     pub max_model_len: usize,
+    pub mtp: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +249,7 @@ mod tests {
                 owned_by: "phonon",
                 context_length: 131072,
                 max_model_len: 131072,
+                mtp: false,
             }],
         };
         let v: serde_json::Value = serde_json::to_value(&models).unwrap();

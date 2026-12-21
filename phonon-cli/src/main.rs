@@ -29,6 +29,8 @@ pub struct CliArgs {
     pub max_seq_len: usize,
     pub kv_mode: KvMode,
     pub tier: TierOpts,
+    pub mtp: bool,
+    pub mtp_draft: usize,
 }
 
 const USAGE_SHORT: &str = "Usage:
@@ -46,6 +48,8 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
     let mut max_tokens = 64usize;
     let mut max_seq_len = 8192usize;
     let mut kv_mode = KvMode::Nvfp4;
+    let mut mtp = false;
+    let mut mtp_draft = 1usize;
     let mut mode: Option<Mode> = None;
 
     let mut i = 0usize;
@@ -63,6 +67,8 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                     max_seq_len,
                     kv_mode,
                     tier,
+                    mtp,
+                    mtp_draft,
                 });
             }
             "-V" | "--version" => {
@@ -74,6 +80,8 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                     max_seq_len,
                     kv_mode,
                     tier,
+                    mtp,
+                    mtp_draft,
                 });
             }
             "--model" => {
@@ -104,6 +112,24 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                 if max_seq_len == 0 {
                     return Err("--context must be >= 1".into());
                 }
+                i += 2;
+            }
+            "--mtp" => {
+                let v = args.get(i + 1).ok_or("--mtp requires on or off")?;
+                mtp = match v.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("invalid --mtp '{v}' (expected on|off)")),
+                };
+                i += 2;
+            }
+            "--mtp-draft" => {
+                let v = args.get(i + 1).ok_or("--mtp-draft requires 1..=3")?;
+                let n: usize = v.parse().map_err(|_| format!("invalid --mtp-draft '{v}' (expected 1..=3)"))?;
+                if !(1..=3).contains(&n) {
+                    return Err(format!("invalid --mtp-draft '{v}' (expected 1..=3)"));
+                }
+                mtp_draft = n;
                 i += 2;
             }
             "--kv-cache" => {
@@ -146,6 +172,8 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
         max_seq_len,
         kv_mode,
         tier,
+        mtp,
+        mtp_draft,
     })
 }
 
@@ -161,6 +189,8 @@ Flags:
   --max-tokens <N>               Maximum generated tokens per turn (default: 64)
   --context <TOKENS>             Context / KV cache length in tokens (default: 8192; 131072 for 128K)
   --kv-cache <nvfp4|bf16>        QSA KV-cache representation (default: nvfp4)
+  --mtp <on|off>                 MTP speculative decoding (default: off)
+  --mtp-draft <1|2|3>            MTP draft tokens per step (default: 1)
 {TIER_FLAGS_HELP}
   --save-expert-profile <PATH>   Write observed routing counts to JSON after run
   -h, --help                     Show this help
@@ -200,6 +230,8 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
         mlock_host: false,
         upload_dense_to_vram: true,
         tier: cli.tier,
+        mtp: cli.mtp,
+        mtp_draft: cli.mtp_draft,
     };
     let mut engine = Engine::load(&cli.model, Some(&tokenizer_dir), opts)
         .map_err(|e| format!("failed to load engine: {e}"))?;
@@ -318,7 +350,7 @@ Run `phonon <command> --help` for its flags.
 
 /// Flags of `chat`/`run` that take a value (used to find the `run` prompt).
 const VALUE_FLAGS: &[&str] = &[
-    "--model", "--tokenizer", "--max-tokens", "--context", "--kv-cache", "--vram-reserve",
+    "--model", "--tokenizer", "--max-tokens", "--context", "--kv-cache", "--mtp", "--mtp-draft", "--vram-reserve",
     "--max-vram", "--ram-reserve", "--max-ram", "--vram-experts", "--ram-experts",
     "--ngram-location", "--ngram-cache", "--expert-profile", "--save-expert-profile",
 ];
@@ -500,5 +532,15 @@ mod tests {
         assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--context", "0"]), TierOpts::default()).is_err());
         assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--max-seq-len", "8192"]), TierOpts::default()).is_err());
         assert!(parse_args_with_base_tier(&s(&["run"]), TierOpts::default()).is_err());
+        // MTP flags
+        let a = parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--mtp", "on", "--mtp-draft", "2", "run", "hi"]), TierOpts::default()).unwrap();
+        assert!(a.mtp);
+        assert_eq!(a.mtp_draft, 2);
+        let b = parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--mtp", "off", "run", "hi"]), TierOpts::default()).unwrap();
+        assert!(!b.mtp);
+        assert_eq!(b.mtp_draft, 1);
+        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--mtp", "maybe"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--mtp-draft", "0"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--mtp-draft", "4"]), TierOpts::default()).is_err());
     }
 }

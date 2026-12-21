@@ -266,6 +266,7 @@ mod cuda {
         fn phonon_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         fn phonon_cuda_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
         fn phonon_cuda_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
+        fn phonon_cuda_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
         fn phonon_cuda_memset_async(dst: *mut c_void, value: i32, bytes: usize, stream: *mut c_void) -> i32;
         fn phonon_cuda_sync() -> i32;
         fn phonon_cuda_mem_get_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
@@ -629,6 +630,75 @@ mod cuda {
             slen: i32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_hc_add_broadcast_dev(
+            h_dev: *mut f32,
+            emb_dev: *const f32,
+            t: i32,
+            hc_count: i32,
+            hidden: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_gemma_rmsnorm_dev(
+            x_dev: *const f32,
+            w_dev: *const f32,
+            out_dev: *mut f32,
+            rows: i32,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_argmax_top5_row_dev(
+            logits_dev: *const f32,
+            logits_row_offset: usize,
+            scratch_dev: *mut c_void,
+            out_ids_dev: *mut u32,
+            out_offset: usize,
+            out_lps_dev: *mut f32,
+            vocab_size: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_gdn_conv1d_silu_step_dev(
+            qkv_in: *const f32,
+            tok_offset: usize,
+            state_in: *const f32,
+            state_out: *mut f32,
+            conv_w: *const f32,
+            qkv_act: *mut f32,
+            qkv_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_gdn_decode_split_step_dev(
+            qkv_act: *const f32,
+            a_in: *const f32,
+            b_in: *const f32,
+            z_in: *const f32,
+            tok_offset: usize,
+            a_log: *const f32,
+            dt_bias: *const f32,
+            norm_w: *const f32,
+            ssm_in: *const f32,
+            ssm_out: *mut f32,
+            out: *mut f32,
+            num_k_heads: i32,
+            num_v_heads: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_ple_dilated_conv_step_dev(
+            state_in_dev: *const f32,
+            state_out_dev: *mut f32,
+            conv_input_dev: *const f32,
+            conv_weight_dev: *const f32,
+            gated_dev: *const f32,
+            outer_residual_dev: *const f32,
+            out_dev: *mut f32,
+            tok: i32,
+            ch: i32,
+            klen: i32,
+            dil: i32,
+            slen: i32,
+            stream: *mut c_void,
+        ) -> i32;
     }
 
     fn check(code: i32) -> Result<(), CudaError> {
@@ -816,6 +886,27 @@ mod cuda {
         let src_ptr = unsafe { (src.as_ptr() as *const u8).add(src_offset) as *const c_void };
         check(unsafe {
             phonon_cuda_memcpy_d2h_async(dst.as_mut_ptr() as *mut c_void, src_ptr, dst.len(), stream.raw())
+        })
+    }
+
+    pub fn copy_d2d_async(
+        dst: &mut DeviceBuf,
+        dst_offset: usize,
+        src: &DeviceBuf,
+        src_offset: usize,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        if dst_offset + bytes > dst.len_bytes() || src_offset + bytes > src.len_bytes() {
+            return Err(CudaError(1));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let dst_ptr = unsafe { (dst.as_mut_ptr() as *mut u8).add(dst_offset) as *mut c_void };
+        let src_ptr = unsafe { (src.as_ptr() as *const u8).add(src_offset) as *const c_void };
+        check(unsafe {
+            phonon_cuda_memcpy_d2d_async(dst_ptr, src_ptr, bytes, stream.raw())
         })
     }
 
@@ -1908,6 +1999,172 @@ mod cuda {
             )
         })
     }
+
+    pub fn hc_add_broadcast_dev(
+        h_dev: &mut DeviceBuf,
+        emb_dev: &DeviceBuf,
+        t: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_hc_add_broadcast_dev(
+                h_dev.as_mut_ptr() as *mut f32,
+                emb_dev.as_ptr() as *const f32,
+                t as i32,
+                hc_count as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn gemma_rmsnorm_dev(
+        x_dev: &DeviceBuf,
+        w_dev: &DeviceBuf,
+        out_dev: &mut DeviceBuf,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_gemma_rmsnorm_dev(
+                x_dev.as_ptr() as *const f32,
+                w_dev.as_ptr() as *const f32,
+                out_dev.as_mut_ptr() as *mut f32,
+                rows as i32,
+                dim as i32,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn argmax_top5_row_dev(
+        logits_dev: &DeviceBuf,
+        logits_row_offset: usize,
+        scratch_dev: &mut DeviceBuf,
+        out_ids_dev: &mut DeviceBuf,
+        out_offset: usize,
+        out_lps_dev: &mut DeviceBuf,
+        vocab_size: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_argmax_top5_row_dev(
+                logits_dev.as_ptr() as *const f32,
+                logits_row_offset,
+                scratch_dev.as_mut_ptr() as *mut c_void,
+                out_ids_dev.as_mut_ptr() as *mut u32,
+                out_offset,
+                out_lps_dev.as_mut_ptr() as *mut f32,
+                vocab_size as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_conv1d_silu_step_dev(
+        qkv_in: &DeviceBuf,
+        tok_offset: usize,
+        state_in: &DeviceBuf,
+        state_out: &mut DeviceBuf,
+        conv_w: &DeviceBuf,
+        qkv_act: &mut DeviceBuf,
+        qkv_dim: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_gdn_conv1d_silu_step_dev(
+                qkv_in.as_ptr() as *const f32,
+                tok_offset,
+                state_in.as_ptr() as *const f32,
+                state_out.as_mut_ptr() as *mut f32,
+                conv_w.as_ptr() as *const f32,
+                qkv_act.as_mut_ptr() as *mut f32,
+                qkv_dim as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_decode_split_step_dev(
+        qkv_act: &DeviceBuf,
+        a_in: &DeviceBuf,
+        b_in: &DeviceBuf,
+        z_in: &DeviceBuf,
+        tok_offset: usize,
+        a_log: &DeviceBuf,
+        dt_bias: &DeviceBuf,
+        norm_w: &DeviceBuf,
+        ssm_in: &DeviceBuf,
+        ssm_out: &mut DeviceBuf,
+        out: &mut DeviceBuf,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_gdn_decode_split_step_dev(
+                qkv_act.as_ptr() as *const f32,
+                a_in.as_ptr() as *const f32,
+                b_in.as_ptr() as *const f32,
+                z_in.as_ptr() as *const f32,
+                tok_offset,
+                a_log.as_ptr() as *const f32,
+                dt_bias.as_ptr() as *const f32,
+                norm_w.as_ptr() as *const f32,
+                ssm_in.as_ptr() as *const f32,
+                ssm_out.as_mut_ptr() as *mut f32,
+                out.as_mut_ptr() as *mut f32,
+                num_k_heads as i32,
+                num_v_heads as i32,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_dilated_conv_step_dev(
+        state_in_dev: &DeviceBuf,
+        state_out_dev: &mut DeviceBuf,
+        conv_input_dev: &DeviceBuf,
+        conv_weight_dev: &DeviceBuf,
+        gated_dev: &DeviceBuf,
+        outer_residual_dev: &DeviceBuf,
+        out_dev: &mut DeviceBuf,
+        tok: usize,
+        ch: usize,
+        klen: usize,
+        dil: usize,
+        slen: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_ple_dilated_conv_step_dev(
+                state_in_dev.as_ptr() as *const f32,
+                state_out_dev.as_mut_ptr() as *mut f32,
+                conv_input_dev.as_ptr() as *const f32,
+                conv_weight_dev.as_ptr() as *const f32,
+                gated_dev.as_ptr() as *const f32,
+                outer_residual_dev.as_ptr() as *const f32,
+                out_dev.as_mut_ptr() as *mut f32,
+                tok as i32,
+                ch as i32,
+                klen as i32,
+                dil as i32,
+                slen as i32,
+                stream.raw(),
+            )
+        })
+    }
 }
 
 #[cfg(phonon_no_cuda)]
@@ -2103,12 +2360,12 @@ mod cuda {
 }
 
 pub use cuda::{
-    alloc_bytes, alloc_pinned_bytes, gdn_conv1d_silu_dev, qsa_gqa_dev, qsa_prep_and_kv_append_dev, gdn_recurrence_gated_norm_dev, mem_get_info, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
+    alloc_bytes, alloc_pinned_bytes, gdn_conv1d_silu_dev, qsa_gqa_dev, qsa_prep_and_kv_append_dev, gdn_recurrence_gated_norm_dev, mem_get_info, alloc_pinned_wc_bytes, copy_d2d_async, copy_d2h_async, copy_h2d_async, create_event, create_stream,
     download_bytes, download_f32, event_record, CudaGraphExec, graph_launch, stream_begin_capture, stream_end_capture_instantiate, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
     hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, linear_bf16_w_dev_async, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
     moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,
     alloc_pinned_mapped_bytes, moe_weighted_reduce_meta_ptr, nvfp4_fused_gate_up_silu_quant_decode_meta_ptr, nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_meta_ptr, nvfp4_grouped_gemm_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr, nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr, upload_bytes, upload_f32, w4a4_expert_host,
-    argmax_top5_dev, embed_repeat_hc_dev, hc_mix_bf16_offset_dev, ple_dilated_conv_dev, ple_gate_dev, router_topk_softmax_dev, shared_add_hc_combine_bf16_dev, shared_expert_add_dev, shared_expert_gate_up_silu_sgate_dev, silu_mul_dev,
+    argmax_top5_dev, argmax_top5_row_dev, embed_repeat_hc_dev, gdn_conv1d_silu_step_dev, gdn_decode_split_step_dev, gemma_rmsnorm_dev, hc_add_broadcast_dev, hc_mix_bf16_offset_dev, ple_dilated_conv_dev, ple_dilated_conv_step_dev, ple_gate_dev, router_topk_softmax_dev, shared_add_hc_combine_bf16_dev, shared_expert_add_dev, shared_expert_gate_up_silu_sgate_dev, silu_mul_dev,
 };
 
 #[cfg(test)]

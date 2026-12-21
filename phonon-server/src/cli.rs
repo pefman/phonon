@@ -29,6 +29,8 @@ Options:
   --context <TOKENS>             Context / KV cache length in tokens (default: 8192; 131072 for 128K)
   --thinking <on|off>            Default thinking mode when request does not specify (env PHONON_THINKING; default: on)
   --progress <on|off>            Live per-request progress line on stderr (env PHONON_PROGRESS; default: on when stderr is a terminal)
+  --mtp <on|off>                 MTP speculative decoding (default: off)
+  --mtp-draft <1|2|3>            MTP draft tokens per step (default: 1)
 
 Memory tiering:
 {TIER_FLAGS_HELP}
@@ -84,6 +86,8 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         },
         Err(_) => None,
     };
+    let mut mtp = false;
+    let mut mtp_draft = 1usize;
     let mut default_thinking = match std::env::var("PHONON_THINKING") {
         Ok(val) if !val.trim().is_empty() => match parse_thinking_flag(&val) {
             Some(b) => b,
@@ -199,6 +203,35 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                 }
                 i += 2;
             }
+            "--mtp" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("phonon-server: --mtp requires on|off");
+                    return ExitCode::FAILURE;
+                };
+                mtp = match val.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        eprintln!("phonon-server: invalid --mtp '{val}' (expected on|off)");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                i += 2;
+            }
+            "--mtp-draft" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("phonon-server: --mtp-draft requires 1..=3");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<usize>() {
+                    Ok(n) if (1..=3).contains(&n) => mtp_draft = n,
+                    _ => {
+                        eprintln!("phonon-server: invalid --mtp-draft '{val}' (expected 1..=3)");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             "--thinking" => {
                 match args.get(i + 1).and_then(|s| parse_thinking_flag(s)) {
                     Some(b) => default_thinking = b,
@@ -259,6 +292,8 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
             kv_mode,
             max_seq_len: context,
             tier,
+            mtp,
+            mtp_draft,
             ..Default::default()
         },
     ) {

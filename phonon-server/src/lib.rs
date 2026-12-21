@@ -44,6 +44,7 @@ pub struct AppState {
     pub tok: Arc<Tok>,
     pub model_id: String,
     pub max_seq_len: usize,
+    pub mtp_active: bool,
     pub default_thinking: bool,
     pub im_end_id: Option<u32>,
     pub created_ts: u64,
@@ -61,6 +62,7 @@ impl AppState {
         default_thinking: bool,
     ) -> Self {
         let max_seq_len = engine.max_seq_len();
+        let mtp_active = engine.mtp_active();
         let im_end_id = tok.token_to_id("<|im_end|>");
         Self {
             engine: Arc::new(Mutex::new(engine)),
@@ -68,6 +70,7 @@ impl AppState {
             tok: Arc::new(tok),
             model_id: model_id.into(),
             max_seq_len,
+            mtp_active,
             default_thinking,
             im_end_id,
             created_ts: now_unix(),
@@ -127,6 +130,7 @@ async fn handle_models(State(state): State<AppState>) -> Json<ModelsResponse> {
             owned_by: "phonon",
             context_length: state.max_seq_len,
             max_model_len: state.max_seq_len,
+            mtp: state.mtp_active,
         }],
     })
 }

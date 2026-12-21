@@ -1400,39 +1400,46 @@ extern "C" int phonon_qsa_gqa_dev(
     const bool use_warp_gqa = (group >= 1 && group <= 8);
     const bool use_flash_gqa = (group == 1 || group == 2 || group == 4 || group == 8);
 
-    if (T == 1) {
-        const int causal_len = start_pos + 1;
-        if (causal_len >= 128 && max_splits >= 2) {
-            int splits = (causal_len + 63) / 64;
-            if (splits > max_splits) splits = max_splits;
-            if (use_warp_gqa) {
-                dim3 g1(nkv, splits, 1);
-                qsa_gqa_split_stage1_warp_kernel<<<g1, group * 32, 0, s>>>(
-                    q_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
-                    partial_acc, partial_m, partial_l, causal_len, nh, nkv, splits, is_bf16
+    if (T <= 4) {
+        const size_t tok_stride = static_cast<size_t>(nh) * 256;
+        for (int tok = 0; tok < T; ++tok) {
+            const float* q_tok = q_in + static_cast<size_t>(tok) * tok_stride;
+            const float* g_tok = gate_in + static_cast<size_t>(tok) * tok_stride;
+            float* o_tok = out + static_cast<size_t>(tok) * tok_stride;
+            const int tok_pos = start_pos + tok;
+            const int causal_len = tok_pos + 1;
+            if (causal_len >= 128 && max_splits >= 2) {
+                int splits = (causal_len + 63) / 64;
+                if (splits > max_splits) splits = max_splits;
+                if (use_warp_gqa) {
+                    dim3 g1(nkv, splits, 1);
+                    qsa_gqa_split_stage1_warp_kernel<<<g1, group * 32, 0, s>>>(
+                        q_tok, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+                        partial_acc, partial_m, partial_l, causal_len, nh, nkv, splits, is_bf16
+                    );
+                } else {
+                    dim3 g1(nh, splits, 1);
+                    qsa_gqa_split_stage1_kernel<<<g1, 256, 0, s>>>(
+                        q_tok, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+                        partial_acc, partial_m, partial_l, causal_len, nh, nkv, splits, is_bf16
+                    );
+                }
+                qsa_gqa_split_stage2_kernel<<<nh, 256, 0, s>>>(
+                    partial_acc, partial_m, partial_l, g_tok, o_tok, nh, splits
+                );
+            } else if (use_warp_gqa) {
+                dim3 grid(nkv, 1, 1);
+                qsa_gqa_direct_warp_kernel<<<grid, group * 32, 0, s>>>(
+                    q_tok, g_tok, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+                    o_tok, tok_pos, 1, nh, nkv, is_bf16
                 );
             } else {
-                dim3 g1(nh, splits, 1);
-                qsa_gqa_split_stage1_kernel<<<g1, 256, 0, s>>>(
-                    q_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
-                    partial_acc, partial_m, partial_l, causal_len, nh, nkv, splits, is_bf16
+                dim3 grid(nh, 1, 1);
+                qsa_gqa_direct_kernel<<<grid, 256, 0, s>>>(
+                    q_tok, g_tok, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+                    o_tok, tok_pos, 1, nh, nkv, is_bf16
                 );
             }
-            qsa_gqa_split_stage2_kernel<<<nh, 256, 0, s>>>(
-                partial_acc, partial_m, partial_l, gate_in, out, nh, splits
-            );
-        } else if (use_warp_gqa) {
-            dim3 grid(nkv, 1, 1);
-            qsa_gqa_direct_warp_kernel<<<grid, group * 32, 0, s>>>(
-                q_in, gate_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
-                out, start_pos, 1, nh, nkv, is_bf16
-            );
-        } else {
-            dim3 grid(nh, 1, 1);
-            qsa_gqa_direct_kernel<<<grid, 256, 0, s>>>(
-                q_in, gate_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
-                out, start_pos, 1, nh, nkv, is_bf16
-            );
         }
     } else if (use_flash_gqa && T >= 16) {
         constexpr size_t FLASH_SMEM_BYTES = 80 * 1024;

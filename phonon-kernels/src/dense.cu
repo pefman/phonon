@@ -107,6 +107,64 @@ __global__ void linear_bf16_w_warp_kernel(
     }
 }
 
+// Multi-row bit-identical BF16-weight GEMV for m in {2, 3, 4}:
+// Loads each uint4 weight vector ONCE and accumulates all M_ROWS in the exact
+// same lane / K-loop order as linear_bf16_w_warp_kernel (bitwise identical to m == 1).
+template <int M_ROWS>
+__global__ void linear_bf16_w_warp_multi_kernel(
+    const float* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b,
+    float* __restrict__ c,
+    int n, int k
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col = blockIdx.x * 8 + warp_id;
+    if (col >= n) return;
+
+    const uint4* b8 = reinterpret_cast<const uint4*>(b + static_cast<size_t>(col) * k);
+    const int k8 = k >> 3;
+
+    float acc[M_ROWS];
+    #pragma unroll
+    for (int r = 0; r < M_ROWS; ++r) acc[r] = 0.0f;
+
+    for (int i = lane; i < k8; i += 32) {
+        uint4 bv = b8[i];
+        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);
+        float2 f0 = __bfloat1622float2(bp[0]);
+        float2 f1 = __bfloat1622float2(bp[1]);
+        float2 f2 = __bfloat1622float2(bp[2]);
+        float2 f3 = __bfloat1622float2(bp[3]);
+
+        #pragma unroll
+        for (int r = 0; r < M_ROWS; ++r) {
+            const float4* a4 = reinterpret_cast<const float4*>(a + static_cast<size_t>(r) * k);
+            float4 av0 = a4[2 * i];
+            float4 av1 = a4[2 * i + 1];
+            acc[r] = __fadd_rn(acc[r], __fmul_rn(av0.x, f0.x));
+            acc[r] = __fadd_rn(acc[r], __fmul_rn(av0.y, f0.y));
+            acc[r] = __fadd_rn(acc[r], __fmul_rn(av0.z, f1.x));
+            acc[r] = __fadd_rn(acc[r], __fmul_rn(av0.w, f1.y));
+            acc[r] = __fadd_rn(acc[r], __fmul_rn(av1.x, f2.x));
+            acc[r] = __fadd_rn(acc[r], __fmul_rn(av1.y, f2.y));
+            acc[r] = __fadd_rn(acc[r], __fmul_rn(av1.z, f3.x));
+            acc[r] = __fadd_rn(acc[r], __fmul_rn(av1.w, f3.y));
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < M_ROWS; ++r) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[r] += __shfl_down_sync(0xffffffffu, acc[r], offset);
+        }
+        if (lane == 0) {
+            c[static_cast<size_t>(r) * n + col] = acc[r];
+        }
+    }
+}
+
 __global__ void f32_to_bf16_kernel(
     const float* __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
@@ -191,6 +249,18 @@ int launch_linear_bf16_async_impl(
 
     static int scalar_gemv = -1; if (scalar_gemv < 0) { const char* e = getenv("PHONON_SCALAR_GEMV"); scalar_gemv = (e && e[0] == '1') ? 1 : 0; }
     if (!scalar_gemv && (k & 7) == 0) {
+        if (m == 2) {
+            linear_bf16_w_warp_multi_kernel<2><<<(n + 7) / 8, 256, 0, st>>>(a_dev, b_bf16_dev, c_dev, n, k);
+            return static_cast<int>(cudaGetLastError());
+        }
+        if (m == 3) {
+            linear_bf16_w_warp_multi_kernel<3><<<(n + 7) / 8, 256, 0, st>>>(a_dev, b_bf16_dev, c_dev, n, k);
+            return static_cast<int>(cudaGetLastError());
+        }
+        if (m == 4) {
+            linear_bf16_w_warp_multi_kernel<4><<<(n + 7) / 8, 256, 0, st>>>(a_dev, b_bf16_dev, c_dev, n, k);
+            return static_cast<int>(cudaGetLastError());
+        }
         dim3 grid((n + 7) / 8, m);
         linear_bf16_w_warp_kernel<<<grid, 256, 0, st>>>(a_dev, b_bf16_dev, c_dev, m, n, k);
         return static_cast<int>(cudaGetLastError());
@@ -1465,4 +1535,68 @@ extern "C" int phonon_shared_expert_gate_up_silu_sgate_dev(
         t, inter, hidden
     );
     return static_cast<int>(cudaGetLastError());
+}
+
+// Add emb [t, hidden] to every HC branch of h [t, hc_count * hidden] in-place.
+__global__ void hc_add_broadcast_kernel(
+    float* __restrict__ h,
+    const float* __restrict__ emb,
+    int t, int hc_count, int hidden
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int hdim = hc_count * hidden;
+    const int total = t * hdim;
+    if (idx >= total) return;
+    const int tok = idx / hdim;
+    const int col = idx % hidden;
+    h[idx] += emb[static_cast<size_t>(tok) * hidden + col];
+}
+
+extern "C" int phonon_hc_add_broadcast_dev(
+    float* h_dev,
+    const float* emb_dev,
+    int t, int hc_count, int hidden,
+    void* stream
+) {
+    if (!h_dev || !emb_dev || t <= 0 || hc_count <= 0 || hidden <= 0) return 1;
+    const int total = t * hc_count * hidden;
+    const int blocks = (total + 255) / 256;
+    hc_add_broadcast_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        h_dev, emb_dev, t, hc_count, hidden
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_gemma_rmsnorm_dev(
+    const float* x_dev,
+    const float* w_dev,
+    float* out_dev,
+    int rows, int dim, float eps,
+    void* stream
+) {
+    if (!x_dev || !w_dev || !out_dev || rows <= 0 || dim <= 0) return 1;
+    gemma_rmsnorm_kernel<<<rows, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        x_dev, w_dev, out_dev, rows, dim, eps
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_argmax_top5_row_dev(
+    const float* logits_dev,
+    size_t logits_row_offset,
+    void* scratch_dev,
+    unsigned int* out_ids_dev,
+    size_t out_offset,
+    float* out_lps_dev,
+    int vocab_size,
+    void* stream
+) {
+    return phonon_argmax_top5_dev(
+        logits_dev + logits_row_offset,
+        scratch_dev,
+        out_ids_dev + out_offset,
+        out_lps_dev + out_offset,
+        vocab_size,
+        stream
+    );
 }

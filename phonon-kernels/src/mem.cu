@@ -75,6 +75,13 @@ extern "C" int phonon_cuda_memcpy_d2h_async(void* dst, const void* src, size_t b
         dst, src, bytes, cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(stream)));
 }
 
+extern "C" int phonon_cuda_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream) {
+    if (bytes == 0) return 0;
+    if (dst == nullptr || src == nullptr) return 1;
+    return static_cast<int>(cudaMemcpyAsync(
+        dst, src, bytes, cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)));
+}
+
 extern "C" int phonon_cuda_memset_async(void* dst, int value, size_t bytes, void* stream) {
     if (bytes == 0) return 0;
     if (dst == nullptr) return 1;

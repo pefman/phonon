@@ -192,6 +192,20 @@ impl EngineWeights {
         self.ngram_section_bytes
     }
 
+    pub fn has_mtp(&self) -> bool {
+        self.pack.header().tensors.contains_key("mtp.fc_embedding.weight")
+    }
+
+    pub fn mtp_section_bytes(&self) -> usize {
+        self.pack
+            .header()
+            .sections
+            .iter()
+            .find(|s| s.name == "mtp")
+            .map(|s| s.size)
+            .unwrap_or(0)
+    }
+
     /// Hint to the OS to drop file-backed page cache for the experts mmap section.
     pub fn advise_dontneed_experts(&self) {
         if self.mlocked_experts_bytes > 0 {
@@ -246,6 +260,13 @@ impl EngineWeights {
 
     pub fn ngram_info(&self) -> Option<&NgramInfo> {
         self.pack.header().ngram.as_ref()
+    }
+
+    /// Borrow the raw bytes and record metadata of an MTP-section tensor.
+    pub fn mtp_tensor_bytes(&self, name: &str) -> EngineResult<(&TensorRecord, &[u8])> {
+        let rec = self.pack.tensor(name)?;
+        let sec = self.pack.section(&rec.section)?;
+        Ok((rec, &sec[rec.offset..rec.offset + rec.size]))
     }
 
     /// Borrow the raw bytes and record metadata of a named tensor.

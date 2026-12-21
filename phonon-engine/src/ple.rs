@@ -591,6 +591,7 @@ pub struct PleStateGpu {
     pub dilation: usize,
     pub conv_state_len: usize,
     pub conv_state: phonon_kernels::DeviceBuf,
+    pub conv_snaps: Vec<phonon_kernels::DeviceBuf>,
     pub norm_key_w: phonon_kernels::DeviceBuf,
     pub norm_query_w: phonon_kernels::DeviceBuf,
     pub norm_conv_w: phonon_kernels::DeviceBuf,
@@ -622,6 +623,7 @@ impl PleStateGpu {
             dilation,
             conv_state_len,
             conv_state,
+            conv_snaps: Vec::new(),
             norm_key_w: phonon_kernels::upload_f32(norm_key_w).map_err(map_err)?,
             norm_query_w: phonon_kernels::upload_f32(norm_query_w).map_err(map_err)?,
             norm_conv_w: phonon_kernels::upload_f32(norm_conv_w).map_err(map_err)?,
@@ -633,5 +635,23 @@ impl PleStateGpu {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let len = self.conv_state.len_bytes();
         phonon_kernels::memset_zero_async(&mut self.conv_state, 0, len, stream).map_err(map_err)
+    }
+
+    pub fn alloc_mtp_snaps(&mut self, slots: usize, stream: &phonon_kernels::CudaStream) -> EngineResult<usize> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let len = self.conv_state.len_bytes();
+        self.conv_snaps.clear();
+        let mut total = 0usize;
+        for _ in 0..slots {
+            let mut cs = phonon_kernels::alloc_bytes(len).map_err(map_err)?;
+            phonon_kernels::memset_zero_async(&mut cs, 0, len, stream).map_err(map_err)?;
+            total += len;
+            self.conv_snaps.push(cs);
+        }
+        Ok(total)
+    }
+
+    pub fn commit_mtp_snap(&mut self, accepted_idx: usize) {
+        std::mem::swap(&mut self.conv_state, &mut self.conv_snaps[accepted_idx]);
     }
 }
