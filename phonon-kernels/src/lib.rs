@@ -215,6 +215,12 @@ mod cuda {
         fn phonon_cuda_memset_async(dst: *mut c_void, value: i32, bytes: usize, stream: *mut c_void) -> i32;
         fn phonon_cuda_sync() -> i32;
         fn phonon_cuda_mem_get_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+        fn phonon_cuda_stream_begin_capture(stream: *mut c_void) -> i32;
+        fn phonon_cuda_stream_end_capture(stream: *mut c_void, out_graph: *mut *mut c_void) -> i32;
+        fn phonon_cuda_graph_instantiate(graph: *mut c_void, out_exec: *mut *mut c_void) -> i32;
+        fn phonon_cuda_graph_launch(exec: *mut c_void, stream: *mut c_void) -> i32;
+        fn phonon_cuda_graph_destroy(graph: *mut c_void) -> i32;
+        fn phonon_cuda_graph_exec_destroy(exec: *mut c_void) -> i32;
         fn phonon_qsa_prep_and_kv_append_dev(
             q_gate: *const f32,
             k_raw: *const f32,
@@ -581,6 +587,39 @@ mod cuda {
         let mut raw: *mut c_void = std::ptr::null_mut();
         check(unsafe { phonon_cuda_event_create(&mut raw) })?;
         Ok(CudaEvent { raw })
+    }
+
+    /// Owned instantiated CUDA graph executable (cudaGraphExec_t).
+    pub struct CudaGraphExec {
+        raw: *mut c_void,
+    }
+    unsafe impl Send for CudaGraphExec {}
+    unsafe impl Sync for CudaGraphExec {}
+    impl Drop for CudaGraphExec {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { let _ = phonon_cuda_graph_exec_destroy(self.raw); }
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub fn stream_begin_capture(stream: &CudaStream) -> Result<(), CudaError> {
+        check(unsafe { phonon_cuda_stream_begin_capture(stream.raw()) })
+    }
+
+    pub fn stream_end_capture_instantiate(stream: &CudaStream) -> Result<CudaGraphExec, CudaError> {
+        let mut graph: *mut c_void = std::ptr::null_mut();
+        check(unsafe { phonon_cuda_stream_end_capture(stream.raw(), &mut graph) })?;
+        let mut exec: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { phonon_cuda_graph_instantiate(graph, &mut exec) };
+        unsafe { let _ = phonon_cuda_graph_destroy(graph); }
+        check(rc)?;
+        Ok(CudaGraphExec { raw: exec })
+    }
+
+    pub fn graph_launch(exec: &CudaGraphExec, stream: &CudaStream) -> Result<(), CudaError> {
+        check(unsafe { phonon_cuda_graph_launch(exec.raw, stream.raw()) })
     }
 
     pub fn event_record(event: &CudaEvent, stream: &CudaStream) -> Result<(), CudaError> {
@@ -1440,6 +1479,11 @@ mod cuda {
     pub fn create_event() -> Result<CudaEvent, CudaError> {
         Err(CudaError(-1))
     }
+    pub struct CudaGraphExec;
+    pub fn stream_begin_capture(_stream: &CudaStream) -> Result<(), CudaError> { Err(CudaError::NoCuda) }
+    pub fn stream_end_capture_instantiate(_stream: &CudaStream) -> Result<CudaGraphExec, CudaError> { Err(CudaError::NoCuda) }
+    pub fn graph_launch(_exec: &CudaGraphExec, _stream: &CudaStream) -> Result<(), CudaError> { Err(CudaError::NoCuda) }
+
     pub fn event_record(_event: &CudaEvent, _stream: &CudaStream) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
@@ -1565,7 +1609,7 @@ mod cuda {
 
 pub use cuda::{
     alloc_bytes, alloc_pinned_bytes, gdn_conv1d_silu_dev, qsa_gqa_dev, qsa_prep_and_kv_append_dev, gdn_recurrence_gated_norm_dev, mem_get_info, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
-    download_bytes, download_f32, event_record, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
+    download_bytes, download_f32, event_record, CudaGraphExec, graph_launch, stream_begin_capture, stream_end_capture_instantiate, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
     hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, linear_bf16_w_dev_async, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
     moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,
     nvfp4_quant_grouped_act_dev, nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_dev, upload_bytes, upload_f32, w4a4_expert_host,

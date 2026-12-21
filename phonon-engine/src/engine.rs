@@ -236,12 +236,12 @@ impl Engine {
         let mut gdn_weights_gpu = Vec::with_capacity(reg.dims.num_layers);
         let mut qsa_weights_gpu = Vec::with_capacity(reg.dims.num_layers);
         let gdn_ws = if use_gpu_attn {
-            Some(GdnGpuWorkspace::new(gdn_cfg, 512)?)
+            Some(GdnGpuWorkspace::new(gdn_cfg, 1024)?)
         } else {
             None
         };
         let qsa_ws = if use_gpu_attn {
-            Some(QsaGpuWorkspace::new(qsa_cfg, 512)?)
+            Some(QsaGpuWorkspace::new(qsa_cfg, 1024)?)
         } else {
             None
         };
@@ -320,7 +320,7 @@ impl Engine {
                 reg.dims.hidden_size,
                 reg.dims.moe_intermediate_size,
                 reg.dims.num_experts_per_tok,
-                512, // max_chunk_tokens
+                1024, // max_chunk_tokens
                 16,  // slot_experts (2 slots x 16 experts = 54 MiB VRAM + 54 MiB pinned)
             )?)
         } else {
@@ -332,7 +332,7 @@ impl Engine {
                 reg.dims.hc_count,
                 reg.dims.hidden_size,
                 reg.dims.hc_lowrank,
-                512,
+                1024,
             )?)
         } else {
             None
@@ -340,8 +340,8 @@ impl Engine {
 
         let linear_ws = if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
             Some(std::cell::RefCell::new(LinearWorkspace::new(
-                512 * reg.dims.hidden_size * 4,
-                (reg.dims.vocab_size * 4).max(512 * 8192 * 4),
+                64 * reg.dims.hidden_size * 4,
+                (reg.dims.vocab_size * 4).max(64 * 8192 * 4),
             )?))
         } else {
             None
@@ -349,7 +349,7 @@ impl Engine {
 
         let chain_ws = if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
             Some(ChainWorkspace::new(
-                512,
+                1024,
                 reg.dims.hc_count,
                 reg.dims.hidden_size,
                 reg.dims.num_experts,
@@ -852,6 +852,13 @@ impl Engine {
 
         let mut cur_is_a = true;
 
+        let use_graphs = t == 1 && !hooks.is_enabled() && chain.cuda_graphs_enabled;
+        if use_graphs && chain.decode_gdn_pre_router.len() < num_layers {
+            chain.decode_gdn_pre_router.resize_with(num_layers, || None);
+            chain.decode_shared.resize_with(num_layers, || None);
+            chain.decode_post_moe.resize_with(num_layers, || None);
+        }
+
         // 2. 40 decoder layers — all activations stay resident on GPU
         for li in 0..num_layers {
             let layer = &self.reg.layers[li];
@@ -978,6 +985,22 @@ impl Engine {
                 }
             }
 
+            let gdn_graph_hit = use_graphs
+                && layer.kind == LayerKind::Gdn
+                && chain.decode_gdn_pre_router[li].is_some();
+            if gdn_graph_hit {
+                phonon_kernels::graph_launch(
+                    chain.decode_gdn_pre_router[li].as_ref().unwrap(),
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                cur_is_a = !cur_is_a;
+            } else {
+                let capturing_gdn = use_graphs && layer.kind == LayerKind::Gdn;
+                if capturing_gdn {
+                    phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+                    phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
+                }
             // Attention HC mix (GPU -> block_in_dev, normed_dev)
             {
                 let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
@@ -1122,6 +1145,12 @@ impl Engine {
             )
             .map_err(map_err)?;
 
+                if capturing_gdn {
+                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream).map_err(map_err)?;
+                    phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
+                    chain.decode_gdn_pre_router[li] = Some(exec);
+                }
+            }
             // The ONE host sync per layer: read top-8 expert IDs so ExpertPool can schedule tiered H2D.
             phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
 
@@ -1134,11 +1163,23 @@ impl Engine {
 
             // Immediately enqueue shared-expert BF16 projections on chain.stream so they OVERLAP
             // with host ExpertPool bucketing and copy_stream RAM-expert H2D!
-            phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_gate_proj)?, &mut chain.shared_gate_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
-            phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_up_proj)?, &mut chain.shared_up_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
-            phonon_kernels::silu_mul_dev(&chain.shared_gate_dev, &chain.shared_up_dev, &mut chain.shared_mid_dev, t * sh_inter, &chain.stream).map_err(map_err)?;
-            phonon_kernels::linear_bf16_w_dev_async(&chain.shared_mid_dev, get_vram(&layer.moe_dense.shared_down_proj)?, &mut chain.shared_down_dev, t, h, sh_inter, &chain.stream).map_err(map_err)?;
-            phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_expert_gate)?, &mut chain.shared_sgate_dev, t, 1, h, &chain.stream).map_err(map_err)?;
+            if use_graphs && chain.decode_shared[li].is_some() {
+                phonon_kernels::graph_launch(chain.decode_shared[li].as_ref().unwrap(), &chain.stream).map_err(map_err)?;
+            } else {
+                if use_graphs {
+                    phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
+                }
+                phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_gate_proj)?, &mut chain.shared_gate_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_up_proj)?, &mut chain.shared_up_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
+                phonon_kernels::silu_mul_dev(&chain.shared_gate_dev, &chain.shared_up_dev, &mut chain.shared_mid_dev, t * sh_inter, &chain.stream).map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(&chain.shared_mid_dev, get_vram(&layer.moe_dense.shared_down_proj)?, &mut chain.shared_down_dev, t, h, sh_inter, &chain.stream).map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_expert_gate)?, &mut chain.shared_sgate_dev, t, 1, h, &chain.stream).map_err(map_err)?;
+                if use_graphs {
+                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream).map_err(map_err)?;
+                    phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
+                    chain.decode_shared[li] = Some(exec);
+                }
+            }
 
             for tok in 0..t {
                 let row_ids = &routed_ids_slice[tok * top_k..(tok + 1) * top_k];
@@ -1163,34 +1204,48 @@ impl Engine {
                 &chain.stream,
             )?;
 
-            // Add sigmoid(sgate) * shared_down into block_out_dev on GPU
-            phonon_kernels::shared_expert_add_dev(
-                &mut chain.block_out_dev,
-                &chain.shared_down_dev,
-                &chain.shared_sgate_dev,
-                t,
-                h,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-
-            // MLP HC combine (GPU, ping-pong)
-            {
-                let (h_cur, h_nxt) = if cur_is_a {
-                    (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
-                } else {
-                    (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
-                };
-                hc_ws.hc_combine_dev(
-                    h_cur,
-                    &chain.normed_dev,
-                    &chain.block_out_dev,
-                    get_vram(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?,
-                    h_nxt,
-                    t,
-                    &chain.stream,
-                )?;
+            if use_graphs && chain.decode_post_moe[li].is_some() {
+                phonon_kernels::graph_launch(chain.decode_post_moe[li].as_ref().unwrap(), &chain.stream).map_err(map_err)?;
                 cur_is_a = !cur_is_a;
+            } else {
+                if use_graphs {
+                    phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+                    phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
+                }
+                // Add sigmoid(sgate) * shared_down into block_out_dev on GPU
+                phonon_kernels::shared_expert_add_dev(
+                    &mut chain.block_out_dev,
+                    &chain.shared_down_dev,
+                    &chain.shared_sgate_dev,
+                    t,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+
+                // MLP HC combine (GPU, ping-pong)
+                {
+                    let (h_cur, h_nxt) = if cur_is_a {
+                        (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
+                    } else {
+                        (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
+                    };
+                    hc_ws.hc_combine_dev(
+                        h_cur,
+                        &chain.normed_dev,
+                        &chain.block_out_dev,
+                        get_vram(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?,
+                        h_nxt,
+                        t,
+                        &chain.stream,
+                    )?;
+                    cur_is_a = !cur_is_a;
+                }
+                if use_graphs {
+                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream).map_err(map_err)?;
+                    phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
+                    chain.decode_post_moe[li] = Some(exec);
+                }
             }
         }
 
@@ -1686,7 +1741,7 @@ impl Engine {
             && gen_opts.sampling.is_none();
 
         // Chunked prefill (<= 512 tokens per chunk to match GPU workspace capacities).
-        const PREFILL_CHUNK: usize = 512;
+        const PREFILL_CHUNK: usize = 1024;
         let t0 = Instant::now();
         let mut last_out = ForwardOut::Logits(Vec::new());
         let chunks: Vec<&[u32]> = prompt_ids.chunks(PREFILL_CHUNK).collect();

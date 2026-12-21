@@ -728,6 +728,12 @@ pub struct ChainWorkspace {
     pub pinned_router_ids: phonon_kernels::PinnedBuf,
     pub pinned_router_weights: phonon_kernels::PinnedBuf,
     pub pinned_top5: phonon_kernels::PinnedBuf,
+    // Stage 4: per-layer static T=1 CUDA graphs (enabled by default; PHONON_CUDA_GRAPHS=0 disables).
+    pub cuda_graphs_enabled: bool,
+    pub decode_gdn_pre_router: Vec<Option<phonon_kernels::CudaGraphExec>>,
+    pub decode_shared: Vec<Option<phonon_kernels::CudaGraphExec>>,
+    pub decode_post_moe: Vec<Option<phonon_kernels::CudaGraphExec>>,
+    pub decode_final_fast: Option<phonon_kernels::CudaGraphExec>,
 }
 
 impl ChainWorkspace {
@@ -780,6 +786,11 @@ impl ChainWorkspace {
             pinned_router_ids: phonon_kernels::alloc_pinned_bytes(t * top_k * 4).map_err(map_err)?,
             pinned_router_weights: phonon_kernels::alloc_pinned_bytes(t * top_k * 4).map_err(map_err)?,
             pinned_top5: phonon_kernels::alloc_pinned_bytes(64).map_err(map_err)?,
+            cuda_graphs_enabled: std::env::var("PHONON_CUDA_GRAPHS").ok().as_deref() != Some("0"),
+            decode_gdn_pre_router: Vec::new(),
+            decode_shared: Vec::new(),
+            decode_post_moe: Vec::new(),
+            decode_final_fast: None,
         })
     }
 }

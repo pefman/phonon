@@ -119,3 +119,42 @@ extern "C" int phonon_cuda_mem_get_info(size_t* free_bytes, size_t* total_bytes)
     *total_bytes = 0;
     return static_cast<int>(cudaMemGetInfo(free_bytes, total_bytes));
 }
+
+extern "C" int phonon_cuda_stream_begin_capture(void* stream) {
+    return static_cast<int>(cudaStreamBeginCapture(
+        static_cast<cudaStream_t>(stream), cudaStreamCaptureModeRelaxed));
+}
+
+extern "C" int phonon_cuda_stream_end_capture(void* stream, void** out_graph) {
+    if (out_graph == nullptr) return 1;
+    *out_graph = nullptr;
+    cudaGraph_t g = nullptr;
+    cudaError_t err = cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &g);
+    if (err == cudaSuccess) *out_graph = static_cast<void*>(g);
+    return static_cast<int>(err);
+}
+
+extern "C" int phonon_cuda_graph_instantiate(void* graph, void** out_exec) {
+    if (graph == nullptr || out_exec == nullptr) return 1;
+    *out_exec = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaError_t err = cudaGraphInstantiate(&exec, static_cast<cudaGraph_t>(graph), 0);
+    if (err == cudaSuccess) *out_exec = static_cast<void*>(exec);
+    return static_cast<int>(err);
+}
+
+extern "C" int phonon_cuda_graph_launch(void* exec, void* stream) {
+    if (exec == nullptr) return 1;
+    return static_cast<int>(cudaGraphLaunch(
+        static_cast<cudaGraphExec_t>(exec), static_cast<cudaStream_t>(stream)));
+}
+
+extern "C" int phonon_cuda_graph_destroy(void* graph) {
+    if (graph == nullptr) return 0;
+    return static_cast<int>(cudaGraphDestroy(static_cast<cudaGraph_t>(graph)));
+}
+
+extern "C" int phonon_cuda_graph_exec_destroy(void* exec) {
+    if (exec == nullptr) return 0;
+    return static_cast<int>(cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(exec)));
+}

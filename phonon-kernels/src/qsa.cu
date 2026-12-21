@@ -176,7 +176,7 @@ __global__ void qsa_prep_and_kv_append_kernel(
         float qv = q_gate[src_base + d];
         float gv = q_gate[src_base + 256 + d];
 
-        float ss = block256_sum_seq(qv * qv, sh_vec);
+        float ss = (T >= 16) ? block256_sum(qv * qv, sh_red) : block256_sum_seq(qv * qv, sh_vec);
         float inv_rms = (1.0f / sqrtf(ss * (1.0f / 256.0f) + eps));
         sh_vec[d] = qv * inv_rms * (1.0f + q_norm_w[d]);
         __syncthreads();
@@ -184,10 +184,16 @@ __global__ void qsa_prep_and_kv_append_kernel(
         float q_rot = sh_vec[d];
         if (d < rotary_dim) {
             int i = (d < half) ? d : (d - half);
-            double inv_freq = 1.0 / pow(rope_theta, (double)(2 * i) / (double)rotary_dim);
-            double angle = (double)pos * inv_freq;
-            float c = (float)cos(angle);
-            float s = (float)sin(angle);
+            float c, s;
+            if (T >= 16) {
+                float inv_freq = 1.0f / powf((float)rope_theta, (float)(2 * i) / (float)rotary_dim);
+                sincosf((float)pos * inv_freq, &s, &c);
+            } else {
+                double inv_freq = 1.0 / pow(rope_theta, (double)(2 * i) / (double)rotary_dim);
+                double angle = (double)pos * inv_freq;
+                c = (float)cos(angle);
+                s = (float)sin(angle);
+            }
             float x1 = sh_vec[i];
             float x2 = sh_vec[i + half];
             q_rot = (d < half) ? (x1 * c - x2 * s) : (x2 * c + x1 * s);
@@ -204,7 +210,7 @@ __global__ void qsa_prep_and_kv_append_kernel(
         float kv = k_raw[src_base + d];
         float vv = v_raw[src_base + d];
 
-        float ss = block256_sum_seq(kv * kv, sh_vec);
+        float ss = (T >= 16) ? block256_sum(kv * kv, sh_red) : block256_sum_seq(kv * kv, sh_vec);
         float inv_rms = (1.0f / sqrtf(ss * (1.0f / 256.0f) + eps));
         sh_vec[d] = kv * inv_rms * (1.0f + k_norm_w[d]);
         sh_v[d] = vv;
@@ -213,10 +219,16 @@ __global__ void qsa_prep_and_kv_append_kernel(
         float k_rot = sh_vec[d];
         if (d < rotary_dim) {
             int i = (d < half) ? d : (d - half);
-            double inv_freq = 1.0 / pow(rope_theta, (double)(2 * i) / (double)rotary_dim);
-            double angle = (double)pos * inv_freq;
-            float c = (float)cos(angle);
-            float s = (float)sin(angle);
+            float c, s;
+            if (T >= 16) {
+                float inv_freq = 1.0f / powf((float)rope_theta, (float)(2 * i) / (float)rotary_dim);
+                sincosf((float)pos * inv_freq, &s, &c);
+            } else {
+                double inv_freq = 1.0 / pow(rope_theta, (double)(2 * i) / (double)rotary_dim);
+                double angle = (double)pos * inv_freq;
+                c = (float)cos(angle);
+                s = (float)sin(angle);
+            }
             float x1 = sh_vec[i];
             float x2 = sh_vec[i + half];
             k_rot = (d < half) ? (x1 * c - x2 * s) : (x2 * c + x1 * s);
