@@ -445,6 +445,10 @@ impl ExpertPool {
         self.stats
     }
 
+    pub fn vram_slab_count(&self) -> usize {
+        self.vram_slabs.len()
+    }
+
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }

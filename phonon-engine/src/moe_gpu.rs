@@ -16,6 +16,7 @@ use phonon_kernels::{
     Nvfp4GroupDesc, Nvfp4TileWork, PinnedBuf,
 };
 
+use crate::expert_pool::{ExpertLoc, ExpertPool};
 use crate::loader::EngineWeights;
 use crate::{EngineError, EngineResult};
 
@@ -418,11 +419,34 @@ impl MoeWorkspace {
         })
     }
 
-    /// Execute one routed W4A4 MoE layer for num_tokens tokens (T=1 decode or T>1 prefill).
+    /// Execute one routed W4A4 MoE layer for num_tokens tokens (legacy mmap path, no ExpertPool).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_layer(
         &mut self,
         weights: &EngineWeights,
+        layer_idx: usize,
+        mlp_in: &[f32],
+        routed_ids: &[u32],
+        routed_weights: &[f32],
+        num_tokens: usize,
+    ) -> EngineResult<Vec<f32>> {
+        self.forward_layer_tiered(
+            weights,
+            None,
+            layer_idx,
+            mlp_in,
+            routed_ids,
+            routed_weights,
+            num_tokens,
+        )
+    }
+
+    /// Execute one routed W4A4 MoE layer using the 3-tier ExpertPool when provided.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer_tiered(
+        &mut self,
+        weights: &EngineWeights,
+        pool: Option<&ExpertPool>,
         layer_idx: usize,
         mlp_in: &[f32],
         routed_ids: &[u32],
@@ -437,16 +461,271 @@ impl MoeWorkspace {
             let id_slice = &routed_ids[tok_start * self.top_k..(tok_start + chunk_t) * self.top_k];
             let w_slice = &routed_weights[tok_start * self.top_k..(tok_start + chunk_t) * self.top_k];
             let out_slice = &mut full_out[tok_start * self.hidden..(tok_start + chunk_t) * self.hidden];
-            self.forward_chunk(weights, layer_idx, in_slice, id_slice, w_slice, chunk_t, out_slice)?;
+            self.forward_chunk(
+                weights,
+                pool,
+                layer_idx,
+                in_slice,
+                id_slice,
+                w_slice,
+                chunk_t,
+                out_slice,
+            )?;
             tok_start += chunk_t;
         }
         Ok(full_out)
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn launch_grouped_gemm_batch(
+        &mut self,
+        buckets: &[ExpertBucket],
+        gate_descs: &[Nvfp4GroupDesc],
+        up_descs: &[Nvfp4GroupDesc],
+        down_descs: &[Nvfp4GroupDesc],
+        total_pairs: usize,
+        all_gate_up_same: bool,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let k16_in = self.hidden / 16;
+        let k16_mid = self.inter / 16;
+        let out_cols_in = k16_in.div_ceil(4) * 4;
+        let out_cols_mid = k16_mid.div_ceil(4) * 4;
+
+        let tiles_inter = build_tile_work(buckets, self.inter);
+        let tiles_hidden = build_tile_work(buckets, self.hidden);
+
+        let as_bytes_desc = |d: &[Nvfp4GroupDesc]| unsafe {
+            std::slice::from_raw_parts(d.as_ptr() as *const u8, std::mem::size_of_val(d))
+        };
+        let as_bytes_tile = |tw: &[Nvfp4TileWork]| unsafe {
+            std::slice::from_raw_parts(tw.as_ptr() as *const u8, std::mem::size_of_val(tw))
+        };
+
+        copy_h2d_async(&mut self.groups_gate_dev, 0, as_bytes_desc(gate_descs), &self.compute_stream).map_err(map_err)?;
+        copy_h2d_async(&mut self.groups_up_dev, 0, as_bytes_desc(up_descs), &self.compute_stream).map_err(map_err)?;
+        copy_h2d_async(&mut self.groups_down_dev, 0, as_bytes_desc(down_descs), &self.compute_stream).map_err(map_err)?;
+        copy_h2d_async(&mut self.tiles_inter_dev, 0, as_bytes_tile(&tiles_inter), &self.compute_stream).map_err(map_err)?;
+        copy_h2d_async(&mut self.tiles_hidden_dev, 0, as_bytes_tile(&tiles_hidden), &self.compute_stream).map_err(map_err)?;
+
+        nvfp4_grouped_gemm_dev(
+            &self.act_gate_codes_dev,
+            &self.act_gate_scales_dev,
+            &self.groups_gate_dev,
+            &self.tiles_inter_dev,
+            tiles_inter.len(),
+            &mut self.gate_out_dev,
+            self.inter,
+            k16_in,
+            out_cols_in,
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
+
+        let (up_c, up_s) = if all_gate_up_same {
+            (&self.act_gate_codes_dev, &self.act_gate_scales_dev)
+        } else {
+            (&self.act_up_codes_dev, &self.act_up_scales_dev)
+        };
+        nvfp4_grouped_gemm_dev(
+            up_c,
+            up_s,
+            &self.groups_up_dev,
+            &self.tiles_inter_dev,
+            tiles_inter.len(),
+            &mut self.up_out_dev,
+            self.inter,
+            k16_in,
+            out_cols_in,
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
+
+        nvfp4_silu_mul_quant_dev(
+            &self.gate_out_dev,
+            &self.up_out_dev,
+            &self.pair_down_scale_dev,
+            &mut self.mid_codes_dev,
+            &mut self.mid_scales_dev,
+            total_pairs,
+            k16_mid,
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
+
+        nvfp4_grouped_gemm_dev(
+            &self.mid_codes_dev,
+            &self.mid_scales_dev,
+            &self.groups_down_dev,
+            &self.tiles_hidden_dev,
+            tiles_hidden.len(),
+            &mut self.down_out_dev,
+            self.hidden,
+            k16_mid,
+            out_cols_mid,
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
+
+        Ok(())
+    }
+
+    fn build_descs_for_ptrs(
+        &self,
+        weights: &EngineWeights,
+        layer_idx: usize,
+        buckets: &[ExpertBucket],
+        base_ptrs: &[*const u8],
+    ) -> EngineResult<(Vec<Nvfp4GroupDesc>, Vec<Nvfp4GroupDesc>, Vec<Nvfp4GroupDesc>)> {
+        let n = buckets.len();
+        let mut gate_descs = Vec::with_capacity(n);
+        let mut up_descs = Vec::with_capacity(n);
+        let mut down_descs = Vec::with_capacity(n);
+        for (b, &e_ptr) in buckets.iter().zip(base_ptrs.iter()) {
+            let erec = weights.expert_record(layer_idx, b.expert_id as usize).ok_or_else(|| {
+                EngineError::Invalid(format!("missing expert ({layer_idx}, {})", b.expert_id))
+            })?;
+            unsafe {
+                gate_descs.push(Nvfp4GroupDesc {
+                    w_codes: e_ptr.add(self.layout.gate_codes_off),
+                    w_scales: e_ptr.add(self.layout.gate_scales_off),
+                    x_offset: b.x_offset,
+                    m_e: b.m_e,
+                    alpha: erec.gate.input_scale * erec.gate.scale2,
+                    _pad: 0,
+                });
+                up_descs.push(Nvfp4GroupDesc {
+                    w_codes: e_ptr.add(self.layout.up_codes_off),
+                    w_scales: e_ptr.add(self.layout.up_scales_off),
+                    x_offset: b.x_offset,
+                    m_e: b.m_e,
+                    alpha: erec.up.input_scale * erec.up.scale2,
+                    _pad: 0,
+                });
+                down_descs.push(Nvfp4GroupDesc {
+                    w_codes: e_ptr.add(self.layout.down_codes_off),
+                    w_scales: e_ptr.add(self.layout.down_scales_off),
+                    x_offset: b.x_offset,
+                    m_e: b.m_e,
+                    alpha: erec.down.input_scale * erec.down.scale2,
+                    _pad: 0,
+                });
+            }
+        }
+        Ok((gate_descs, up_descs, down_descs))
+    }
+
+    /// Stage one chunk of PinnedRam / Ssd experts into vram_slots[s] on copy_stream and record h2d_done[s].
+    fn enqueue_stream_chunk(
+        &mut self,
+        weights: &EngineWeights,
+        pool: &ExpertPool,
+        chunk: &[(ExpertBucket, ExpertLoc)],
+        s: usize,
+        slot_used: bool,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let stride = self.layout.stride_bytes;
+        let has_ssd = chunk.iter().any(|(_, loc)| matches!(loc, ExpertLoc::Ssd { .. }));
+
+        if slot_used {
+            stream_wait_event(&self.copy_stream, &self.compute_done[s]).map_err(map_err)?;
+            if has_ssd {
+                // Ensure previous H2D from pinned_slots[s] finished before CPU pread overwrites it.
+                stream_sync(&self.copy_stream).map_err(map_err)?;
+            }
+        }
+
+        if has_ssd {
+            let file = weights.pack_file().ok_or_else(|| {
+                EngineError::Invalid("SSD expert requires EngineWeights opened from a file path".into())
+            })?;
+            let pinned_slice = self.pinned_slots[s].as_mut_slice();
+            // Read SSD experts into their slots in pinned_slots[s] (parallel across up to 4 threads if >1 SSD).
+            let ssd_indices: Vec<usize> = chunk
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, loc))| matches!(loc, ExpertLoc::Ssd { .. }).then_some(i))
+                .collect();
+            if ssd_indices.len() <= 1 {
+                for &ei in &ssd_indices {
+                    let (_, loc) = &chunk[ei];
+                    pool.read_ssd_expert_into(
+                        *loc,
+                        file,
+                        &mut pinned_slice[ei * stride..(ei + 1) * stride],
+                    )?;
+                }
+            } else {
+                let mut err: Option<EngineError> = None;
+                let mut results = Vec::with_capacity(ssd_indices.len());
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(ssd_indices.len());
+                    let base_ptr = pinned_slice.as_mut_ptr() as usize;
+                    for &ei in &ssd_indices {
+                        let loc = chunk[ei].1;
+                        handles.push(scope.spawn(move || -> EngineResult<()> {
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut((base_ptr + ei * stride) as *mut u8, stride)
+                            };
+                            pool.read_ssd_expert_into(loc, file, dst)
+                        }));
+                    }
+                    for h in handles {
+                        results.push(h.join().unwrap_or_else(|_| {
+                            Err(EngineError::Invalid("SSD pread worker panicked".into()))
+                        }));
+                    }
+                });
+                for r in results {
+                    if let Err(e) = r {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            }
+        }
+
+        // Issue direct async H2D for each expert in this chunk:
+        // - PinnedRam: zero-copy directly from pool.pinned_slice (0 CPU memcpy!)
+        // - Ssd: from pinned_slots[s] just filled by pread
+        for (ei, (_, loc)) in chunk.iter().enumerate() {
+            let dst_off = ei * stride;
+            match *loc {
+                ExpertLoc::PinnedRam { slab, byte_off } => {
+                    copy_h2d_async(
+                        &mut self.vram_slots[s],
+                        dst_off,
+                        pool.pinned_slice(slab, byte_off),
+                        &self.copy_stream,
+                    )
+                    .map_err(map_err)?;
+                }
+                ExpertLoc::Ssd { .. } => {
+                    copy_h2d_async(
+                        &mut self.vram_slots[s],
+                        dst_off,
+                        &self.pinned_slots[s].as_slice()[dst_off..dst_off + stride],
+                        &self.copy_stream,
+                    )
+                    .map_err(map_err)?;
+                }
+                ExpertLoc::Vram { .. } => unreachable!("VRAM expert in stream_buckets"),
+            }
+        }
+
+        event_record(&self.h2d_done[s], &self.copy_stream).map_err(map_err)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn forward_chunk(
         &mut self,
         weights: &EngineWeights,
+        pool: Option<&ExpertPool>,
         layer_idx: usize,
         mlp_in: &[f32],
         routed_ids: &[u32],
@@ -458,9 +737,6 @@ impl MoeWorkspace {
         let routing = build_expert_buckets(routed_ids, t, self.top_k);
         let total_pairs = t * self.top_k;
         let k16_in = self.hidden / 16;
-        let k16_mid = self.inter / 16;
-        let out_cols_in = k16_in.div_ceil(4) * 4;
-        let out_cols_mid = k16_mid.div_ceil(4) * 4;
 
         // Build per-pair input scales on host (tiny: 8 * T floats)
         let mut gate_in_scales = vec![0.0f32; total_pairs];
@@ -537,185 +813,136 @@ impl MoeWorkspace {
             .map_err(map_err)?;
         }
 
-        // Choose expert chunk size: 4 experts per slot for decode (overlaps 2 slots for 8 experts),
-        // up to self.slot_experts for prefill.
-        let chunk_experts = if routing.buckets.len() <= 8 {
-            4.min(self.slot_experts)
-        } else {
-            self.slot_experts
-        };
+        if let Some(pool) = pool {
+            // 3-tier mixed dispatch: partition into zero-copy VRAM vs streamed (PinnedRam/Ssd).
+            let mut vram_buckets: Vec<ExpertBucket> = Vec::new();
+            let mut vram_ptrs: Vec<*const u8> = Vec::new();
+            let mut stream_buckets: Vec<(ExpertBucket, ExpertLoc)> = Vec::new();
 
-        let mut slot_used = [false, false];
-        for (chunk_idx, bucket_chunk) in routing.buckets.chunks(chunk_experts).enumerate() {
-            let s = chunk_idx & 1;
-
-            // Wait until previous compute using slot s has finished before overwriting pinned_slots[s] / vram_slots[s].
-            if slot_used[s] {
-                stream_wait_event(&self.copy_stream, &self.compute_done[s]).map_err(map_err)?;
-                stream_sync(&self.compute_stream).map_err(map_err)?;
-            }
-
-            // 1. Copy this chunk's experts from mmap -> pinned_slots[s]
-            let n_exp = bucket_chunk.len();
-            let stride = self.layout.stride_bytes;
-            let pinned_bytes = &mut self.pinned_slots[s].as_mut_slice()[..n_exp * stride];
-
-            let mut gate_descs = Vec::with_capacity(n_exp);
-            let mut up_descs = Vec::with_capacity(n_exp);
-            let mut down_descs = Vec::with_capacity(n_exp);
-            let mut jobs = Vec::with_capacity(n_exp * 6);
-            let vram_base = self.vram_slots[s].as_ptr() as *const u8;
-            let pinned_ptr = pinned_bytes.as_mut_ptr();
-
-            for (ei, b) in bucket_chunk.iter().enumerate() {
-                let erec = weights.expert_record(layer_idx, b.expert_id as usize).ok_or_else(|| {
-                    EngineError::Invalid(format!("missing expert ({layer_idx}, {})", b.expert_id))
-                })?;
-                let (gc, gs) = weights.expert_slices(&erec.gate)?;
-                let (uc, us) = weights.expert_slices(&erec.up)?;
-                let (dc, ds) = weights.expert_slices(&erec.down)?;
-
-                let base = ei * stride;
-                unsafe {
-                    jobs.push(CopyJob { src: gc.as_ptr(), dst: pinned_ptr.add(base + self.layout.gate_codes_off), len: gc.len() });
-                    jobs.push(CopyJob { src: gs.as_ptr(), dst: pinned_ptr.add(base + self.layout.gate_scales_off), len: gs.len() });
-                    jobs.push(CopyJob { src: uc.as_ptr(), dst: pinned_ptr.add(base + self.layout.up_codes_off), len: uc.len() });
-                    jobs.push(CopyJob { src: us.as_ptr(), dst: pinned_ptr.add(base + self.layout.up_scales_off), len: us.len() });
-                    jobs.push(CopyJob { src: dc.as_ptr(), dst: pinned_ptr.add(base + self.layout.down_codes_off), len: dc.len() });
-                    jobs.push(CopyJob { src: ds.as_ptr(), dst: pinned_ptr.add(base + self.layout.down_scales_off), len: ds.len() });
-                }
-
-                unsafe {
-                    let e_ptr = vram_base.add(base);
-                    gate_descs.push(Nvfp4GroupDesc {
-                        w_codes: e_ptr.add(self.layout.gate_codes_off),
-                        w_scales: e_ptr.add(self.layout.gate_scales_off),
-                        x_offset: b.x_offset,
-                        m_e: b.m_e,
-                        alpha: erec.gate.input_scale * erec.gate.scale2,
-                        _pad: 0,
-                    });
-                    up_descs.push(Nvfp4GroupDesc {
-                        w_codes: e_ptr.add(self.layout.up_codes_off),
-                        w_scales: e_ptr.add(self.layout.up_scales_off),
-                        x_offset: b.x_offset,
-                        m_e: b.m_e,
-                        alpha: erec.up.input_scale * erec.up.scale2,
-                        _pad: 0,
-                    });
-                    down_descs.push(Nvfp4GroupDesc {
-                        w_codes: e_ptr.add(self.layout.down_codes_off),
-                        w_scales: e_ptr.add(self.layout.down_scales_off),
-                        x_offset: b.x_offset,
-                        m_e: b.m_e,
-                        alpha: erec.down.input_scale * erec.down.scale2,
-                        _pad: 0,
-                    });
+            for b in routing.buckets {
+                let loc = pool.loc(layer_idx, b.expert_id as usize);
+                match loc {
+                    ExpertLoc::Vram { ptr, .. } => {
+                        vram_buckets.push(b);
+                        vram_ptrs.push(ptr);
+                    }
+                    ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => {
+                        stream_buckets.push((b, loc));
+                    }
                 }
             }
 
-            self.copy_pool.execute(jobs);
-
-            // 2. Async H2D of expert weights on copy_stream -> vram_slots[s]
-            copy_h2d_async(
-                &mut self.vram_slots[s],
-                0,
-                &self.pinned_slots[s].as_slice()[..n_exp * stride],
-                &self.copy_stream,
-            )
-            .map_err(map_err)?;
-            event_record(&self.h2d_done[s], &self.copy_stream).map_err(map_err)?;
-
-            // 3. Build tile work and wait for H2D on compute_stream
-            let tiles_inter = build_tile_work(bucket_chunk, self.inter);
-            let tiles_hidden = build_tile_work(bucket_chunk, self.hidden);
-
-            stream_wait_event(&self.compute_stream, &self.h2d_done[s]).map_err(map_err)?;
-
-            let as_bytes_desc = |d: &[Nvfp4GroupDesc]| unsafe {
-                std::slice::from_raw_parts(d.as_ptr() as *const u8, std::mem::size_of_val(d))
-            };
-            let as_bytes_tile = |tw: &[Nvfp4TileWork]| unsafe {
-                std::slice::from_raw_parts(tw.as_ptr() as *const u8, std::mem::size_of_val(tw))
-            };
-
-            copy_h2d_async(&mut self.groups_gate_dev, 0, as_bytes_desc(&gate_descs), &self.compute_stream).map_err(map_err)?;
-            copy_h2d_async(&mut self.groups_up_dev, 0, as_bytes_desc(&up_descs), &self.compute_stream).map_err(map_err)?;
-            copy_h2d_async(&mut self.groups_down_dev, 0, as_bytes_desc(&down_descs), &self.compute_stream).map_err(map_err)?;
-            copy_h2d_async(&mut self.tiles_inter_dev, 0, as_bytes_tile(&tiles_inter), &self.compute_stream).map_err(map_err)?;
-            copy_h2d_async(&mut self.tiles_hidden_dev, 0, as_bytes_tile(&tiles_hidden), &self.compute_stream).map_err(map_err)?;
-
-            // Gate grouped GEMM
-            nvfp4_grouped_gemm_dev(
-                &self.act_gate_codes_dev,
-                &self.act_gate_scales_dev,
-                &self.groups_gate_dev,
-                &self.tiles_inter_dev,
-                tiles_inter.len(),
-                &mut self.gate_out_dev,
-                self.inter,
-                k16_in,
-                out_cols_in,
-                &self.compute_stream,
-            )
-            .map_err(map_err)?;
-
-            // Up grouped GEMM
-            let (up_c, up_s) = if all_gate_up_same {
-                (&self.act_gate_codes_dev, &self.act_gate_scales_dev)
+            let stream_chunk_experts = if stream_buckets.len() <= 8 {
+                4.min(self.slot_experts)
             } else {
-                (&self.act_up_codes_dev, &self.act_up_scales_dev)
+                self.slot_experts
             };
-            nvfp4_grouped_gemm_dev(
-                up_c,
-                up_s,
-                &self.groups_up_dev,
-                &self.tiles_inter_dev,
-                tiles_inter.len(),
-                &mut self.up_out_dev,
-                self.inter,
-                k16_in,
-                out_cols_in,
-                &self.compute_stream,
-            )
-            .map_err(map_err)?;
+            let stream_chunks: Vec<&[(ExpertBucket, ExpertLoc)]> = if stream_buckets.is_empty() {
+                Vec::new()
+            } else {
+                stream_buckets.chunks(stream_chunk_experts).collect()
+            };
 
-            // Fused SiLU(gate)*up + NVFP4 quant for the pairs belonging to this chunk
-            // (We run on all total_pairs or only the chunk's contiguous slice; since buckets are contiguous,
-            // pair range is [first_off .. last_end) — running over total_pairs only once after all gate/up
-            // would require waiting for all chunks, so here we run on the chunk's contiguous pair slice!)
-            // For simplicity and zero pointer-offset boilerplate, quantize all pairs once? Wait: gate_out_dev
-            // has only this chunk's pairs populated so far, so we can run silu_mul_quant on all pairs
-            // right before down_gemm — unpopulated pairs are never read by this chunk's down_gemm!
-            nvfp4_silu_mul_quant_dev(
-                &self.gate_out_dev,
-                &self.up_out_dev,
-                &self.pair_down_scale_dev,
-                &mut self.mid_codes_dev,
-                &mut self.mid_scales_dev,
-                total_pairs,
-                k16_mid,
-                &self.compute_stream,
-            )
-            .map_err(map_err)?;
+            let mut slot_used = [false, false];
 
-            // Down grouped GEMM
-            nvfp4_grouped_gemm_dev(
-                &self.mid_codes_dev,
-                &self.mid_scales_dev,
-                &self.groups_down_dev,
-                &self.tiles_hidden_dev,
-                tiles_hidden.len(),
-                &mut self.down_out_dev,
-                self.hidden,
-                k16_mid,
-                out_cols_mid,
-                &self.compute_stream,
-            )
-            .map_err(map_err)?;
+            // Overlap step 1: kick off async H2D for stream_chunks[0] BEFORE running VRAM compute!
+            if !stream_chunks.is_empty() {
+                self.enqueue_stream_chunk(weights, pool, stream_chunks[0], 0, false)?;
+            }
 
-            event_record(&self.compute_done[s], &self.compute_stream).map_err(map_err)?;
-            slot_used[s] = true;
+            // Overlap step 2: immediately run all VRAM-resident experts on compute_stream (zero copy!).
+            if !vram_buckets.is_empty() {
+                let mut offset = 0usize;
+                while offset < vram_buckets.len() {
+                    let end = (offset + self.slot_experts).min(vram_buckets.len());
+                    let b_slice = &vram_buckets[offset..end];
+                    let p_slice = &vram_ptrs[offset..end];
+                    let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, b_slice, p_slice)?;
+                    self.launch_grouped_gemm_batch(b_slice, &gd, &ud, &dd, total_pairs, all_gate_up_same)?;
+                    offset = end;
+                }
+            }
+
+            // Overlap step 3: double-buffered streamed chunks (PinnedRam / Ssd).
+            let stride = self.layout.stride_bytes;
+            for (ci, chunk) in stream_chunks.iter().enumerate() {
+                let s = ci & 1;
+                // Prefetch next chunk into the other slot while compute_stream processes slot s.
+                if ci + 1 < stream_chunks.len() {
+                    let next_s = (ci + 1) & 1;
+                    self.enqueue_stream_chunk(weights, pool, stream_chunks[ci + 1], next_s, slot_used[next_s])?;
+                }
+
+                stream_wait_event(&self.compute_stream, &self.h2d_done[s]).map_err(map_err)?;
+
+                let vram_base = self.vram_slots[s].as_ptr() as *const u8;
+                let b_only: Vec<ExpertBucket> = chunk.iter().map(|(b, _)| b.clone()).collect();
+                let ptrs: Vec<*const u8> = (0..chunk.len())
+                    .map(|ei| unsafe { vram_base.add(ei * stride) })
+                    .collect();
+                let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, &b_only, &ptrs)?;
+                self.launch_grouped_gemm_batch(&b_only, &gd, &ud, &dd, total_pairs, all_gate_up_same)?;
+
+                event_record(&self.compute_done[s], &self.compute_stream).map_err(map_err)?;
+                slot_used[s] = true;
+            }
+        } else {
+            // Legacy v0.3.0 mmap -> CopyPool -> pinned_slots path (used by standalone unit tests).
+            let chunk_experts = if routing.buckets.len() <= 8 {
+                4.min(self.slot_experts)
+            } else {
+                self.slot_experts
+            };
+            let mut slot_used = [false, false];
+            let stride = self.layout.stride_bytes;
+            for (chunk_idx, bucket_chunk) in routing.buckets.chunks(chunk_experts).enumerate() {
+                let s = chunk_idx & 1;
+                if slot_used[s] {
+                    stream_wait_event(&self.copy_stream, &self.compute_done[s]).map_err(map_err)?;
+                    stream_sync(&self.compute_stream).map_err(map_err)?;
+                }
+                let n_exp = bucket_chunk.len();
+                let pinned_bytes = &mut self.pinned_slots[s].as_mut_slice()[..n_exp * stride];
+                let mut jobs = Vec::with_capacity(n_exp * 6);
+                let pinned_ptr = pinned_bytes.as_mut_ptr();
+                for (ei, b) in bucket_chunk.iter().enumerate() {
+                    let erec = weights.expert_record(layer_idx, b.expert_id as usize).ok_or_else(|| {
+                        EngineError::Invalid(format!("missing expert ({layer_idx}, {})", b.expert_id))
+                    })?;
+                    let (gc, gs) = weights.expert_slices(&erec.gate)?;
+                    let (uc, us) = weights.expert_slices(&erec.up)?;
+                    let (dc, ds) = weights.expert_slices(&erec.down)?;
+                    let base = ei * stride;
+                    unsafe {
+                        jobs.push(CopyJob { src: gc.as_ptr(), dst: pinned_ptr.add(base + self.layout.gate_codes_off), len: gc.len() });
+                        jobs.push(CopyJob { src: gs.as_ptr(), dst: pinned_ptr.add(base + self.layout.gate_scales_off), len: gs.len() });
+                        jobs.push(CopyJob { src: uc.as_ptr(), dst: pinned_ptr.add(base + self.layout.up_codes_off), len: uc.len() });
+                        jobs.push(CopyJob { src: us.as_ptr(), dst: pinned_ptr.add(base + self.layout.up_scales_off), len: us.len() });
+                        jobs.push(CopyJob { src: dc.as_ptr(), dst: pinned_ptr.add(base + self.layout.down_codes_off), len: dc.len() });
+                        jobs.push(CopyJob { src: ds.as_ptr(), dst: pinned_ptr.add(base + self.layout.down_scales_off), len: ds.len() });
+                    }
+                }
+                self.copy_pool.execute(jobs);
+                copy_h2d_async(
+                    &mut self.vram_slots[s],
+                    0,
+                    &self.pinned_slots[s].as_slice()[..n_exp * stride],
+                    &self.copy_stream,
+                )
+                .map_err(map_err)?;
+                event_record(&self.h2d_done[s], &self.copy_stream).map_err(map_err)?;
+                stream_wait_event(&self.compute_stream, &self.h2d_done[s]).map_err(map_err)?;
+
+                let vram_base = self.vram_slots[s].as_ptr() as *const u8;
+                let ptrs: Vec<*const u8> = (0..n_exp)
+                    .map(|ei| unsafe { vram_base.add(ei * stride) })
+                    .collect();
+                let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, bucket_chunk, &ptrs)?;
+                self.launch_grouped_gemm_batch(bucket_chunk, &gd, &ud, &dd, total_pairs, all_gate_up_same)?;
+
+                event_record(&self.compute_done[s], &self.compute_stream).map_err(map_err)?;
+                slot_used[s] = true;
+            }
         }
 
         // Deterministic 8-slot weighted reduction into mlp_out_dev [t, hidden]
