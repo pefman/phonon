@@ -9,7 +9,7 @@ use phonon_kernels::DeviceBuf;
 
 use crate::dense::{
     bf16_slice_to_f32, hc_combine_cpu, hc_mix_cpu, linear_bf16_cpu, linear_bf16_gpu_dev, sigmoid,
-    silu_and_mul_cpu,
+    silu_and_mul_cpu, HcWorkspace,
 };
 use crate::gdn::{gdn_core_seq, GdnConfig, GdnState, GdnWeights};
 use crate::hooks::HookBus;
@@ -98,6 +98,7 @@ pub struct Engine {
     kv_caches: Vec<Option<KvCache>>,
     ple_state: PleState,
     moe_ws: Option<MoeWorkspace>,
+    hc_ws: Option<HcWorkspace>,
     pos_cursor: usize,
 }
 
@@ -128,9 +129,10 @@ impl Engine {
                 continue;
             }
             let (rec, bytes) = weights.tensor_bytes(name)?;
-            let is_small_f32 = rec.shape.len() <= 1
-                || name.ends_with(".conv1d.weight")
-                || name.contains("hyper_connection");
+            let is_hc = name.contains("hyper_connection");
+            let use_gpu_hc = is_hc && opts.upload_dense_to_vram && phonon_kernels::has_cuda();
+            let is_small_f32 = (!use_gpu_hc)
+                && (rec.shape.len() <= 1 || name.ends_with(".conv1d.weight") || is_hc);
             if is_small_f32 {
                 f32_weights.insert(name.to_string(), bf16_slice_to_f32(bytes));
             } else if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
@@ -185,6 +187,17 @@ impl Engine {
             None
         };
 
+        let hc_ws = if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+            Some(HcWorkspace::new(
+                reg.dims.hc_count,
+                reg.dims.hidden_size,
+                reg.dims.hc_lowrank,
+                512,
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             reg,
             weights,
@@ -196,6 +209,7 @@ impl Engine {
             kv_caches,
             ple_state,
             moe_ws,
+            hc_ws,
             pos_cursor: 0,
         })
     }
@@ -235,6 +249,66 @@ impl Engine {
             .unwrap_or_else(|| panic!("missing pre-decoded f32 weight {name}"))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix(
+        &mut self,
+        hyper_input: &[f32],
+        hc_norm: &str,
+        mix_down: &str,
+        mix_up: &str,
+        t: usize,
+    ) -> EngineResult<(Vec<f32>, Vec<f32>)> {
+        let eps = self.reg.dims.rms_norm_eps;
+        if let (
+            Some(ws),
+            Some(DenseMat::Vram(wn)),
+            Some(DenseMat::Vram(wd)),
+            Some(DenseMat::Vram(wu)),
+        ) = (
+            self.hc_ws.as_mut(),
+            self.vram_mats.get(hc_norm),
+            self.vram_mats.get(mix_down),
+            self.vram_mats.get(mix_up),
+        ) {
+            return ws.hc_mix_gpu(hyper_input, wn, wd, wu, t, eps);
+        }
+        Ok(hc_mix_cpu(
+            hyper_input,
+            self.f32_w(hc_norm),
+            self.f32_w(mix_down),
+            self.f32_w(mix_up),
+            t,
+            self.reg.dims.hc_count,
+            self.reg.dims.hidden_size,
+            self.reg.dims.hc_lowrank,
+            eps,
+        ))
+    }
+
+    fn hc_combine(
+        &mut self,
+        hyper_input: &[f32],
+        hyper_input_normed: &[f32],
+        block_output: &[f32],
+        block_inject: &str,
+        t: usize,
+    ) -> EngineResult<Vec<f32>> {
+        if let (Some(ws), Some(DenseMat::Vram(wi))) =
+            (self.hc_ws.as_mut(), self.vram_mats.get(block_inject))
+        {
+            return ws.hc_combine_gpu(hyper_input, hyper_input_normed, block_output, wi, t);
+        }
+        Ok(hc_combine_cpu(
+            hyper_input,
+            hyper_input_normed,
+            block_output,
+            self.f32_w(block_inject),
+            t,
+            self.reg.dims.hc_count,
+            self.reg.dims.hidden_size,
+        ))
+    }
+
     /// Look up token embeddings `[t, hidden_size]` directly from the mmap'd `embed_tokens`.
     fn embed(&self, token_ids: &[u32]) -> EngineResult<Vec<f32>> {
         let h = self.reg.dims.hidden_size;
@@ -264,7 +338,6 @@ impl Engine {
         let h = self.reg.dims.hidden_size;
         let hc = self.reg.dims.hc_count;
         let hdim = hc * h;
-        let lowrank = self.reg.dims.hc_lowrank;
         let eps = self.reg.dims.rms_norm_eps;
         let num_layers = self.reg.dims.num_layers;
 
@@ -373,17 +446,13 @@ impl Engine {
             }
 
             // Attention hyper-connection mix.
-            let (attn_in, attn_normed) = hc_mix_cpu(
+            let (attn_in, attn_normed) = self.hc_mix(
                 &hidden,
-                self.f32_w(&layer.attn_hc.hc_norm),
-                self.f32_w(&layer.attn_hc.input_mix_weight_down),
-                self.f32_w(&layer.attn_hc.input_mix_weight_up),
+                &layer.attn_hc.hc_norm,
+                &layer.attn_hc.input_mix_weight_down,
+                &layer.attn_hc.input_mix_weight_up,
                 t,
-                hc,
-                h,
-                lowrank,
-                eps,
-            );
+            )?;
 
             // Attention block: GDN or QSA.
             let attn_out = match layer.kind {
@@ -437,15 +506,13 @@ impl Engine {
             };
 
             // Attention hyper-connection combine.
-            hidden = hc_combine_cpu(
+            hidden = self.hc_combine(
                 &hidden,
                 &attn_normed,
                 &attn_out,
-                self.f32_w(layer.attn_hc.block_inject_weight.as_ref().unwrap()),
+                layer.attn_hc.block_inject_weight.as_ref().unwrap(),
                 t,
-                hc,
-                h,
-            );
+            )?;
 
             // Hook l{NNN}_out matches nvidia/model.py:450 (post-attn_hc.combine, pre-mlp_hc.combine).
             if hooks.is_enabled() && layer_dump_set.contains(&li) {
@@ -453,17 +520,13 @@ impl Engine {
             }
 
             // MLP hyper-connection mix.
-            let (mlp_in, mlp_normed) = hc_mix_cpu(
+            let (mlp_in, mlp_normed) = self.hc_mix(
                 &hidden,
-                self.f32_w(&layer.mlp_hc.hc_norm),
-                self.f32_w(&layer.mlp_hc.input_mix_weight_down),
-                self.f32_w(&layer.mlp_hc.input_mix_weight_up),
+                &layer.mlp_hc.hc_norm,
+                &layer.mlp_hc.input_mix_weight_down,
+                &layer.mlp_hc.input_mix_weight_up,
                 t,
-                hc,
-                h,
-                lowrank,
-                eps,
-            );
+            )?;
 
             // MoE router logits [t, 256] (hook router_l{NNN}).
             let rlogits = self.linear(
@@ -569,30 +632,24 @@ impl Engine {
             }
 
             // MLP hyper-connection combine.
-            hidden = hc_combine_cpu(
+            hidden = self.hc_combine(
                 &hidden,
                 &mlp_normed,
                 &mlp_out,
-                self.f32_w(layer.mlp_hc.block_inject_weight.as_ref().unwrap()),
+                layer.mlp_hc.block_inject_weight.as_ref().unwrap(),
                 t,
-                hc,
-                h,
-            );
+            )?;
         }
 
         // 3. Final hyper_connection_mixer (only need the last token for lm_head!).
         let last_hidden = &hidden[(t - 1) * hdim..t * hdim];
-        let (final_h, _) = hc_mix_cpu(
+        let (final_h, _) = self.hc_mix(
             last_hidden,
-            self.f32_w(&self.reg.final_hc_mixer.hc_norm),
-            self.f32_w(&self.reg.final_hc_mixer.input_mix_weight_down),
-            self.f32_w(&self.reg.final_hc_mixer.input_mix_weight_up),
+            &self.reg.final_hc_mixer.hc_norm.clone(),
+            &self.reg.final_hc_mixer.input_mix_weight_down.clone(),
+            &self.reg.final_hc_mixer.input_mix_weight_up.clone(),
             1,
-            hc,
-            h,
-            lowrank,
-            eps,
-        );
+        )?;
 
         // 4. LM head -> vocab logits [248320].
         let logits = self.linear(&self.reg.lm_head, &final_h, 1, self.reg.dims.vocab_size, h)?;
@@ -679,7 +736,7 @@ pub struct IsolatedGoldenProbes {
 impl Engine {
     /// Run isolated single-layer golden probes (G1b, G1d, G1e) without mutating engine state.
     pub fn probe_isolated_layers(
-        &self,
+        &mut self,
         prompt_ids: &[u32],
         golden_l000_out: &[f32],
         golden_router_l000: &[f32],
@@ -690,7 +747,6 @@ impl Engine {
         let h = self.reg.dims.hidden_size;
         let hc = self.reg.dims.hc_count;
         let hdim = hc * h;
-        let lowrank = self.reg.dims.hc_lowrank;
         let eps = self.reg.dims.rms_norm_eps;
         let inter = self.reg.dims.moe_intermediate_size;
         let sh_inter = self.reg.dims.shared_expert_intermediate_size;
@@ -698,69 +754,71 @@ impl Engine {
         let top_k = self.reg.dims.num_experts_per_tok;
 
         // Helper: run MLP block (HC mix + W4A4 routed experts using forced router logits + shared expert + HC combine).
-        let run_mlp_from_golden = |li: usize, hidden_in: &[f32], forced_rlogits: &[f32]| -> EngineResult<(Vec<f32>, Vec<f32>)> {
-            let layer = &self.reg.layers[li];
-            let (mlp_in, mlp_normed) = hc_mix_cpu(
+        let run_mlp_from_golden = |engine: &mut Self, li: usize, hidden_in: &[f32], forced_rlogits: &[f32]| -> EngineResult<(Vec<f32>, Vec<f32>)> {
+            let layer = engine.reg.layers[li].clone();
+            let (mlp_in, mlp_normed) = engine.hc_mix(
                 hidden_in,
-                self.f32_w(&layer.mlp_hc.hc_norm),
-                self.f32_w(&layer.mlp_hc.input_mix_weight_down),
-                self.f32_w(&layer.mlp_hc.input_mix_weight_up),
+                &layer.mlp_hc.hc_norm,
+                &layer.mlp_hc.input_mix_weight_down,
+                &layer.mlp_hc.input_mix_weight_up,
                 t,
-                hc,
-                h,
-                lowrank,
-                eps,
-            );
-            let rlogits = self.linear(&layer.moe_dense.router_gate, &mlp_in, t, num_experts, h)?;
+            )?;
+            let rlogits = engine.linear(&layer.moe_dense.router_gate, &mlp_in, t, num_experts, h)?;
 
-            let mut mlp_out = vec![0.0f32; t * h];
+            let mut routed_ids_flat = Vec::with_capacity(t * top_k);
+            let mut routed_weights_flat = Vec::with_capacity(t * top_k);
             for tok in 0..t {
                 let row_logits = &forced_rlogits[tok * num_experts..(tok + 1) * num_experts];
                 let (eids, eweights) = topk_softmax(row_logits, top_k, true);
-                let x_tok = &mlp_in[tok * h..(tok + 1) * h];
-                let out_tok = &mut mlp_out[tok * h..(tok + 1) * h];
-                for (&eid, &ew) in eids.iter().zip(eweights.iter()) {
-                    let erec = self
-                        .weights
-                        .expert_record(li, eid as usize)
-                        .ok_or_else(|| EngineError::Invalid(format!("missing expert ({li}, {eid})")))?;
-                    let (gc, gs) = self.weights.expert_slices(&erec.gate)?;
-                    let (uc, us) = self.weights.expert_slices(&erec.up)?;
-                    let (dc, ds) = self.weights.expert_slices(&erec.down)?;
-                    let e_out = eval_w4a4_expert(
-                        x_tok,
-                        &ExpertProjView {
-                            codes: gc,
-                            scales_tiled: gs,
-                            scale2: erec.gate.scale2,
-                            input_scale: erec.gate.input_scale,
-                        },
-                        &ExpertProjView {
-                            codes: uc,
-                            scales_tiled: us,
-                            scale2: erec.up.scale2,
-                            input_scale: erec.up.input_scale,
-                        },
-                        &ExpertProjView {
-                            codes: dc,
-                            scales_tiled: ds,
-                            scale2: erec.down.scale2,
-                            input_scale: erec.down.input_scale,
-                        },
-                        h,
-                        inter,
-                    )?;
-                    for i in 0..h {
-                        out_tok[i] += ew * e_out[i];
-                    }
-                }
+                routed_ids_flat.extend_from_slice(&eids);
+                routed_weights_flat.extend_from_slice(&eweights);
             }
 
-            let sg = self.linear(&layer.moe_dense.shared_gate_proj, &mlp_in, t, sh_inter, h)?;
-            let su = self.linear(&layer.moe_dense.shared_up_proj, &mlp_in, t, sh_inter, h)?;
+            let mut mlp_out = if let Some(ws) = engine.moe_ws.as_mut() {
+                ws.forward_layer(
+                    &engine.weights,
+                    li,
+                    &mlp_in,
+                    &routed_ids_flat,
+                    &routed_weights_flat,
+                    t,
+                )?
+            } else {
+                let mut out = vec![0.0f32; t * h];
+                for tok in 0..t {
+                    let x_tok = &mlp_in[tok * h..(tok + 1) * h];
+                    let out_tok = &mut out[tok * h..(tok + 1) * h];
+                    for slot in 0..top_k {
+                        let eid = routed_ids_flat[tok * top_k + slot];
+                        let ew = routed_weights_flat[tok * top_k + slot];
+                        let erec = engine
+                            .weights
+                            .expert_record(li, eid as usize)
+                            .ok_or_else(|| EngineError::Invalid(format!("missing expert ({li}, {eid})")))?;
+                        let (gc, gs) = engine.weights.expert_slices(&erec.gate)?;
+                        let (uc, us) = engine.weights.expert_slices(&erec.up)?;
+                        let (dc, ds) = engine.weights.expert_slices(&erec.down)?;
+                        let e_out = eval_w4a4_expert(
+                            x_tok,
+                            &ExpertProjView { codes: gc, scales_tiled: gs, scale2: erec.gate.scale2, input_scale: erec.gate.input_scale },
+                            &ExpertProjView { codes: uc, scales_tiled: us, scale2: erec.up.scale2, input_scale: erec.up.input_scale },
+                            &ExpertProjView { codes: dc, scales_tiled: ds, scale2: erec.down.scale2, input_scale: erec.down.input_scale },
+                            h,
+                            inter,
+                        )?;
+                        for i in 0..h {
+                            out_tok[i] += ew * e_out[i];
+                        }
+                    }
+                }
+                out
+            };
+
+            let sg = engine.linear(&layer.moe_dense.shared_gate_proj, &mlp_in, t, sh_inter, h)?;
+            let su = engine.linear(&layer.moe_dense.shared_up_proj, &mlp_in, t, sh_inter, h)?;
             let smid = silu_and_mul_cpu(&sg, &su);
-            let sd = self.linear(&layer.moe_dense.shared_down_proj, &smid, t, h, sh_inter)?;
-            let sgate = self.linear(&layer.moe_dense.shared_expert_gate, &mlp_in, t, 1, h)?;
+            let sd = engine.linear(&layer.moe_dense.shared_down_proj, &smid, t, h, sh_inter)?;
+            let sgate = engine.linear(&layer.moe_dense.shared_expert_gate, &mlp_in, t, 1, h)?;
             for tok in 0..t {
                 let g_val = sigmoid(sgate[tok]);
                 for i in 0..h {
@@ -768,20 +826,18 @@ impl Engine {
                 }
             }
 
-            let hidden_out = hc_combine_cpu(
+            let hidden_out = engine.hc_combine(
                 hidden_in,
                 &mlp_normed,
                 &mlp_out,
-                self.f32_w(layer.mlp_hc.block_inject_weight.as_ref().unwrap()),
+                layer.mlp_hc.block_inject_weight.as_ref().unwrap(),
                 t,
-                hc,
-                h,
-            );
+            )?;
             Ok((rlogits, hidden_out))
         };
 
         // G1b + G1d: L0 hc_mix + router + W4A4 MoE -> L1 PLE
-        let (router_l000, h_after_l0) = run_mlp_from_golden(0, golden_l000_out, golden_router_l000)?;
+        let (router_l000, h_after_l0) = run_mlp_from_golden(self, 0, golden_l000_out, golden_router_l000)?;
         let ple = self.reg.layers[1]
             .ple
             .as_ref()
@@ -835,19 +891,15 @@ impl Engine {
         let ple_ple = ple_dilated_conv_seq(&mut ple_state, &conv_in, &conv_w, &gated, &h_after_l0, t);
 
         // G1e: L2 W4A4 MoE -> L3 QSA
-        let (_router_l002, h_after_l2) = run_mlp_from_golden(2, golden_l002_out, golden_router_l002)?;
-        let l3 = &self.reg.layers[3];
-        let (attn_in, attn_normed) = hc_mix_cpu(
+        let (_router_l002, h_after_l2) = run_mlp_from_golden(self, 2, golden_l002_out, golden_router_l002)?;
+        let l3 = self.reg.layers[3].clone();
+        let (attn_in, attn_normed) = self.hc_mix(
             &h_after_l2,
-            self.f32_w(&l3.attn_hc.hc_norm),
-            self.f32_w(&l3.attn_hc.input_mix_weight_down),
-            self.f32_w(&l3.attn_hc.input_mix_weight_up),
+            &l3.attn_hc.hc_norm,
+            &l3.attn_hc.input_mix_weight_down,
+            &l3.attn_hc.input_mix_weight_up,
             t,
-            hc,
-            h,
-            lowrank,
-            eps,
-        );
+        )?;
         let q = l3
             .qsa
             .as_ref()
@@ -879,15 +931,13 @@ impl Engine {
             t,
         );
         let attn_out = self.linear(&q.o_proj, &core, t, h, 4096)?;
-        let l003_out = hc_combine_cpu(
+        let l003_out = self.hc_combine(
             &h_after_l2,
             &attn_normed,
             &attn_out,
-            self.f32_w(l3.attn_hc.block_inject_weight.as_ref().unwrap()),
+            l3.attn_hc.block_inject_weight.as_ref().unwrap(),
             t,
-            hc,
-            h,
-        );
+        )?;
 
         Ok(IsolatedGoldenProbes {
             router_l000,

@@ -197,3 +197,195 @@ extern "C" int phonon_silu_mul_host(
     if (dout) cudaFree(dout);
     return static_cast<int>(err);
 }
+
+
+// ---------- Hyper-connection GPU kernels (v0.3.0 Task 7b) ----------
+namespace {
+
+__global__ void grouped_gemma_rmsnorm_bf16w_kernel(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ out,
+    int t, int hc_count, int hidden, float eps
+) {
+    const int row = blockIdx.x; // 0 .. t * hc_count - 1
+    if (row >= t * hc_count) return;
+    const int tok = row / hc_count;
+    const int s = row % hc_count;
+    const int hdim = hc_count * hidden;
+    const float* xr = x + static_cast<size_t>(tok) * hdim + static_cast<size_t>(s) * hidden;
+    const __nv_bfloat16* wr = w + static_cast<size_t>(s) * hidden;
+    float* orow = out + static_cast<size_t>(tok) * hdim + static_cast<size_t>(s) * hidden;
+
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        float v = xr[i];
+        sum_sq += v * v;
+    }
+    __shared__ float smem[256];
+    smem[threadIdx.x] = sum_sq;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) smem[threadIdx.x] += smem[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const float inv_rms = rsqrtf(smem[0] / static_cast<float>(hidden) + eps);
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        orow[i] = xr[i] * inv_rms * (1.0f + __bfloat162float(wr[i]));
+    }
+}
+
+// Post-activation mode: 0 = identity, 1 = silu(v * scale), 2 = sigmoid(v * scale), 3 = 2.0 * sigmoid(v * scale)
+__global__ void linear_bf16_w_act_kernel(
+    const float* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b,
+    float* __restrict__ c,
+    int m, int n, int k,
+    float scale, int act_mode
+) {
+    const int col = blockIdx.x;
+    const int row = blockIdx.y;
+    if (row >= m || col >= n) return;
+    const float* a_row = a + static_cast<size_t>(row) * k;
+    const __nv_bfloat16* b_row = b + static_cast<size_t>(col) * k;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+        acc += a_row[i] * __bfloat162float(b_row[i]);
+    }
+    __shared__ float smem[256];
+    smem[threadIdx.x] = acc;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        float v = smem[0] * scale;
+        if (act_mode == 1) {
+            v = v / (1.0f + expf(-v));
+        } else if (act_mode == 2) {
+            v = 1.0f / (1.0f + expf(-v));
+        } else if (act_mode == 3) {
+            v = 2.0f / (1.0f + expf(-v));
+        }
+        c[static_cast<size_t>(row) * n + col] = v;
+    }
+}
+
+__global__ void hc_mix_mean_kernel(
+    const float* __restrict__ gate_up,
+    const float* __restrict__ normed,
+    float* __restrict__ mixed,
+    int t, int hc_count, int hidden
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = t * hidden;
+    if (idx >= total) return;
+    const int tok = idx / hidden;
+    const int h = idx % hidden;
+    const int hdim = hc_count * hidden;
+    float sum = 0.0f;
+    for (int s = 0; s < hc_count; ++s) {
+        const size_t pos = static_cast<size_t>(tok) * hdim + static_cast<size_t>(s) * hidden + h;
+        sum += gate_up[pos] * normed[pos];
+    }
+    mixed[idx] = sum / static_cast<float>(hc_count);
+}
+
+__global__ void hc_combine_add_kernel(
+    const float* __restrict__ hyper_in,
+    const float* __restrict__ block_out,
+    const float* __restrict__ inj,
+    float* __restrict__ out,
+    int t, int hc_count, int hidden
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int hdim = hc_count * hidden;
+    const int total = t * hdim;
+    if (idx >= total) return;
+    const int tok = idx / hdim;
+    const int rem = idx % hdim;
+    const int s = rem / hidden;
+    const int h = rem % hidden;
+    out[idx] = hyper_in[idx] + block_out[static_cast<size_t>(tok) * hidden + h] * inj[tok * hc_count + s];
+}
+
+} // namespace
+
+extern "C" int phonon_hc_mix_bf16_dev(
+    const float* hyper_in_dev,
+    const void* hc_norm_bf16_dev,
+    const void* mix_down_bf16_dev,
+    const void* mix_up_bf16_dev,
+    float* normed_dev,
+    float* gate_down_dev,
+    float* gate_up_dev,
+    float* mixed_out_dev,
+    int t, int hc_count, int hidden, int lowrank, float eps,
+    void* stream
+) {
+    if (!hyper_in_dev || !hc_norm_bf16_dev || !mix_down_bf16_dev || !mix_up_bf16_dev ||
+        !normed_dev || !gate_down_dev || !gate_up_dev || !mixed_out_dev ||
+        t <= 0 || hc_count <= 0 || hidden <= 0 || lowrank <= 0) {
+        return 1;
+    }
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int hdim = hc_count * hidden;
+    const float inv_hc = 1.0f / static_cast<float>(hc_count);
+
+    grouped_gemma_rmsnorm_bf16w_kernel<<<t * hc_count, 256, 0, st>>>(
+        hyper_in_dev,
+        static_cast<const __nv_bfloat16*>(hc_norm_bf16_dev),
+        normed_dev,
+        t, hc_count, hidden, eps
+    );
+    linear_bf16_w_act_kernel<<<dim3(lowrank, t), 256, 0, st>>>(
+        normed_dev,
+        static_cast<const __nv_bfloat16*>(mix_down_bf16_dev),
+        gate_down_dev,
+        t, lowrank, hdim, inv_hc, 1
+    );
+    const int up_threads = (lowrank >= 256) ? 256 : ((lowrank >= 128) ? 128 : 64);
+    linear_bf16_w_act_kernel<<<dim3(hdim, t), up_threads, 0, st>>>(
+        gate_down_dev,
+        static_cast<const __nv_bfloat16*>(mix_up_bf16_dev),
+        gate_up_dev,
+        t, hdim, lowrank, 1.0f, 2
+    );
+    const int mean_total = t * hidden;
+    hc_mix_mean_kernel<<<(mean_total + 255) / 256, 256, 0, st>>>(
+        gate_up_dev, normed_dev, mixed_out_dev, t, hc_count, hidden
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_hc_combine_bf16_dev(
+    const float* hyper_in_dev,
+    const float* normed_dev,
+    const float* block_out_dev,
+    const void* block_inject_bf16_dev,
+    float* inj_dev,
+    float* out_dev,
+    int t, int hc_count, int hidden,
+    void* stream
+) {
+    if (!hyper_in_dev || !normed_dev || !block_out_dev || !block_inject_bf16_dev ||
+        !inj_dev || !out_dev || t <= 0 || hc_count <= 0 || hidden <= 0) {
+        return 1;
+    }
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int hdim = hc_count * hidden;
+    const float inv_hc = 1.0f / static_cast<float>(hc_count);
+
+    linear_bf16_w_act_kernel<<<dim3(hc_count, t), 256, 0, st>>>(
+        normed_dev,
+        static_cast<const __nv_bfloat16*>(block_inject_bf16_dev),
+        inj_dev,
+        t, hc_count, hdim, inv_hc, 3
+    );
+    const int total = t * hdim;
+    hc_combine_add_kernel<<<(total + 255) / 256, 256, 0, st>>>(
+        hyper_in_dev, block_out_dev, inj_dev, out_dev, t, hc_count, hidden
+    );
+    return static_cast<int>(cudaGetLastError());
+}

@@ -269,6 +269,34 @@ mod cuda {
             k16: i32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_hc_mix_bf16_dev(
+            hyper_in_dev: *const f32,
+            hc_norm_bf16_dev: *const c_void,
+            mix_down_bf16_dev: *const c_void,
+            mix_up_bf16_dev: *const c_void,
+            normed_dev: *mut f32,
+            gate_down_dev: *mut f32,
+            gate_up_dev: *mut f32,
+            mixed_out_dev: *mut f32,
+            t: i32,
+            hc_count: i32,
+            hidden: i32,
+            lowrank: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_hc_combine_bf16_dev(
+            hyper_in_dev: *const f32,
+            normed_dev: *const f32,
+            block_out_dev: *const f32,
+            block_inject_bf16_dev: *const c_void,
+            inj_dev: *mut f32,
+            out_dev: *mut f32,
+            t: i32,
+            hc_count: i32,
+            hidden: i32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_moe_weighted_reduce_dev(
             down_out_dev: *const f32,
             tok_pair_slots_dev: *const u32,
@@ -645,6 +673,72 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_bf16_dev(
+        hyper_in_dev: &DeviceBuf,
+        hc_norm_bf16_dev: &DeviceBuf,
+        mix_down_bf16_dev: &DeviceBuf,
+        mix_up_bf16_dev: &DeviceBuf,
+        normed_dev: &mut DeviceBuf,
+        gate_down_dev: &mut DeviceBuf,
+        gate_up_dev: &mut DeviceBuf,
+        mixed_out_dev: &mut DeviceBuf,
+        t: usize,
+        hc_count: usize,
+        hidden: usize,
+        lowrank: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_hc_mix_bf16_dev(
+                hyper_in_dev.as_ptr() as *const f32,
+                hc_norm_bf16_dev.as_ptr(),
+                mix_down_bf16_dev.as_ptr(),
+                mix_up_bf16_dev.as_ptr(),
+                normed_dev.as_mut_ptr() as *mut f32,
+                gate_down_dev.as_mut_ptr() as *mut f32,
+                gate_up_dev.as_mut_ptr() as *mut f32,
+                mixed_out_dev.as_mut_ptr() as *mut f32,
+                t as i32,
+                hc_count as i32,
+                hidden as i32,
+                lowrank as i32,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_bf16_dev(
+        hyper_in_dev: &DeviceBuf,
+        normed_dev: &DeviceBuf,
+        block_out_dev: &DeviceBuf,
+        block_inject_bf16_dev: &DeviceBuf,
+        inj_dev: &mut DeviceBuf,
+        out_dev: &mut DeviceBuf,
+        t: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_hc_combine_bf16_dev(
+                hyper_in_dev.as_ptr() as *const f32,
+                normed_dev.as_ptr() as *const f32,
+                block_out_dev.as_ptr() as *const f32,
+                block_inject_bf16_dev.as_ptr(),
+                inj_dev.as_mut_ptr() as *mut f32,
+                out_dev.as_mut_ptr() as *mut f32,
+                t as i32,
+                hc_count as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
+
     pub fn moe_weighted_reduce_dev(
         down_out_dev: &DeviceBuf,
         tok_pair_slots_dev: &DeviceBuf,
@@ -777,6 +871,14 @@ mod cuda {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_bf16_dev(_hi: &DeviceBuf, _hn: &DeviceBuf, _md: &DeviceBuf, _mu: &DeviceBuf, _nd: &mut DeviceBuf, _gd: &mut DeviceBuf, _gu: &mut DeviceBuf, _mo: &mut DeviceBuf, _t: usize, _hc: usize, _h: usize, _lr: usize, _eps: f32, _s: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_bf16_dev(_hi: &DeviceBuf, _nd: &DeviceBuf, _bo: &DeviceBuf, _bi: &DeviceBuf, _inj: &mut DeviceBuf, _o: &mut DeviceBuf, _t: usize, _hc: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     pub fn moe_weighted_reduce_dev(_d: &DeviceBuf, _sl: &DeviceBuf, _w: &DeviceBuf, _o: &mut DeviceBuf, _nt: usize, _tk: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
@@ -785,7 +887,7 @@ mod cuda {
 pub use cuda::{
     alloc_bytes, alloc_pinned_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
     download_bytes, download_f32, event_record, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
-    linear_bf16_w_dev, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
+    hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
     moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,
     nvfp4_quant_grouped_act_dev, nvfp4_silu_mul_quant_dev, upload_bytes, upload_f32, w4a4_expert_host,
 };

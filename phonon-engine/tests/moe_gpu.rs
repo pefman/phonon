@@ -11,7 +11,7 @@ use phonon_engine::{
     moe_gpu::{build_expert_buckets, build_tile_work, ExpertSlotLayout, MoeWorkspace},
 };
 use phonon_kernels::{
-    alloc_bytes, copy_h2d_async, create_stream, download_f32, has_cuda, moe_weighted_reduce_dev,
+    alloc_bytes, create_stream, download_f32, has_cuda, moe_weighted_reduce_dev,
     nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host, nvfp4_quant_grouped_act_dev,
     nvfp4_silu_mul_quant_dev, stream_sync, upload_bytes, upload_f32, Nvfp4GroupDesc,
 };
@@ -192,8 +192,8 @@ fn grouped_gemm_decode_m1_and_prefill_variable_m() {
             let mut wc = vec![0u8; n * k16 * 8];
             let mut ws = vec![0u8; n * k16];
             for b in &mut wc {
-                *b = ((f32_to_e2m1(lcg(&mut rng) * 6.0) & 0xF)
-                    | ((f32_to_e2m1(lcg(&mut rng) * 6.0) & 0xF) << 4));
+                *b = (f32_to_e2m1(lcg(&mut rng) * 6.0) & 0xF)
+                    | ((f32_to_e2m1(lcg(&mut rng) * 6.0) & 0xF) << 4);
             }
             for s in &mut ws {
                 *s = f32_to_e4m3(0.2 + lcg(&mut rng).abs() * 2.0);

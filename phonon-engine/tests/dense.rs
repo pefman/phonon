@@ -114,3 +114,58 @@ fn dense_linear_bf16_gpu_dev_parity() {
         assert!((cpu[i] - gpu[i]).abs() < 1e-4, "idx {i}: cpu={} gpu={}", cpu[i], gpu[i]);
     }
 }
+
+
+#[test]
+fn hc_mix_and_combine_gpu_match_cpu() {
+    if !phonon_kernels::has_cuda() {
+        return;
+    }
+    let hc = 4usize;
+    let hidden = 64usize;
+    let hdim = hc * hidden;
+    let lowrank = 32usize;
+    let eps = 1e-6f32;
+
+    let to_bf16_bytes = |vals: &[f32]| -> (Vec<u8>, Vec<f32>) {
+        let mut bytes = Vec::with_capacity(vals.len() * 2);
+        let mut round = Vec::with_capacity(vals.len());
+        for &v in vals {
+            let b = ((v.to_bits().wrapping_add(0x7FFF + ((v.to_bits() >> 16) & 1))) >> 16) as u16;
+            bytes.extend_from_slice(&b.to_le_bytes());
+            round.push(phonon_codecs::bf16_to_f32(b));
+        }
+        (bytes, round)
+    };
+
+    let (wn_b, wn_f) = to_bf16_bytes(&(0..hdim).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect::<Vec<_>>());
+    let (wd_b, wd_f) = to_bf16_bytes(&(0..lowrank * hdim).map(|i| ((i % 23) as f32 - 11.0) * 0.02).collect::<Vec<_>>());
+    let (wu_b, wu_f) = to_bf16_bytes(&(0..hdim * lowrank).map(|i| ((i % 19) as f32 - 9.0) * 0.02).collect::<Vec<_>>());
+    let (wi_b, wi_f) = to_bf16_bytes(&(0..hc * hdim).map(|i| ((i % 13) as f32 - 6.0) * 0.03).collect::<Vec<_>>());
+
+    let d_wn = phonon_kernels::upload_bytes(&wn_b).unwrap();
+    let d_wd = phonon_kernels::upload_bytes(&wd_b).unwrap();
+    let d_wu = phonon_kernels::upload_bytes(&wu_b).unwrap();
+    let d_wi = phonon_kernels::upload_bytes(&wi_b).unwrap();
+    let mut ws = phonon_engine::dense::HcWorkspace::new(hc, hidden, lowrank, 16).unwrap();
+
+    for &t in &[1usize, 5usize] {
+        let hyper_in: Vec<f32> = (0..t * hdim).map(|i| ((i % 29) as f32 - 14.0) * 0.1).collect();
+        let block_out: Vec<f32> = (0..t * hidden).map(|i| ((i % 31) as f32 - 15.0) * 0.1).collect();
+
+        let (cpu_mix, cpu_norm) = phonon_engine::dense::hc_mix_cpu(&hyper_in, &wn_f, &wd_f, &wu_f, t, hc, hidden, lowrank, eps);
+        let (gpu_mix, gpu_norm) = ws.hc_mix_gpu(&hyper_in, &d_wn, &d_wd, &d_wu, t, eps).unwrap();
+
+        let rel = |a: &[f32], b: &[f32]| -> f32 {
+            let num: f64 = a.iter().zip(b).map(|(&x, &y)| ((x - y) as f64).powi(2)).sum();
+            let den: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum();
+            (num / den.max(1e-12)).sqrt() as f32
+        };
+        assert!(rel(&gpu_mix, &cpu_mix) <= 1e-5, "hc_mix T={t} mismatch");
+        assert!(rel(&gpu_norm, &cpu_norm) <= 1e-5, "hc_norm T={t} mismatch");
+
+        let cpu_comb = phonon_engine::dense::hc_combine_cpu(&hyper_in, &cpu_norm, &block_out, &wi_f, t, hc, hidden);
+        let gpu_comb = ws.hc_combine_gpu(&hyper_in, &gpu_norm, &block_out, &d_wi, t).unwrap();
+        assert!(rel(&gpu_comb, &cpu_comb) <= 1e-5, "hc_combine T={t} mismatch");
+    }
+}
