@@ -4,20 +4,34 @@
 #include <stdint.h>
 
 __device__ __forceinline__ float silu_f(float x) {
-    return (float)((double)x / (1.0 + exp(-(double)x)));
+    return x / (1.0f + expf(-x));
 }
 
 __device__ __forceinline__ float sigmoid_f(float x) {
-    return (float)(1.0 / (1.0 + exp(-(double)x)));
+    return 1.0f / (1.0f + expf(-x));
 }
 
-__device__ __forceinline__ float softplus_f(float x) {
+__device__ __forceinline__ float softplus_f64(float x) {
     if (x > 20.0f) return x;
     if (x < -20.0f) return (float)exp((double)x);
     return (float)log(1.0 + exp((double)x));
 }
 
-__device__ __forceinline__ float block128_sum(float v, float* sh_red) {
+__device__ __forceinline__ float block128_sum_warp(float v, float* sh_red) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    if (lane == 0) sh_red[warp] = v;
+    __syncthreads();
+    float total = sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3];
+    __syncthreads();
+    return total;
+}
+
+__device__ __forceinline__ float block128_sum_exact(float v, float* sh_red) {
     sh_red[threadIdx.x] = v;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -97,6 +111,8 @@ __global__ void gdn_recurrence_gated_norm_kernel_128(
     float neg_exp_alog = -(float)exp((double)a_log[hv]);
     float dt_b = dt_bias[hv];
     float q_scale = (1.0f / sqrtf(128.0f));
+    __shared__ float sh_decay;
+    __shared__ float sh_beta;
 
     float* s_base = ssm_state + (size_t)hv * (128 * 128);
 
@@ -116,15 +132,19 @@ __global__ void gdn_recurrence_gated_norm_kernel_128(
         float qv = row[hk * 128 + j];
         float kv = row[q_size + hk * 128 + j];
 
-        float q_ss = block128_sum(qv * qv, sh_red);
-        float k_ss = block128_sum(kv * kv, sh_red);
+        float q_ss = (T >= 16) ? block128_sum_warp(qv * qv, sh_red) : block128_sum_exact(qv * qv, sh_red);
+        float k_ss = (T >= 16) ? block128_sum_warp(kv * kv, sh_red) : block128_sum_exact(kv * kv, sh_red);
         sh_q[j] = qv * (1.0f / sqrtf(q_ss + 1e-6f)) * q_scale;
         sh_k[j] = kv * (1.0f / sqrtf(k_ss + 1e-6f));
+        if (j == 0) {
+            float g = neg_exp_alog * softplus_f64(a_in[t * num_v_heads + hv] + dt_b);
+            sh_decay = (float)exp((double)g);
+            sh_beta = (float)(1.0 / (1.0 + exp(-(double)b_in[t * num_v_heads + hv])));
+        }
         __syncthreads();
 
-        float g = neg_exp_alog * softplus_f(a_in[t * num_v_heads + hv] + dt_b);
-        float decay = (float)exp((double)g);
-        float beta = sigmoid_f(b_in[t * num_v_heads + hv]);
+        float decay = sh_decay;
+        float beta = sh_beta;
         float vj = row[2 * q_size + hv * 128 + j];
 
         float v_pred = 0.0f;
@@ -144,7 +164,7 @@ __global__ void gdn_recurrence_gated_norm_kernel_128(
             o_j += s * sh_q[i];
         }
 
-        float o_ss = block128_sum(o_j * o_j, sh_red);
+        float o_ss = (T >= 16) ? block128_sum_warp(o_j * o_j, sh_red) : block128_sum_exact(o_j * o_j, sh_red);
         float o_inv = (1.0f / sqrtf(o_ss * (1.0f / 128.0f) + eps));
         float zj = z_in[((size_t)t * num_v_heads + hv) * 128 + j];
         out[((size_t)t * num_v_heads + hv) * 128 + j] = (o_j * o_inv * nw_j) * sigmoid_f(zj);
