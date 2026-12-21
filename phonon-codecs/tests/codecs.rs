@@ -189,3 +189,81 @@ fn quantize_nvfp4_roundtrip() {
     let z = phonon_codecs::quantize_nvfp4_f32(&vec![0.0f32; 16 * 16], 16, 16);
     assert!(z.codes.iter().all(|&b| b == 0));
 }
+
+#[test]
+fn int8_row_roundtrip() {
+    let rows = 5;
+    let cols = 19; // non-multiple of 16 to test 16B scale alignment
+    let mut w = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        for c in 0..cols {
+            let v = ((r * 31 + c * 17) as f32 * 0.13).sin() * (r as f32 + 0.5);
+            w.push(v);
+        }
+    }
+    let bytes = phonon_codecs::quantize_int8_row_f32(&w, rows, cols);
+    assert_eq!(bytes.len(), phonon_codecs::int8_row_byte_len(rows, cols));
+    assert_eq!(phonon_codecs::int8_row_scales_offset(rows, cols) % 16, 0);
+    let deq = phonon_codecs::dequant_int8_row(&bytes, rows, cols);
+    let mut err_sq = 0.0f64;
+    let mut ref_sq = 0.0f64;
+    for (&a, &b) in w.iter().zip(deq.iter()) {
+        err_sq += ((a - b) as f64).powi(2);
+        ref_sq += (a as f64).powi(2);
+    }
+    let rel_rms = (err_sq / ref_sq).sqrt();
+    assert!(rel_rms < 0.015, "int8_row rel_rms too high: {rel_rms}");
+}
+
+#[test]
+fn fp8_row_roundtrip() {
+    let rows = 4;
+    let cols = 64;
+    let mut w = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        for c in 0..cols {
+            let v = if c == 0 {
+                10.0
+            } else {
+                ((r * 13 + c * 7) as f32 * 0.21).sin() * 0.1
+            };
+            w.push(v);
+        }
+    }
+    let bytes = phonon_codecs::quantize_fp8_row_f32(&w, rows, cols);
+    assert_eq!(bytes.len(), phonon_codecs::fp8_row_byte_len(rows, cols));
+    let deq = phonon_codecs::dequant_fp8_row(&bytes, rows, cols);
+    let mut err_sq = 0.0f64;
+    let mut ref_sq = 0.0f64;
+    for (&a, &b) in w.iter().zip(deq.iter()) {
+        err_sq += ((a - b) as f64).powi(2);
+        ref_sq += (a as f64).powi(2);
+    }
+    let rel_rms = (err_sq / ref_sq).sqrt();
+    assert!(rel_rms < 0.04, "fp8_row rel_rms too high: {rel_rms}");
+}
+
+#[test]
+fn iq4_nl_roundtrip() {
+    let cols = 128;
+    let mut fp8 = vec![0u8; cols];
+    let mut orig = vec![0.0f32; cols];
+    for i in 0..cols {
+        let v = ((i as f32) * 0.37).sin() * 1.5;
+        fp8[i] = phonon_codecs::f32_to_e4m3(v);
+        orig[i] = phonon_codecs::e4m3_to_f32(fp8[i]);
+    }
+    let mut packed = vec![0u8; phonon_codecs::iq4_nl_row_bytes(cols)];
+    phonon_codecs::quantize_iq4_nl_row_from_e4m3(&fp8, &mut packed);
+    assert_eq!(packed.len(), 72);
+    let mut deq = vec![0.0f32; cols];
+    phonon_codecs::iq4_nl_dequant_row(&packed, &mut deq, 1.0);
+    let mut err_sq = 0.0f64;
+    let mut ref_sq = 0.0f64;
+    for (&a, &b) in orig.iter().zip(deq.iter()) {
+        err_sq += ((a - b) as f64).powi(2);
+        ref_sq += (a as f64).powi(2);
+    }
+    let rel_rms = (err_sq / ref_sq).sqrt();
+    assert!(rel_rms < 0.12, "iq4_nl rel_rms too high: {rel_rms}");
+}

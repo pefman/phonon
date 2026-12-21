@@ -136,38 +136,48 @@ fn version_2_rejected() {
     let p = tmp_path("v2");
     build_pack(&p);
     let mut bytes = fs::read(&p).unwrap();
-    bytes[10..14].copy_from_slice(&2u32.to_le_bytes());
+    bytes[10..14].copy_from_slice(&3u32.to_le_bytes());
     fs::write(&p, &bytes).unwrap();
     let err = Pack::open(&p).unwrap_err();
     match err {
-        phonon_core::PhError::Version { found } => assert_eq!(found, 2),
-        other => panic!("expected Version{{found: 2}}, got {other:?}"),
+        phonon_core::PhError::Version { found } => assert_eq!(found, 3),
+        other => panic!("expected Version{{found: 3}}, got {other:?}"),
     }
     fs::remove_file(&p).ok();
 }
 
 #[test]
-fn version_0_accepted() {
-    let p = tmp_path("v0");
+fn version_2_accepted_and_0_rejected() {
+    let p = tmp_path("v2_ok");
     build_pack(&p);
+    // v1 (N-1 for N=2) opens and verifies cleanly.
+    let pack1 = Pack::open(&p).unwrap();
+    assert_eq!(pack1.header().version, 1, "N-1 tolerance: format 1 opens");
+    pack1.verify().unwrap();
+
+    // Patch to v2 (current format N=2): opens and verifies cleanly.
     let mut bytes = fs::read(&p).unwrap();
-    bytes[10..14].copy_from_slice(&0u32.to_le_bytes());
-    // v0-shaped header: same JSON, version field 1 → 0 (equal byte width,
-    // header extent and padding untouched). Canonical JSON sorts keys, so
-    // "version" is the last key: ,"version":1}
+    bytes[10..14].copy_from_slice(&2u32.to_le_bytes());
     let header_len = u32::from_le_bytes(bytes[14..18].try_into().unwrap()) as usize;
     let json = &bytes[22..22 + header_len];
     let patched = json
         .windows(11)
         .position(|w| w == br#""version":1"#)
         .expect("version field present");
-    assert_eq!(bytes[22 + patched + 10], b'1');
-    bytes[22 + patched + 10] = b'0';
+    bytes[22 + patched + 10] = b'2';
     fs::write(&p, &bytes).unwrap();
+    let pack2 = Pack::open(&p).unwrap();
+    assert_eq!(pack2.header().version, 2);
+    pack2.verify().unwrap();
 
-    let pack = Pack::open(&p).unwrap();
-    assert_eq!(pack.header().version, 0, "N−1 tolerance: format 0 opens");
-    pack.verify().unwrap();
+    // Patch to v0 (N-2): rejected.
+    bytes[10..14].copy_from_slice(&0u32.to_le_bytes());
+    fs::write(&p, &bytes).unwrap();
+    let err = Pack::open(&p).unwrap_err();
+    match err {
+        phonon_core::PhError::Version { found } => assert_eq!(found, 0),
+        other => panic!("expected Version{{found: 0}}, got {other:?}"),
+    }
     fs::remove_file(&p).ok();
 }
 

@@ -16,12 +16,16 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use phonon_codecs::{quantize_nvfp4_bf16, tile_scales};
+use phonon_codecs::{
+    fp8_row_byte_len, int8_row_byte_len, iq4_nl_row_bytes, quantize_fp8_row_bf16,
+    quantize_int8_row_bf16, quantize_iq4_nl_row_from_e4m3, quantize_nvfp4_bf16, tile_scales,
+};
 use phonon_core::header::{
     ExpertRecord, Header, ModelInfo, NgramInfo, ProjectionRecord, SectionRecord, TensorRecord,
 };
 use phonon_core::{
-    FORMAT_VERSION, HEADER_ALIGN, PackWriter, PhError, Result, SECTION_ALIGN, align_up,
+    FORMAT_VERSION, FORMAT_VERSION_V1, HEADER_ALIGN, PackWriter, PhError, Result, SECTION_ALIGN,
+    align_up,
 };
 
 use crate::quant_config::{QuantAlgo, QuantConfig};
@@ -37,6 +41,55 @@ pub enum SectionKind {
     Experts,
     Mtp,
     Ngram,
+}
+
+/// Pack conversion profile: Format v1 (bit-exact BF16 dense + FP8 PLE) or
+/// Format v2 compact (INT8_ROW dense, FP8_E4M3_ROW HC, IQ4_NL PLE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackProfile {
+    V1,
+    Compact,
+}
+
+/// Choose the Format v2 codec for a dense or MTP BF16 tensor by name and shape.
+pub fn compact_dense_codec(name: &str, shape: &[usize]) -> u16 {
+    if shape.len() != 2 {
+        return phonon_core::CODEC_BF16;
+    }
+    if name.contains("hyper_connection") && name.ends_with(".weight") {
+        return phonon_core::CODEC_FP8_E4M3_ROW;
+    }
+    if name == "model.language_model.embed_tokens.weight"
+        || name.ends_with(".mlp.gate.weight")
+        || name.contains(".ple.")
+    {
+        return phonon_core::CODEC_BF16;
+    }
+    phonon_core::CODEC_INT8_ROW
+}
+
+fn dense_record_meta(
+    name: &str,
+    info: &crate::safetensors::TensorInfo,
+    profile: PackProfile,
+) -> (u16, String, usize) {
+    if profile == PackProfile::Compact && info.dtype == Dtype::BF16 {
+        match compact_dense_codec(name, &info.shape) {
+            phonon_core::CODEC_INT8_ROW => (
+                phonon_core::CODEC_INT8_ROW,
+                "I8_ROW".to_string(),
+                int8_row_byte_len(info.shape[0], info.shape[1]),
+            ),
+            phonon_core::CODEC_FP8_E4M3_ROW => (
+                phonon_core::CODEC_FP8_E4M3_ROW,
+                "F8_E4M3_ROW".to_string(),
+                fp8_row_byte_len(info.shape[0], info.shape[1]),
+            ),
+            _ => (phonon_core::CODEC_BF16, dtype_str(info.dtype), info.len),
+        }
+    } else {
+        (phonon_core::CODEC_BF16, dtype_str(info.dtype), info.len)
+    }
 }
 
 /// Storage tier for a section (frozen: hot | warm | cold).
@@ -257,6 +310,8 @@ pub struct ExpertChunks {
 /// ngram sidecar, and the per-expert byte chunks the writer streams.
 #[derive(Debug)]
 pub struct Plan {
+    pub format_version: u32,
+    pub profile: PackProfile,
     pub model: ModelInfo,
     pub sections: Vec<SectionRecord>,
     pub tensors: BTreeMap<String, TensorRecord>,
@@ -286,6 +341,17 @@ pub fn build_plan(
     qc: &QuantConfig,
     slice: Option<(u32, u32)>,
     dense_subset: Option<&[String]>,
+) -> Result<Plan> {
+    build_plan_with_profile(st, qc, slice, dense_subset, PackProfile::V1)
+}
+
+/// Build a plan with an explicit pack profile (V1 or Compact).
+pub fn build_plan_with_profile(
+    st: &SafetensorsDir,
+    qc: &QuantConfig,
+    slice: Option<(u32, u32)>,
+    dense_subset: Option<&[String]>,
+    profile: PackProfile,
 ) -> Result<Plan> {
     let model = ModelInfo {
         arch: "Qwen4MoeForConditionalGeneration".to_string(),
@@ -344,6 +410,11 @@ pub fn build_plan(
         experts_by_key.retain(|&(l, e), _| l == sl && e == se);
     }
 
+    // Format v2 (Compact) omits MTP weights entirely (future drafters live in an optional drafter section).
+    if profile == PackProfile::Compact {
+        mtp_names.clear();
+        mtp_expert_names.clear();
+    }
     // MTP/ngram sliced out → empty orders (sections still present, size 0).
     if slice.is_some() {
         mtp_names.clear();
@@ -355,7 +426,8 @@ pub fn build_plan(
     // Dense + mtp + ngram: sum of member bytes.
     let mut dense_size: usize = 0;
     for n in &dense_names {
-        dense_size += st.tensor_info(n)?.len;
+        let info = st.tensor_info(n)?;
+        dense_size += dense_record_meta(n, info, profile).2;
     }
     // Quantize MTP routed expert BF16 tensors to NVFP4_PLANES (lossy draft head).
     let mut mtp_quantized: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -440,12 +512,18 @@ pub fn build_plan(
         if let Some(buf) = mtp_quantized.get(n) {
             mtp_size += buf.len();
         } else {
-            mtp_size += st.tensor_info(n)?.len;
+            let info = st.tensor_info(n)?;
+            mtp_size += dense_record_meta(n, info, profile).2;
         }
     }
     let mut ngram_size: usize = 0;
     for n in &ngram_names {
-        ngram_size += st.tensor_info(n)?.len;
+        let info = st.tensor_info(n)?;
+        if profile == PackProfile::Compact {
+            ngram_size += info.shape[0] * iq4_nl_row_bytes(info.shape[1]);
+        } else {
+            ngram_size += info.len;
+        }
     }
 
     // Experts: per expert, per projection — codes len + *tiled* scales len.
@@ -598,19 +676,20 @@ pub fn build_plan(
     let mut dense_off: usize = 0;
     for name in &dense_names {
         let info = st.tensor_info(name)?;
+        let (codec, dtype, size) = dense_record_meta(name, info, profile);
         tensors.insert(
             name.clone(),
             TensorRecord {
-                codec: phonon_core::CODEC_BF16,
-                dtype: dtype_str(info.dtype),
+                codec,
+                dtype,
                 shape: info.shape.clone(),
                 section: "dense".to_string(),
                 offset: dense_off,
-                size: info.len,
+                size,
                 alias: None,
             },
         );
-        dense_off += info.len;
+        dense_off += size;
     }
     let mut mtp_off: usize = 0;
     for name in &mtp_names {
@@ -631,44 +710,54 @@ pub fn build_plan(
             mtp_off += buf.len();
         } else {
             let info = st.tensor_info(name)?;
+            let (codec, dtype, size) = dense_record_meta(name, info, profile);
             tensors.insert(
                 name.clone(),
                 TensorRecord {
-                    codec: phonon_core::CODEC_BF16,
-                    dtype: dtype_str(info.dtype),
+                    codec,
+                    dtype,
                     shape: info.shape.clone(),
                     section: "mtp".to_string(),
                     offset: mtp_off,
-                    size: info.len,
+                    size,
                     alias: None,
                 },
             );
-            mtp_off += info.len;
+            mtp_off += size;
         }
     }
     let mut ngram_off: usize = 0;
     for name in &ngram_names {
         let info = st.tensor_info(name)?;
+        let (codec, dtype, size) = if profile == PackProfile::Compact {
+            (
+                phonon_core::CODEC_IQ4_NL,
+                "IQ4_NL".to_string(),
+                info.shape[0] * iq4_nl_row_bytes(info.shape[1]),
+            )
+        } else {
+            (phonon_core::CODEC_FP8_E4M3, dtype_str(info.dtype), info.len)
+        };
         tensors.insert(
             name.clone(),
             TensorRecord {
-                codec: phonon_core::CODEC_FP8_E4M3,
-                dtype: dtype_str(info.dtype),
+                codec,
+                dtype,
                 shape: info.shape.clone(),
                 section: "ngram".to_string(),
                 offset: ngram_off,
-                size: info.len,
+                size,
                 alias: None,
             },
         );
-        ngram_off += info.len;
+        ngram_off += size;
     }
 
     // ---- ngram sidecar (lifted from aux tensors) ------------------------------
     let ngram = build_ngram_info(st, &ngram_names)?;
 
     // ---- sections ---------------------------------------------------------------
-    let sections = vec![
+    let mut sections = vec![
         SectionRecord {
             name: "dense".to_string(),
             tier: tier(SectionKind::Dense).to_string(),
@@ -685,25 +774,27 @@ pub fn build_plan(
             blake3: ZERO64.to_string(),
             sha256: ZERO64.to_string(),
         },
-        SectionRecord {
+    ];
+    if profile == PackProfile::V1 {
+        sections.push(SectionRecord {
             name: "mtp".to_string(),
             tier: tier(SectionKind::Mtp).to_string(),
             offset: 0,
             size: mtp_size,
             blake3: ZERO64.to_string(),
             sha256: ZERO64.to_string(),
-        },
-        SectionRecord {
-            name: "ngram".to_string(),
-            tier: tier(SectionKind::Ngram).to_string(),
-            offset: 0,
-            size: ngram_size,
-            blake3: ZERO64.to_string(),
-            sha256: ZERO64.to_string(),
-        },
-    ];
+        });
+    }
+    sections.push(SectionRecord {
+        name: "ngram".to_string(),
+        tier: tier(SectionKind::Ngram).to_string(),
+        offset: 0,
+        size: ngram_size,
+        blake3: ZERO64.to_string(),
+        sha256: ZERO64.to_string(),
+    });
 
-    let codecs = BTreeMap::from([
+    let mut codecs = BTreeMap::from([
         (phonon_core::CODEC_NVFP4_PLANES, "NVFP4_PLANES".to_string()),
         (
             phonon_core::CODEC_MXFP4_RESERVED,
@@ -712,8 +803,19 @@ pub fn build_plan(
         (phonon_core::CODEC_FP8_E4M3, "FP8_E4M3".to_string()),
         (phonon_core::CODEC_BF16, "BF16".to_string()),
     ]);
+    let format_version = match profile {
+        PackProfile::V1 => FORMAT_VERSION_V1,
+        PackProfile::Compact => {
+            codecs.insert(phonon_core::CODEC_INT8_ROW, "INT8_ROW".to_string());
+            codecs.insert(phonon_core::CODEC_FP8_E4M3_ROW, "FP8_E4M3_ROW".to_string());
+            codecs.insert(phonon_core::CODEC_IQ4_NL, "IQ4_NL".to_string());
+            FORMAT_VERSION
+        }
+    };
 
     Ok(Plan {
+        format_version,
+        profile,
         model,
         sections,
         tensors,
@@ -869,7 +971,7 @@ fn cross_check_quant_config(st: &SafetensorsDir, qc: &QuantConfig) -> Result<()>
 /// finalizes it).
 pub fn header_from(plan: &Plan) -> Header {
     Header {
-        version: FORMAT_VERSION,
+        version: plan.format_version,
         pack_id: "0".repeat(32),
         model: plan.model.clone(),
         codecs: plan.codecs.clone(),
@@ -967,16 +1069,32 @@ pub fn convert_plan(st: &SafetensorsDir, plan: &Plan, out: &Path) -> Result<()> 
     // --- write -----------------------------------------------------------------
     let mut writer = PackWriter::create(out, header)?;
 
-    // Dense: borrowed source slices in sorted order.
-    let dense_chunks: Vec<&[u8]> = plan
-        .dense_order
-        .iter()
-        .map(|n| st.tensor_bytes(n).unwrap())
-        .collect();
-    writer.write_section("dense", &dense_chunks)?;
+    // Dense: stream passthrough or quantized INT8_ROW / FP8_E4M3_ROW tensors.
+    writer.begin_section("dense")?;
+    let mut dense_written = 0usize;
+    for n in &plan.dense_order {
+        let rec = &plan.tensors[n];
+        let src = st.tensor_bytes(n)?;
+        match rec.codec {
+            phonon_core::CODEC_INT8_ROW => {
+                let buf = quantize_int8_row_bf16(src, rec.shape[0], rec.shape[1]);
+                writer.write_section_chunk(&buf)?;
+                dense_written += buf.len();
+            }
+            phonon_core::CODEC_FP8_E4M3_ROW => {
+                let buf = quantize_fp8_row_bf16(src, rec.shape[0], rec.shape[1]);
+                writer.write_section_chunk(&buf)?;
+                dense_written += buf.len();
+            }
+            _ => {
+                writer.write_section_chunk(src)?;
+                dense_written += src.len();
+            }
+        }
+    }
+    writer.end_section(dense_written)?;
 
-    // Experts: per (layer, expert) in ascending order, gate codes, gate
-    // scales, up codes, up scales, down codes, down scales.
+    // Experts: per (layer, expert) in ascending order.
     let mut expert_chunks: Vec<&[u8]> = Vec::new();
     for (_, chunks) in &plan.expert_chunks {
         expert_chunks.push(&chunks.gate_codes);
@@ -988,26 +1106,86 @@ pub fn convert_plan(st: &SafetensorsDir, plan: &Plan, out: &Path) -> Result<()> 
     }
     writer.write_section("experts", &expert_chunks)?;
 
-    // Mtp + ngram: borrowed source slices in plan order.
-    let mtp_chunks: Vec<&[u8]> = plan
-        .mtp_order
-        .iter()
-        .map(|n| {
+    // MTP (v1 only; omitted in Format v2).
+    if plan.sections.iter().any(|s| s.name == "mtp") {
+        writer.begin_section("mtp")?;
+        let mut mtp_written = 0usize;
+        for n in &plan.mtp_order {
             if let Some(buf) = plan.mtp_quantized.get(n) {
-                buf.as_slice()
+                writer.write_section_chunk(buf)?;
+                mtp_written += buf.len();
             } else {
-                st.tensor_bytes(n).unwrap()
+                let rec = &plan.tensors[n];
+                let src = st.tensor_bytes(n)?;
+                match rec.codec {
+                    phonon_core::CODEC_INT8_ROW => {
+                        let buf = quantize_int8_row_bf16(src, rec.shape[0], rec.shape[1]);
+                        writer.write_section_chunk(&buf)?;
+                        mtp_written += buf.len();
+                    }
+                    phonon_core::CODEC_FP8_E4M3_ROW => {
+                        let buf = quantize_fp8_row_bf16(src, rec.shape[0], rec.shape[1]);
+                        writer.write_section_chunk(&buf)?;
+                        mtp_written += buf.len();
+                    }
+                    _ => {
+                        writer.write_section_chunk(src)?;
+                        mtp_written += src.len();
+                    }
+                }
             }
-        })
-        .collect();
-    writer.write_section("mtp", &mtp_chunks)?;
+        }
+        writer.end_section(mtp_written)?;
+    }
 
-    let ngram_chunks: Vec<&[u8]> = plan
-        .ngram_order
-        .iter()
-        .map(|n| st.tensor_bytes(n).unwrap())
-        .collect();
-    writer.write_section("ngram", &ngram_chunks)?;
+    // Ngram: passthrough FP8 (v1) or multi-threaded IQ4_NL (v2 compact).
+    writer.begin_section("ngram")?;
+    let mut ngram_written = 0usize;
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    for (idx, n) in plan.ngram_order.iter().enumerate() {
+        let rec = &plan.tensors[n];
+        let src = st.tensor_bytes(n)?;
+        if rec.codec == phonon_core::CODEC_IQ4_NL {
+            let rows = rec.shape[0];
+            let cols = rec.shape[1];
+            let out_row_bytes = iq4_nl_row_bytes(cols);
+            let mut out_buf = vec![0u8; rows * out_row_bytes];
+            let rows_per_chunk = (rows + n_threads - 1) / n_threads;
+            std::thread::scope(|s| {
+                for (t_idx, out_chunk) in out_buf
+                    .chunks_mut(rows_per_chunk * out_row_bytes)
+                    .enumerate()
+                {
+                    let r_start = t_idx * rows_per_chunk;
+                    let chunk_rows = out_chunk.len() / out_row_bytes;
+                    let in_chunk = &src[r_start * cols..(r_start + chunk_rows) * cols];
+                    s.spawn(move || {
+                        for r in 0..chunk_rows {
+                            quantize_iq4_nl_row_from_e4m3(
+                                &in_chunk[r * cols..(r + 1) * cols],
+                                &mut out_chunk[r * out_row_bytes..(r + 1) * out_row_bytes],
+                            );
+                        }
+                    });
+                }
+            });
+            writer.write_section_chunk(&out_buf)?;
+            ngram_written += out_buf.len();
+            if (idx + 1) % 16 == 0 || idx + 1 == plan.ngram_order.len() {
+                eprintln!(
+                    "convert: quantized ngram shard {}/{} (IQ4_NL)",
+                    idx + 1,
+                    plan.ngram_order.len()
+                );
+            }
+        } else {
+            writer.write_section_chunk(src)?;
+            ngram_written += src.len();
+        }
+    }
+    writer.end_section(ngram_written)?;
 
     writer.finish()
 }

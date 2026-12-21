@@ -50,6 +50,11 @@ impl PackWriter {
     /// resolved/overwritten here.
     pub fn create(path: &Path, header: Header) -> Result<Self> {
         let mut header = header;
+        if header.version < FORMAT_VERSION - 1 || header.version > FORMAT_VERSION {
+            return Err(PhError::Version {
+                found: header.version,
+            });
+        }
         for s in &header.sections {
             if s.offset != 0 || s.blake3 != ZERO64 || s.sha256 != ZERO64 {
                 return Err(PhError::Config(format!(
@@ -114,7 +119,7 @@ impl PackWriter {
         let mut file = File::create(path)?;
         let mut pre = Vec::with_capacity(22);
         pre.extend_from_slice(&MAGIC);
-        pre.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        pre.extend_from_slice(&header.version.to_le_bytes());
         pre.extend_from_slice(&(header_json_len as u32).to_le_bytes());
         pre.extend_from_slice(&FLAGS_V1.to_le_bytes());
         file.write_all(&pre)?;
@@ -159,6 +164,56 @@ impl PackWriter {
         for c in chunks {
             self.file.write_all(c)?;
             self.plans[idx].hasher.update(c);
+        }
+        if padded_end > offset + size {
+            self.file.seek(SeekFrom::Start((offset + size) as u64))?;
+            self.file
+                .write_all(&vec![0u8; padded_end - offset - size])?;
+        }
+        self.next_section += 1;
+        Ok(())
+    }
+
+    /// Begin writing one section in streaming fashion (chunks fed via
+    /// write_section_chunk and finalized via end_section).
+    pub fn begin_section(&mut self, name: &str) -> Result<usize> {
+        let idx = self.next_section;
+        if idx >= self.plans.len() || self.plans[idx].name != name {
+            let expected = self
+                .plans
+                .get(idx)
+                .map(|p| p.name.as_str())
+                .unwrap_or("<none left>");
+            return Err(PhError::Config(format!(
+                "section '{name}' written out of header order (expected '{expected}')"
+            )));
+        }
+        let offset = self.plans[idx].offset;
+        let size = self.plans[idx].size;
+        self.file.seek(SeekFrom::Start(offset as u64))?;
+        Ok(size)
+    }
+
+    /// Stream one chunk into the section opened by begin_section.
+    pub fn write_section_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        let idx = self.next_section;
+        self.file.write_all(chunk)?;
+        self.plans[idx].hasher.update(chunk);
+        Ok(())
+    }
+
+    /// Finalize a section opened by begin_section: verify exact byte count
+    /// and zero-fill any inter-section padding.
+    pub fn end_section(&mut self, written: usize) -> Result<()> {
+        let idx = self.next_section;
+        let (name, offset, size, padded_end) = {
+            let p = &self.plans[idx];
+            (p.name.clone(), p.offset, p.size, p.padded_end)
+        };
+        if written != size {
+            return Err(PhError::Bounds {
+                what: format!("section '{name}': streamed {written} bytes, planned {size}"),
+            });
         }
         if padded_end > offset + size {
             self.file.seek(SeekFrom::Start((offset + size) as u64))?;
