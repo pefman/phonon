@@ -12,16 +12,18 @@ use crate::dense::{
     bf16_slice_to_f32, hc_combine_cpu, hc_mix_cpu, linear_bf16_cpu, linear_bf16_gpu_dev, sigmoid,
     silu_and_mul_cpu, HcWorkspace, LinearWorkspace,
 };
-use crate::gdn::{gdn_core_seq, GdnConfig, GdnState, GdnWeights};
+use crate::gdn::{
+    gdn_core_seq, GdnConfig, GdnGpuWorkspace, GdnState, GdnStateGpu, GdnWeights, GdnWeightsGpu,
+};
 use crate::hooks::HookBus;
-use crate::kv::KvCache;
+use crate::kv::{KvCache, KvCacheGpu};
 use crate::loader::{EngineWeights, KvMode, PlacementOpts};
 use crate::moe::{eval_w4a4_expert, topk_softmax, ExpertProjView};
 use crate::moe_gpu::{ExpertSlotLayout, MoeWorkspace};
 use crate::ple::{
     compute_ngram_ids, ple_dilated_conv_seq, ple_gate_cpu, NgramStore, PleState,
 };
-use crate::qsa::{qsa_core_forward, QsaConfig};
+use crate::qsa::{qsa_core_forward, QsaConfig, QsaGpuWorkspace, QsaWeightsGpu};
 use crate::registry::{LayerKind, Registry};
 use crate::tiering::{
     check_pre_dense_vram, kv_vram_budget_bytes, plan_tiers, ExpertProfile, ModelMemDims,
@@ -139,6 +141,12 @@ pub struct Engine {
     // Per-sequence recurrent / KV states (reset between prompts).
     gdn_states: Vec<Option<GdnState>>,
     kv_caches: Vec<Option<KvCache>>,
+    gdn_states_gpu: Vec<Option<GdnStateGpu>>,
+    gdn_weights_gpu: Vec<Option<GdnWeightsGpu>>,
+    gdn_ws: Option<GdnGpuWorkspace>,
+    kv_caches_gpu: Vec<Option<KvCacheGpu>>,
+    qsa_weights_gpu: Vec<Option<QsaWeightsGpu>>,
+    qsa_ws: Option<QsaGpuWorkspace>,
     ple_state: PleState,
     moe_ws: Option<MoeWorkspace>,
     hc_ws: Option<HcWorkspace>,
@@ -214,26 +222,83 @@ impl Engine {
 
         let gdn_cfg = GdnConfig::qwen4_default();
         let qsa_cfg = QsaConfig::qwen4_default();
+        let use_gpu_attn = opts.upload_dense_to_vram && phonon_kernels::has_cuda();
         let mut gdn_states = Vec::with_capacity(reg.dims.num_layers);
         let mut kv_caches = Vec::with_capacity(reg.dims.num_layers);
+        let mut gdn_states_gpu = Vec::with_capacity(reg.dims.num_layers);
+        let mut gdn_weights_gpu = Vec::with_capacity(reg.dims.num_layers);
+        let mut qsa_weights_gpu = Vec::with_capacity(reg.dims.num_layers);
+        let gdn_ws = if use_gpu_attn {
+            Some(GdnGpuWorkspace::new(gdn_cfg, 512)?)
+        } else {
+            None
+        };
+        let qsa_ws = if use_gpu_attn {
+            Some(QsaGpuWorkspace::new(qsa_cfg, 512)?)
+        } else {
+            None
+        };
+        let mut attn_vram_bytes = 0usize;
+
         for l in &reg.layers {
             match l.kind {
                 LayerKind::Gdn => {
-                    gdn_states.push(Some(GdnState::new(gdn_cfg)));
-                    kv_caches.push(None);
+                    if use_gpu_attn {
+                        let g = l.gdn.as_ref().unwrap();
+                        let st = GdnStateGpu::new(gdn_cfg, &gdn_ws.as_ref().unwrap().stream)?;
+                        attn_vram_bytes += (8192 * 3 + 32 * 128 * 128) * 4;
+                        let gw_host = GdnWeights {
+                            conv1d_weight: f32_weights.get(&g.conv1d_weight).unwrap(),
+                            a_log: f32_weights.get(&g.a_log).unwrap(),
+                            dt_bias: f32_weights.get(&g.dt_bias).unwrap(),
+                            norm_weight: f32_weights.get(&g.norm_weight).unwrap(),
+                        };
+                        let gw = GdnWeightsGpu::upload(&gw_host)?;
+                        gdn_states.push(None);
+                        kv_caches.push(None);
+                        gdn_states_gpu.push(Some(st));
+                        gdn_weights_gpu.push(Some(gw));
+                        qsa_weights_gpu.push(None);
+                    } else {
+                        gdn_states.push(Some(GdnState::new(GdnConfig::qwen4_default())));
+                        kv_caches.push(None);
+                        gdn_states_gpu.push(None);
+                        gdn_weights_gpu.push(None);
+                        qsa_weights_gpu.push(None);
+                    }
                 }
                 LayerKind::Qsa => {
-                    gdn_states.push(None);
-                    kv_caches.push(Some(KvCache::new(
-                        opts.kv_mode,
-                        qsa_cfg.num_kv_heads,
-                        qsa_cfg.head_dim,
-                        opts.max_seq_len,
-                        qsa_cfg.indexer_compress_ratio,
-                        qsa_cfg.indexer_head_dim,
-                    )));
+                    if use_gpu_attn {
+                        let q = l.qsa.as_ref().unwrap();
+                        let qw = QsaWeightsGpu::upload(
+                            f32_weights.get(&q.q_norm).unwrap(),
+                            f32_weights.get(&q.k_norm).unwrap(),
+                        )?;
+                        gdn_states.push(None);
+                        kv_caches.push(None);
+                        gdn_states_gpu.push(None);
+                        gdn_weights_gpu.push(None);
+                        qsa_weights_gpu.push(Some(qw));
+                    } else {
+                        gdn_states.push(None);
+                        kv_caches.push(Some(KvCache::new(
+                            opts.kv_mode,
+                            qsa_cfg.num_kv_heads,
+                            qsa_cfg.head_dim,
+                            opts.max_seq_len,
+                            qsa_cfg.indexer_compress_ratio,
+                            qsa_cfg.indexer_head_dim,
+                        )));
+                        gdn_states_gpu.push(None);
+                        gdn_weights_gpu.push(None);
+                        qsa_weights_gpu.push(None);
+                    }
                 }
             }
+        }
+        if let Some(ref ws) = gdn_ws {
+            phonon_kernels::stream_sync(&ws.stream)
+                .map_err(|e| EngineError::Cuda(e.to_string()))?;
         }
 
         let ple_state = PleState::new(
@@ -269,7 +334,7 @@ impl Engine {
         let linear_ws = if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
             Some(std::cell::RefCell::new(LinearWorkspace::new(
                 512 * reg.dims.hidden_size * 4,
-                (reg.dims.vocab_size * 4).max(512 * reg.dims.hidden_size * 4),
+                (reg.dims.vocab_size * 4).max(512 * 8192 * 4),
             )?))
         } else {
             None
@@ -307,9 +372,24 @@ impl Engine {
         } else {
             (0, 0)
         };
-        // Phonon's own VRAM baseline: uploaded dense + ~174 MiB workspaces + ~260 MiB CUDA ctx.
-        let phonon_vram_used = dense_vram_bytes + (174 + 260) * MIB;
+        // Phonon's own VRAM baseline: uploaded dense + GDN GPU state (~63 MiB) + workspaces (~290 MiB) + ~260 MiB CUDA ctx.
+        let phonon_vram_used = dense_vram_bytes + attn_vram_bytes + (290 + 260) * MIB;
         let probe = SystemMemoryProbe::probe_linux(vram_free, vram_total, phonon_vram_used);
+
+        // Allocate GPU KV caches AFTER mem_get_info() so plan_tiers reserves kv_vram_budget_bytes once.
+        let mut kv_caches_gpu = Vec::with_capacity(reg.dims.num_layers);
+        for l in &reg.layers {
+            if use_gpu_attn && l.kind == LayerKind::Qsa {
+                kv_caches_gpu.push(Some(KvCacheGpu::new(
+                    opts.kv_mode,
+                    qsa_cfg.num_kv_heads,
+                    qsa_cfg.head_dim,
+                    opts.max_seq_len,
+                )?));
+            } else {
+                kv_caches_gpu.push(None);
+            }
+        }
 
         let initial_profile: Option<ExpertProfile> = if let Some(ref p) = opts.tier.expert_profile {
             Some(ExpertProfile::load(p)?)
@@ -355,6 +435,12 @@ impl Engine {
             f32_weights,
             gdn_states,
             kv_caches,
+            gdn_states_gpu,
+            gdn_weights_gpu,
+            gdn_ws,
+            kv_caches_gpu,
+            qsa_weights_gpu,
+            qsa_ws,
             ple_state,
             moe_ws,
             hc_ws,
@@ -507,12 +593,29 @@ impl Engine {
         self.observed_profile.save(path)
     }
 
+    pub fn eos_token_id(&self) -> u32 {
+        self.reg.dims.eos_token_id
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.opts.max_seq_len
+    }
+
     /// Reset all recurrent (GDN, PLE) and KV-cache states for a new prompt.
     pub fn reset_state(&mut self) {
         for s in self.gdn_states.iter_mut().flatten() {
             s.reset();
         }
         for kv in self.kv_caches.iter_mut().flatten() {
+            kv.reset();
+        }
+        if let Some(ref ws) = self.gdn_ws {
+            for s in self.gdn_states_gpu.iter_mut().flatten() {
+                let _ = s.reset(&ws.stream);
+            }
+            let _ = phonon_kernels::stream_sync(&ws.stream);
+        }
+        for kv in self.kv_caches_gpu.iter_mut().flatten() {
             kv.reset();
         }
         self.ple_state.reset();
@@ -746,25 +849,33 @@ impl Engine {
                     let a = self.linear(&g.in_proj_a, &attn_in, t, 32, h)?;
                     let b = self.linear(&g.in_proj_b, &attn_in, t, 32, h)?;
                     let z = self.linear(&g.in_proj_z, &attn_in, t, 4096, h)?;
-                    let conv_w = self.f32_w(&g.conv1d_weight).to_vec();
-                    let a_log = self.f32_w(&g.a_log).to_vec();
-                    let dt_bias = self.f32_w(&g.dt_bias).to_vec();
-                    let norm_w = self.f32_w(&g.norm_weight).to_vec();
-                    let gw = GdnWeights {
-                        conv1d_weight: &conv_w,
-                        a_log: &a_log,
-                        dt_bias: &dt_bias,
-                        norm_weight: &norm_w,
+                    let core = if let (Some(ws), Some(st), Some(gw)) = (
+                        self.gdn_ws.as_mut(),
+                        self.gdn_states_gpu[li].as_mut(),
+                        self.gdn_weights_gpu[li].as_ref(),
+                    ) {
+                        ws.forward_seq(st, gw, &qkv, &a, &b, &z, t)?
+                    } else {
+                        let conv_w = self.f32_weights.get(&g.conv1d_weight).unwrap().to_vec();
+                        let a_log = self.f32_weights.get(&g.a_log).unwrap().to_vec();
+                        let dt_bias = self.f32_weights.get(&g.dt_bias).unwrap().to_vec();
+                        let norm_w = self.f32_weights.get(&g.norm_weight).unwrap().to_vec();
+                        let gw = GdnWeights {
+                            conv1d_weight: &conv_w,
+                            a_log: &a_log,
+                            dt_bias: &dt_bias,
+                            norm_weight: &norm_w,
+                        };
+                        gdn_core_seq(
+                            self.gdn_states[li].as_mut().unwrap(),
+                            &qkv,
+                            &a,
+                            &b,
+                            &z,
+                            t,
+                            &gw,
+                        )
                     };
-                    let core = gdn_core_seq(
-                        self.gdn_states[li].as_mut().unwrap(),
-                        &qkv,
-                        &a,
-                        &b,
-                        &z,
-                        t,
-                        &gw,
-                    );
                     self.linear(&g.out_proj, &core, t, h, 4096)?
                 }
                 LayerKind::Qsa => {
@@ -772,19 +883,27 @@ impl Engine {
                     let q_gate = self.linear(&q.q_proj, &attn_in, t, 8192, h)?;
                     let k = self.linear(&q.k_proj, &attn_in, t, 512, h)?;
                     let v = self.linear(&q.v_proj, &attn_in, t, 512, h)?;
-                    let q_norm_w = self.f32_w(&q.q_norm).to_vec();
-                    let k_norm_w = self.f32_w(&q.k_norm).to_vec();
-                    let core = qsa_core_forward(
-                        &qsa_cfg,
-                        self.kv_caches[li].as_mut().unwrap(),
-                        &q_gate,
-                        &k,
-                        &v,
-                        &q_norm_w,
-                        &k_norm_w,
-                        &positions_3d,
-                        t,
-                    );
+                    let core = if let (Some(ws), Some(kv), Some(qw)) = (
+                        self.qsa_ws.as_mut(),
+                        self.kv_caches_gpu[li].as_mut(),
+                        self.qsa_weights_gpu[li].as_ref(),
+                    ) {
+                        ws.forward_chunk(&qsa_cfg, kv, qw, &q_gate, &k, &v, self.pos_cursor, t)?
+                    } else {
+                        let q_norm_w = self.f32_weights.get(&q.q_norm).unwrap().to_vec();
+                        let k_norm_w = self.f32_weights.get(&q.k_norm).unwrap().to_vec();
+                        qsa_core_forward(
+                            &qsa_cfg,
+                            self.kv_caches[li].as_mut().unwrap(),
+                            &q_gate,
+                            &k,
+                            &v,
+                            &q_norm_w,
+                            &k_norm_w,
+                            &positions_3d,
+                            t,
+                        )
+                    };
                     self.linear(&q.o_proj, &core, t, h, 4096)?
                 }
             };
@@ -954,8 +1073,32 @@ impl Engine {
         gen_opts: GenerateOpts,
         hooks: &mut HookBus,
     ) -> EngineResult<Generation> {
+        self.generate_streaming(prompt_ids, gen_opts, hooks, |_, _| true)
+    }
+
+    /// Stream generated tokens via on_token(token_id, logprob).
+    /// Prefills in 512-token chunks so long contexts (up to max_seq_len, e.g. 128K)
+    /// fit comfortably within fixed GPU workspaces. Returning false from on_token
+    /// stops generation early (e.g. client disconnect).
+    pub fn generate_streaming<F>(
+        &mut self,
+        prompt_ids: &[u32],
+        gen_opts: GenerateOpts,
+        hooks: &mut HookBus,
+        mut on_token: F,
+    ) -> EngineResult<Generation>
+    where
+        F: FnMut(u32, f32) -> bool,
+    {
         if prompt_ids.is_empty() {
             return Err(EngineError::Invalid("prompt_ids must not be empty".into()));
+        }
+        if prompt_ids.len() > self.opts.max_seq_len {
+            return Err(EngineError::Invalid(format!(
+                "prompt length {} exceeds max_seq_len {}",
+                prompt_ids.len(),
+                self.opts.max_seq_len
+            )));
         }
         self.reset_state();
 
@@ -964,14 +1107,19 @@ impl Engine {
         let mut top5 = Vec::with_capacity(gen_opts.max_tokens);
         let mut routed_experts = Vec::new();
 
-        // Prefill
+        // Chunked prefill (<= 512 tokens per chunk to match GPU workspace capacities).
+        const PREFILL_CHUNK: usize = 512;
         let t0 = Instant::now();
-        let (mut logits, mut rchunk) =
-            self.forward_chunk(prompt_ids, hooks, gen_opts.record_routed_experts)?;
-        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if gen_opts.record_routed_experts {
-            routed_experts.append(&mut rchunk);
+        let mut logits = Vec::new();
+        for chunk in prompt_ids.chunks(PREFILL_CHUNK) {
+            let (chunk_logits, mut rchunk) =
+                self.forward_chunk(chunk, hooks, gen_opts.record_routed_experts)?;
+            logits = chunk_logits;
+            if gen_opts.record_routed_experts {
+                routed_experts.append(&mut rchunk);
+            }
         }
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let mut rng_state = gen_opts.sampling.map(|s| s.seed.max(1)).unwrap_or(1);
         let t_dec = Instant::now();
@@ -987,10 +1135,17 @@ impl Engine {
             logprobs.push(lp);
             top5.push(t5);
 
+            let keep_going = on_token(next_id, lp);
+            if !keep_going {
+                break;
+            }
             if gen_opts.stop_on_eos && next_id == self.reg.dims.eos_token_id {
                 break;
             }
             if step + 1 < gen_opts.max_tokens {
+                if self.pos_cursor >= self.opts.max_seq_len {
+                    break;
+                }
                 let (next_logits, mut rc) =
                     self.forward_chunk(&[next_id], hooks, gen_opts.record_routed_experts)?;
                 logits = next_logits;
@@ -1214,8 +1369,8 @@ impl Engine {
         let q_gate = self.linear(&q.q_proj, &attn_in, t, 8192, h)?;
         let k = self.linear(&q.k_proj, &attn_in, t, 512, h)?;
         let v = self.linear(&q.v_proj, &attn_in, t, 512, h)?;
-        let q_norm_w = self.f32_w(&q.q_norm).to_vec();
-        let k_norm_w = self.f32_w(&q.k_norm).to_vec();
+        let q_norm_w = self.f32_weights.get(&q.q_norm).unwrap().to_vec();
+        let k_norm_w = self.f32_weights.get(&q.k_norm).unwrap().to_vec();
         let core = qsa_core_forward(
             &qsa_cfg,
             &mut kv,

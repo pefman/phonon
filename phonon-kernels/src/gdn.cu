@@ -4,37 +4,26 @@
 #include <stdint.h>
 
 __device__ __forceinline__ float silu_f(float x) {
-    return x / (1.0f + expf(-x));
+    return (float)((double)x / (1.0 + exp(-(double)x)));
 }
 
 __device__ __forceinline__ float sigmoid_f(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return (float)(1.0 / (1.0 + exp(-(double)x)));
 }
 
 __device__ __forceinline__ float softplus_f(float x) {
     if (x > 20.0f) return x;
-    if (x < -20.0f) return expf(x);
-    return logf(1.0f + expf(x));
-}
-
-__device__ __forceinline__ float warp_sum(float v) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_down_sync(0xFFFFFFFFu, v, offset);
-    }
-    return v;
+    if (x < -20.0f) return (float)exp((double)x);
+    return (float)log(1.0 + exp((double)x));
 }
 
 __device__ __forceinline__ float block128_sum(float v, float* sh_red) {
-    int lane = threadIdx.x & 31;
-    int warp = threadIdx.x >> 5;
-    v = warp_sum(v);
-    if (lane == 0) sh_red[warp] = v;
+    sh_red[threadIdx.x] = v;
     __syncthreads();
-    float total = 0.0f;
-    if (warp == 0) {
-        total = (lane < 4) ? sh_red[lane] : 0.0f;
-        total = warp_sum(total);
-        if (lane == 0) sh_red[0] = total;
+    if (threadIdx.x == 0) {
+        float acc = 0.0f;
+        for (int i = 0; i < 128; ++i) acc += sh_red[i];
+        sh_red[0] = acc;
     }
     __syncthreads();
     float res = sh_red[0];
@@ -65,7 +54,7 @@ __global__ void gdn_conv1d_silu_kernel(
 
     for (int t = 0; t < T; ++t) {
         float x = qkv_in[t * qkv_dim + c];
-        float acc = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
+        float acc = ((s0 * w0 + s1 * w1) + s2 * w2) + x * w3;
         qkv_act[t * qkv_dim + c] = silu_f(acc);
         s0 = s1;
         s1 = s2;
@@ -105,9 +94,9 @@ __global__ void gdn_recurrence_gated_norm_kernel_128(
     int qkv_dim = 2 * q_size + num_v_heads * 128;
 
     float nw_j = norm_w[j];
-    float neg_exp_alog = -expf(a_log[hv]);
+    float neg_exp_alog = -(float)exp((double)a_log[hv]);
     float dt_b = dt_bias[hv];
-    float q_scale = rsqrtf(128.0f);
+    float q_scale = (1.0f / sqrtf(128.0f));
 
     float* s_base = ssm_state + (size_t)hv * (128 * 128);
 
@@ -120,7 +109,7 @@ __global__ void gdn_recurrence_gated_norm_kernel_128(
 
     __shared__ float sh_q[128];
     __shared__ float sh_k[128];
-    __shared__ float sh_red[4];
+    __shared__ float sh_red[128];
 
     for (int t = 0; t < T; ++t) {
         const float* row = qkv_act + (size_t)t * qkv_dim;
@@ -129,12 +118,12 @@ __global__ void gdn_recurrence_gated_norm_kernel_128(
 
         float q_ss = block128_sum(qv * qv, sh_red);
         float k_ss = block128_sum(kv * kv, sh_red);
-        sh_q[j] = qv * rsqrtf(q_ss + 1e-6f) * q_scale;
-        sh_k[j] = kv * rsqrtf(k_ss + 1e-6f);
+        sh_q[j] = qv * (1.0f / sqrtf(q_ss + 1e-6f)) * q_scale;
+        sh_k[j] = kv * (1.0f / sqrtf(k_ss + 1e-6f));
         __syncthreads();
 
         float g = neg_exp_alog * softplus_f(a_in[t * num_v_heads + hv] + dt_b);
-        float decay = expf(g);
+        float decay = (float)exp((double)g);
         float beta = sigmoid_f(b_in[t * num_v_heads + hv]);
         float vj = row[2 * q_size + hv * 128 + j];
 
@@ -143,20 +132,20 @@ __global__ void gdn_recurrence_gated_norm_kernel_128(
         for (int i = 0; i < 128; ++i) {
             float s = s_col[i] * decay;
             s_col[i] = s;
-            v_pred = fmaf(s, sh_k[i], v_pred);
+            v_pred += s * sh_k[i];
         }
 
         float delta = beta * (vj - v_pred);
         float o_j = 0.0f;
         #pragma unroll 8
         for (int i = 0; i < 128; ++i) {
-            float s = fmaf(sh_k[i], delta, s_col[i]);
+            float s = s_col[i] + sh_k[i] * delta;
             s_col[i] = s;
-            o_j = fmaf(s, sh_q[i], o_j);
+            o_j += s * sh_q[i];
         }
 
         float o_ss = block128_sum(o_j * o_j, sh_red);
-        float o_inv = rsqrtf(o_ss * (1.0f / 128.0f) + eps);
+        float o_inv = (1.0f / sqrtf(o_ss * (1.0f / 128.0f) + eps));
         float zj = z_in[((size_t)t * num_v_heads + hv) * 128 + j];
         out[((size_t)t * num_v_heads + hv) * 128 + j] = (o_j * o_inv * nw_j) * sigmoid_f(zj);
         __syncthreads();

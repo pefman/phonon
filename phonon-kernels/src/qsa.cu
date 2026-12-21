@@ -9,7 +9,7 @@ __device__ __constant__ float E2M1_LUT[16] = {
 };
 
 __device__ __forceinline__ float sigmoid_f(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return (float)(1.0 / (1.0 + exp(-(double)x)));
 }
 
 __device__ __forceinline__ float e4m3_to_f32_dev(uint8_t b) {
@@ -102,15 +102,28 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float block256_sum_seq(float v, float* sh_buf) {
+    sh_buf[threadIdx.x] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float acc = 0.0f;
+        for (int i = 0; i < 256; ++i) acc += sh_buf[i];
+        sh_buf[0] = acc;
+    }
+    __syncthreads();
+    float res = sh_buf[0];
+    __syncthreads();
+    return res;
+}
+
 __device__ __forceinline__ float block256_sum(float v, float* sh_red) {
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
     v = warp_sum(v);
     if (lane == 0) sh_red[warp] = v;
     __syncthreads();
-    float total = 0.0f;
     if (warp == 0) {
-        total = (lane < 8) ? sh_red[lane] : 0.0f;
+        float total = (lane < 8) ? sh_red[lane] : 0.0f;
         total = warp_sum(total);
         if (lane == 0) sh_red[0] = total;
     }
@@ -163,8 +176,8 @@ __global__ void qsa_prep_and_kv_append_kernel(
         float qv = q_gate[src_base + d];
         float gv = q_gate[src_base + 256 + d];
 
-        float ss = block256_sum(qv * qv, sh_red);
-        float inv_rms = rsqrtf(ss * (1.0f / 256.0f) + eps);
+        float ss = block256_sum_seq(qv * qv, sh_vec);
+        float inv_rms = (1.0f / sqrtf(ss * (1.0f / 256.0f) + eps));
         sh_vec[d] = qv * inv_rms * (1.0f + q_norm_w[d]);
         __syncthreads();
 
@@ -191,8 +204,8 @@ __global__ void qsa_prep_and_kv_append_kernel(
         float kv = k_raw[src_base + d];
         float vv = v_raw[src_base + d];
 
-        float ss = block256_sum(kv * kv, sh_red);
-        float inv_rms = rsqrtf(ss * (1.0f / 256.0f) + eps);
+        float ss = block256_sum_seq(kv * kv, sh_vec);
+        float inv_rms = (1.0f / sqrtf(ss * (1.0f / 256.0f) + eps));
         sh_vec[d] = kv * inv_rms * (1.0f + k_norm_w[d]);
         sh_v[d] = vv;
         __syncthreads();
@@ -302,31 +315,54 @@ __global__ void qsa_gqa_direct_kernel(
     const float scale = 1.0f / 16.0f; // 1 / sqrt(256)
 
     size_t q_base = ((size_t)tok * nh + h) * 256;
-    float q_d = q_in[q_base + d] * scale;
+    float q_d = q_in[q_base + d];
 
-    __shared__ float sh_red[8];
+    __shared__ float sh_red[256];
+    __shared__ float sh_scores[128];
 
-    float m = -INFINITY;
-    float l = 0.0f;
-    float acc = 0.0f;
-
-    for (int p = 0; p < causal_len; ++p) {
-        size_t slot = (size_t)p * nkv + kvh;
-        float k_d = load_kv_elem(slot, d, kv_k_codes, kv_k_scales, kv_k_bf16, is_bf16);
-        float score = block256_sum(q_d * k_d, sh_red);
-
-        float m_new = fmaxf(m, score);
-        float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
-        float beta = expf(score - m_new);
-        l = l * alpha + beta;
-        m = m_new;
-
-        float v_d = load_kv_elem(slot, d, kv_v_codes, kv_v_scales, kv_v_bf16, is_bf16);
-        acc = fmaf(acc, alpha, beta * v_d);
+    float out_val = 0.0f;
+    if (causal_len <= 128) {
+        float max_l = -INFINITY;
+        for (int p = 0; p < causal_len; ++p) {
+            size_t slot = (size_t)p * nkv + kvh;
+            float k_d = load_kv_elem(slot, d, kv_k_codes, kv_k_scales, kv_k_bf16, is_bf16);
+            float score = block256_sum_seq(q_d * k_d, sh_red) * scale;
+            if (d == 0) sh_scores[p] = score;
+            if (score > max_l) max_l = score;
+        }
+        __syncthreads();
+        float sum_exp = 0.0f;
+        for (int p = 0; p < causal_len; ++p) {
+            sum_exp += (float)exp((double)(sh_scores[p] - max_l));
+        }
+        float inv_sum = 1.0f / sum_exp;
+        for (int p = 0; p < causal_len; ++p) {
+            size_t slot = (size_t)p * nkv + kvh;
+            float w = (float)exp((double)(sh_scores[p] - max_l)) * inv_sum;
+            float v_d = load_kv_elem(slot, d, kv_v_codes, kv_v_scales, kv_v_bf16, is_bf16);
+            out_val += w * v_d;
+        }
+    } else {
+        float m = -INFINITY;
+        float l = 0.0f;
+        float acc = 0.0f;
+        for (int p = 0; p < causal_len; ++p) {
+            size_t slot = (size_t)p * nkv + kvh;
+            float k_d = load_kv_elem(slot, d, kv_k_codes, kv_k_scales, kv_k_bf16, is_bf16);
+            float score = block256_sum(q_d * k_d, sh_red) * scale;
+            float m_new = fmaxf(m, score);
+            float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+            float beta = expf(score - m_new);
+            l = l * alpha + beta;
+            m = m_new;
+            float v_d = load_kv_elem(slot, d, kv_v_codes, kv_v_scales, kv_v_bf16, is_bf16);
+            acc = acc * alpha + beta * v_d;
+        }
+        out_val = acc / l;
     }
 
     float g_d = gate_in[q_base + d];
-    out[q_base + d] = (acc / l) * sigmoid_f(g_d);
+    out[q_base + d] = out_val * sigmoid_f(g_d);
 }
 
 // Kernel 2b: Split-KV GQA stage 1 (for decode T=1 on long contexts up to 128K!).
@@ -370,7 +406,7 @@ __global__ void qsa_gqa_split_stage1_kernel(
 
     int kvh = h / (nh / nkv);
     const float scale = 1.0f / 16.0f;
-    float q_d = q_in[(size_t)h * 256 + d] * scale;
+    float q_d = q_in[(size_t)h * 256 + d];
 
     float m = -INFINITY;
     float l = 0.0f;
@@ -379,16 +415,16 @@ __global__ void qsa_gqa_split_stage1_kernel(
     for (int p = p_start; p < p_end; ++p) {
         size_t slot = (size_t)p * nkv + kvh;
         float k_d = load_kv_elem(slot, d, kv_k_codes, kv_k_scales, kv_k_bf16, is_bf16);
-        float score = block256_sum(q_d * k_d, sh_red);
+        float score = block256_sum(q_d * k_d, sh_red) * scale;
 
         float m_new = fmaxf(m, score);
-        float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
-        float beta = expf(score - m_new);
+        float alpha = (m == -INFINITY) ? 0.0f : (float)exp((double)(m - m_new));
+        float beta = (float)exp((double)(score - m_new));
         l = l * alpha + beta;
         m = m_new;
 
         float v_d = load_kv_elem(slot, d, kv_v_codes, kv_v_scales, kv_v_bf16, is_bf16);
-        acc = fmaf(acc, alpha, beta * v_d);
+        acc = acc * alpha + beta * v_d;
     }
 
     if (d == 0) {
