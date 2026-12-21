@@ -13,6 +13,7 @@ const SRCS: &[(&str, bool)] = &[
     ("src/hello.cu", false),
     ("src/mem.cu", false),
     ("src/dense.cu", false),
+    ("src/dense_v2.cu", false),
     ("src/w4a4.cu", false),
     ("src/nvfp4_moe.cu", true), // requires sm_120a for block-scaled NVFP4 MMA
     ("src/gdn.cu", false),

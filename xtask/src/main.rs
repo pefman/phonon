@@ -6,6 +6,7 @@
 
 mod bench;
 mod golden;
+mod quality;
 
 use std::{
     path::{Path, PathBuf},
@@ -19,6 +20,13 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("bench") => bench_cmd(&args[1..]),
         Some("golden") => golden_cmd(&args[1..]),
+        Some("quality") => match quality::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("xtask quality: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some(other) => {
             eprintln!("xtask: unknown command `{other}`");
             usage();

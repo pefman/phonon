@@ -31,7 +31,7 @@ fn spec_frozen_header_parses() {
     );
 
     // 3. The version pin.
-    assert_eq!(header.version, phonon_core::FORMAT_VERSION);
+    assert_eq!(header.version, phonon_core::FORMAT_VERSION_V1);
 
     // 4. The spec file exists and carries the magic + codec registry
     //    constants.
@@ -46,5 +46,19 @@ fn spec_frozen_header_parses() {
     );
     for id in ["256", "257", "258", "259"] {
         assert!(spec.contains(id), "spec must carry codec id {id}");
+    }
+}
+
+#[test]
+fn spec_v2_exists_and_lists_codecs() {
+    assert_eq!(phonon_core::FORMAT_VERSION, 2);
+    let spec = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/spec/phonon-format-v2.md"
+    ))
+    .expect("docs/spec/phonon-format-v2.md must exist");
+    assert!(spec.contains("PHONONPKG1"));
+    for id in ["260", "261", "262", "INT8_ROW", "FP8_E4M3_ROW", "IQ4_NL"] {
+        assert!(spec.contains(id), "v2 spec must document {id}");
     }
 }

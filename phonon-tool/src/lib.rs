@@ -11,7 +11,9 @@ use std::path::Path;
 
 use phonon_codecs::{tile_scales, untile_scales};
 use phonon_convert::model::header_from;
-use phonon_convert::{SafetensorsDir, build_plan, convert_plan, parse_quant_config};
+use phonon_convert::{
+    PackProfile, SafetensorsDir, build_plan_with_profile, convert_plan, parse_quant_config,
+};
 use phonon_core::header::Header;
 use phonon_core::{PhError, TensorRecord, codec_name};
 use phonon_mmap::Pack;
@@ -108,6 +110,7 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
     let f = parse_args(args);
     let mut slice = None;
     let mut dense_subset = None;
+    let mut profile = PackProfile::V1;
     for (name, value) in &f.flags {
         match name.as_str() {
             "slice" => slice = Some(parse_slice(value.as_deref().unwrap_or(""))?),
@@ -119,6 +122,17 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>(),
                 );
+            }
+            "profile" => {
+                profile = match value.as_deref().unwrap_or("") {
+                    "v1" => PackProfile::V1,
+                    "compact" | "v2" => PackProfile::Compact,
+                    other => {
+                        return Err(PhError::Config(format!(
+                            "unknown --profile '{other}' (expected v1 or compact)\n{USAGE}"
+                        )));
+                    }
+                };
             }
             other => return Err(PhError::Config(format!("unknown flag --{other}\n{USAGE}"))),
         }
@@ -135,7 +149,7 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
         serde_json::from_slice(&std::fs::read(src.join("hf_quant_config.json"))?)?;
     let qc = parse_quant_config(&qc_value)?;
     let st = SafetensorsDir::open(src)?;
-    let plan = build_plan(&st, &qc, slice, dense_subset.as_deref())?;
+    let plan = build_plan_with_profile(&st, &qc, slice, dense_subset.as_deref(), profile)?;
     convert_plan(&st, &plan, out)?;
 
     let header = header_from(&plan);
