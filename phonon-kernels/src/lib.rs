@@ -164,6 +164,32 @@ impl CudaEvent {
     }
 }
 
+
+/// Per-expert descriptor passed to nvfp4_grouped_gemm_dev (matches Nvfp4GroupDesc in nvfp4_moe.cu).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Nvfp4GroupDesc {
+    pub w_codes: *const u8,
+    pub w_scales: *const u8,
+    pub x_offset: u32,
+    pub m_e: u32,
+    pub alpha: f32,
+    pub _pad: u32,
+}
+
+unsafe impl Send for Nvfp4GroupDesc {}
+unsafe impl Sync for Nvfp4GroupDesc {}
+
+/// Per-CTA tile work item passed to nvfp4_grouped_gemm_dev (matches Nvfp4TileWork in nvfp4_moe.cu).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Nvfp4TileWork {
+    pub group_idx: u16,
+    pub n_tile: u16,
+    pub m_tile: u16,
+    pub _pad: u16,
+}
+
 #[cfg(phonon_has_cuda)]
 mod cuda {
     use super::*;
@@ -202,6 +228,56 @@ mod cuda {
             n: i32,
             k16: i32,
             alpha: f32,
+        ) -> i32;
+        fn phonon_nvfp4_mma_tile_test_host(
+            w_codes: *const u8,
+            w_scales: *const u8,
+            x_codes: *const u8,
+            x_scales: *const u8,
+            out: *mut f32,
+            alpha: f32,
+        ) -> i32;
+        fn phonon_nvfp4_grouped_gemm_dev(
+            act_codes_dev: *const u8,
+            act_scales_dev: *const u8,
+            groups_dev: *const c_void,
+            tiles_dev: *const c_void,
+            num_tiles: i32,
+            out_dev: *mut f32,
+            n: i32,
+            k16: i32,
+            out_cols: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_nvfp4_quant_grouped_act_dev(
+            x_tok_dev: *const f32,
+            pair_tok_idx_dev: *const u32,
+            pair_input_scale_dev: *const f32,
+            act_codes_dev: *mut u8,
+            act_scales_dev: *mut u8,
+            num_pairs: i32,
+            k16: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_nvfp4_silu_mul_quant_dev(
+            gate_dev: *const f32,
+            up_dev: *const f32,
+            pair_input_scale_dev: *const f32,
+            mid_codes_dev: *mut u8,
+            mid_scales_dev: *mut u8,
+            num_pairs: i32,
+            k16: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_moe_weighted_reduce_dev(
+            down_out_dev: *const f32,
+            tok_pair_slots_dev: *const u32,
+            tok_weights_dev: *const f32,
+            mlp_out_dev: *mut f32,
+            num_tokens: i32,
+            top_k: i32,
+            hidden: i32,
+            stream: *mut c_void,
         ) -> i32;
     }
 
@@ -465,6 +541,133 @@ mod cuda {
             )
         })
     }
+
+    pub fn nvfp4_mma_tile_test_host(
+        w_codes: &[u8],
+        w_scales: &[u8],
+        x_codes: &[u8],
+        x_scales: &[u8],
+        out: &mut [f32],
+        alpha: f32,
+    ) -> Result<(), CudaError> {
+        if w_codes.len() < 16 * 32 || w_scales.len() < 16 * 4 || x_codes.len() < 8 * 32 || x_scales.len() < 8 * 4 || out.len() < 8 * 16 {
+            return Err(CudaError(1));
+        }
+        check(unsafe {
+            phonon_nvfp4_mma_tile_test_host(
+                w_codes.as_ptr(),
+                w_scales.as_ptr(),
+                x_codes.as_ptr(),
+                x_scales.as_ptr(),
+                out.as_mut_ptr(),
+                alpha,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_grouped_gemm_dev(
+        act_codes_dev: &DeviceBuf,
+        act_scales_dev: &DeviceBuf,
+        groups_dev: &DeviceBuf,
+        tiles_dev: &DeviceBuf,
+        num_tiles: usize,
+        out_dev: &mut DeviceBuf,
+        n: usize,
+        k16: usize,
+        out_cols: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_nvfp4_grouped_gemm_dev(
+                act_codes_dev.as_ptr() as *const u8,
+                act_scales_dev.as_ptr() as *const u8,
+                groups_dev.as_ptr(),
+                tiles_dev.as_ptr(),
+                num_tiles as i32,
+                out_dev.as_mut_ptr() as *mut f32,
+                n as i32,
+                k16 as i32,
+                out_cols as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_quant_grouped_act_dev(
+        x_tok_dev: &DeviceBuf,
+        pair_tok_idx_dev: &DeviceBuf,
+        pair_input_scale_dev: &DeviceBuf,
+        act_codes_dev: &mut DeviceBuf,
+        act_scales_dev: &mut DeviceBuf,
+        num_pairs: usize,
+        k16: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_nvfp4_quant_grouped_act_dev(
+                x_tok_dev.as_ptr() as *const f32,
+                pair_tok_idx_dev.as_ptr() as *const u32,
+                pair_input_scale_dev.as_ptr() as *const f32,
+                act_codes_dev.as_mut_ptr() as *mut u8,
+                act_scales_dev.as_mut_ptr() as *mut u8,
+                num_pairs as i32,
+                k16 as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_silu_mul_quant_dev(
+        gate_dev: &DeviceBuf,
+        up_dev: &DeviceBuf,
+        pair_input_scale_dev: &DeviceBuf,
+        mid_codes_dev: &mut DeviceBuf,
+        mid_scales_dev: &mut DeviceBuf,
+        num_pairs: usize,
+        k16: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_nvfp4_silu_mul_quant_dev(
+                gate_dev.as_ptr() as *const f32,
+                up_dev.as_ptr() as *const f32,
+                pair_input_scale_dev.as_ptr() as *const f32,
+                mid_codes_dev.as_mut_ptr() as *mut u8,
+                mid_scales_dev.as_mut_ptr() as *mut u8,
+                num_pairs as i32,
+                k16 as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_weighted_reduce_dev(
+        down_out_dev: &DeviceBuf,
+        tok_pair_slots_dev: &DeviceBuf,
+        tok_weights_dev: &DeviceBuf,
+        mlp_out_dev: &mut DeviceBuf,
+        num_tokens: usize,
+        top_k: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_moe_weighted_reduce_dev(
+                down_out_dev.as_ptr() as *const f32,
+                tok_pair_slots_dev.as_ptr() as *const u32,
+                tok_weights_dev.as_ptr() as *const f32,
+                mlp_out_dev.as_mut_ptr() as *mut f32,
+                num_tokens as i32,
+                top_k as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
 }
 
 #[cfg(phonon_no_cuda)]
@@ -558,13 +761,33 @@ mod cuda {
     ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
+    pub fn nvfp4_mma_tile_test_host(_wc: &[u8], _ws: &[u8], _xc: &[u8], _xs: &[u8], _out: &mut [f32], _alpha: f32) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_grouped_gemm_dev(_ac: &DeviceBuf, _as: &DeviceBuf, _g: &DeviceBuf, _t: &DeviceBuf, _nt: usize, _o: &mut DeviceBuf, _n: usize, _k16: usize, _oc: usize, _s: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_quant_grouped_act_dev(_x: &DeviceBuf, _idx: &DeviceBuf, _sc: &DeviceBuf, _ac: &mut DeviceBuf, _as: &mut DeviceBuf, _np: usize, _k16: usize, _s: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_silu_mul_quant_dev(_g: &DeviceBuf, _u: &DeviceBuf, _sc: &DeviceBuf, _mc: &mut DeviceBuf, _ms: &mut DeviceBuf, _np: usize, _k16: usize, _s: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_weighted_reduce_dev(_d: &DeviceBuf, _sl: &DeviceBuf, _w: &DeviceBuf, _o: &mut DeviceBuf, _nt: usize, _tk: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
 }
 
 pub use cuda::{
     alloc_bytes, alloc_pinned_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
     download_bytes, download_f32, event_record, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
     linear_bf16_w_dev, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
-    upload_bytes, upload_f32, w4a4_expert_host,
+    moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,
+    nvfp4_quant_grouped_act_dev, nvfp4_silu_mul_quant_dev, upload_bytes, upload_f32, w4a4_expert_host,
 };
 
 #[cfg(test)]

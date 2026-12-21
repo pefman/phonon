@@ -1,8 +1,575 @@
 // Blackwell sm_120a NVFP4 block-scaled MMA grouped MoE kernels (v0.3.0).
+//
+// Compiled with -gencode arch=compute_120a,code=sm_120a.
+// Hand-written CUDA (PLAN.md §2 Q1) — no cuBLAS/CUTLASS/FlashInfer.
+//
+// Instruction used:
+//   mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3
+//
+// Operand orientation:
+//   A = Weight W [N, K] row-major (m = 16 rows of N per warp MMA)
+//   B = Activation X^T [K, M_e] col-major = X [M_e, K] row-major (n = 8 tokens per warp MMA)
+//   D = Y^T [N, M_e] in FP32 accumulators, scaled by alpha and stored as Y [M_e, N].
+// This gives 100% A-row utilization even at batch-1 decode (M_e = 1).
+
 #include <cuda_runtime.h>
+#include <cuda_fp8.h>
+#include <math.h>
 #include <stdint.h>
 #include <stddef.h>
 
-extern "C" int phonon_nvfp4_moe_sm120a_probe() {
-    return 0;
+namespace {
+
+struct Nvfp4GroupDesc {
+    const uint8_t* w_codes;   // [N, k16 * 8] row-major
+    const uint8_t* w_scales;  // [ceil(N/128)*128, out_cols] row-major E4M3FN
+    uint32_t x_offset;        // starting pair index in act_codes/act_scales/out
+    uint32_t m_e;             // number of tokens routed to this expert
+    float alpha;              // act_input_scale * w_scale2
+    uint32_t _pad;
+};
+
+struct Nvfp4TileWork {
+    uint16_t group_idx;
+    uint16_t n_tile;          // tile index along N (step BM_N = 64)
+    uint16_t m_tile;          // tile index along M_e (step BN_M = 8)
+    uint16_t _pad;
+};
+
+__device__ __forceinline__ float d_e4m3_to_f32(uint8_t b) {
+    int sign = (b >> 7) & 1;
+    int exp = (b >> 3) & 0xF;
+    int man = b & 0x7;
+    if (exp == 0xF && man == 0x7) {
+        return __int_as_float(0x7FC00000);
+    }
+    float val;
+    if (exp == 0) {
+        val = ldexpf(static_cast<float>(man), -9);
+    } else {
+        val = ldexpf(1.0f + static_cast<float>(man) * 0.125f, exp - 7);
+    }
+    return sign ? -val : val;
+}
+
+__device__ __forceinline__ uint8_t d_f32_to_e4m3(float x) {
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
+}
+
+__device__ __forceinline__ uint8_t d_f32x2_to_e2m1x2(float v0, float v1) {
+    uint32_t packed;
+    asm volatile(
+        "{\n"
+        ".reg .b8 byte0;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"
+        "cvt.u32.u8 %0, byte0;\n"
+        "}\n"
+        : "=r"(packed)
+        : "f"(v0), "f"(v1));
+    return static_cast<uint8_t>(packed & 0xFFu);
+}
+
+__device__ __forceinline__ void mma_m16n8k64_nvfp4(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa, uint32_t sfb
+) {
+    const uint16_t bid = 0;
+    const uint16_t tid = 0;
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%0, %1, %2, %3}, "
+        "{%10}, {%11, %12}, "
+        "{%13}, {%14, %15};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "r"(sfa), "h"(bid), "h"(tid),
+          "r"(sfb), "h"(bid), "h"(tid)
+    );
+}
+
+// Single-tile [16, 64] x [8, 64]^T -> [8, 16] (stored as out[m * 16 + n]) verification kernel.
+__global__ void nvfp4_mma_tile_test_kernel(
+    const uint8_t* __restrict__ w_codes,   // [16, 32]
+    const uint8_t* __restrict__ w_scales,  // [16, 4]
+    const uint8_t* __restrict__ x_codes,   // [8, 32]
+    const uint8_t* __restrict__ x_scales,  // [8, 4]
+    float* __restrict__ out,               // [8, 16] (token-major: out[m * 16 + n])
+    float alpha
+) {
+    const int lane = threadIdx.x & 31;
+    const int group_id = lane >> 2;  // 0..7
+    const int tid = lane & 3;        // 0..3
+
+    const uint32_t* w32 = reinterpret_cast<const uint32_t*>(w_codes);
+    const uint32_t* x32 = reinterpret_cast<const uint32_t*>(x_codes);
+    const uint32_t* ws32 = reinterpret_cast<const uint32_t*>(w_scales);
+    const uint32_t* xs32 = reinterpret_cast<const uint32_t*>(x_scales);
+
+    // Row stride in uint32_t is 32 bytes / 4 = 8 uint32_ts.
+    uint32_t a0 = w32[group_id * 8 + tid];
+    uint32_t a1 = w32[(group_id + 8) * 8 + tid];
+    uint32_t a2 = w32[group_id * 8 + 4 + tid];
+    uint32_t a3 = w32[(group_id + 8) * 8 + 4 + tid];
+
+    uint32_t b0 = x32[group_id * 8 + tid];
+    uint32_t b1 = x32[group_id * 8 + 4 + tid];
+
+    // SFALayout: m = group_id + (lane & 1) * 8, 4 bytes packed in uint32_t.
+    uint32_t sfa = ws32[group_id + (lane & 1) * 8];
+    // SFBLayout: n = group_id, 4 bytes packed in uint32_t.
+    uint32_t sfb = xs32[group_id];
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+
+    const int n0 = group_id;
+    const int n1 = group_id + 8;
+    const int m0 = tid * 2;
+    const int m1 = tid * 2 + 1;
+    out[m0 * 16 + n0] = d0 * alpha;
+    out[m1 * 16 + n0] = d1 * alpha;
+    out[m0 * 16 + n1] = d2 * alpha;
+    out[m1 * 16 + n1] = d3 * alpha;
+}
+
+// Grouped NVFP4 MMA GEMM:
+// CTA tile: BM_N = 64 output rows (4 warps x 16 rows), BN_M = 8 tokens, BK = 64.
+// 128 threads/CTA (4 warps).
+// Shared memory per CTA:
+//   s_w_codes[64][32]  = 2048 B
+//   s_w_scales[64][4]  =  256 B
+//   s_x_codes[8][32]   =  256 B
+//   s_x_scales[8][4]   =   32 B
+// Total = 2,592 B per stage (2 stages = 5,184 B/CTA).
+__global__ void __launch_bounds__(128) nvfp4_grouped_gemm_sm120a_kernel(
+    const uint8_t* __restrict__ act_codes,   // [total_pairs, k16 * 8]
+    const uint8_t* __restrict__ act_scales,  // [total_pairs, k16]
+    const Nvfp4GroupDesc* __restrict__ groups,
+    const Nvfp4TileWork* __restrict__ tiles,
+    int num_tiles,
+    float* __restrict__ out,                 // [total_pairs, n]
+    int n,
+    int k16,
+    int out_cols
+) {
+    const int tile_idx = blockIdx.x;
+    if (tile_idx >= num_tiles) return;
+
+    const Nvfp4TileWork work = tiles[tile_idx];
+    const Nvfp4GroupDesc desc = groups[work.group_idx];
+
+    const int n_base = static_cast<int>(work.n_tile) * 64;
+    const int m_base = static_cast<int>(work.m_tile) * 8;
+    const int m_valid = min(8, static_cast<int>(desc.m_e) - m_base);
+    if (m_valid <= 0) return;
+
+    const int tid = threadIdx.x;     // 0..127
+    const int warp_id = tid >> 5;    // 0..3
+    const int lane = tid & 31;       // 0..31
+    const int group_id = lane >> 2;  // 0..7
+    const int lane_t = lane & 3;     // 0..3
+
+    const int k2 = k16 * 8;          // bytes per row of codes
+    const int k_tiles = (k16 + 3) / 4; // number of k=64 steps
+
+    __shared__ alignas(16) uint8_t s_w_codes[64][32];
+    __shared__ alignas(16) uint8_t s_w_scales[64][4];
+    __shared__ alignas(16) uint8_t s_x_codes[8][32];
+    __shared__ alignas(16) uint8_t s_x_scales[8][4];
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        const int g_base = kt * 4;
+        const int byte_base = kt * 32;
+        const int valid_groups = min(4, k16 - g_base);
+        const int valid_bytes = valid_groups * 8;
+
+        // 1. Load W codes [64, 32] = 128 x 16B (1 uint4 per thread).
+        {
+            const int r = tid >> 1;          // 0..63
+            const int half = tid & 1;        // 0 or 1 (16 bytes each)
+            const int global_n = n_base + r;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (global_n < n) {
+                const uint8_t* src = desc.w_codes + static_cast<size_t>(global_n) * k2 + byte_base + half * 16;
+                if (half * 16 + 16 <= valid_bytes && ((reinterpret_cast<uintptr_t>(src) & 15u) == 0)) {
+                    v = *reinterpret_cast<const uint4*>(src);
+                } else if (half * 16 < valid_bytes) {
+                    uint8_t tmp[16] = {0};
+                    int rem = valid_bytes - half * 16;
+                    for (int i = 0; i < rem; ++i) tmp[i] = src[i];
+                    v = *reinterpret_cast<const uint4*>(tmp);
+                }
+            }
+            *reinterpret_cast<uint4*>(&s_w_codes[r][half * 16]) = v;
+        }
+
+        // 2. Load W scales [64, 4] (first 64 threads, 1 uint32_t each).
+        if (tid < 64) {
+            const int global_n = n_base + tid;
+            uint32_t sv = 0;
+            if (global_n < n) {
+                const uint8_t* src = desc.w_scales + static_cast<size_t>(global_n) * out_cols + g_base;
+                if (valid_groups == 4 && ((reinterpret_cast<uintptr_t>(src) & 3u) == 0)) {
+                    sv = *reinterpret_cast<const uint32_t*>(src);
+                } else {
+                    uint8_t tmp[4] = {0, 0, 0, 0};
+                    for (int i = 0; i < valid_groups; ++i) tmp[i] = src[i];
+                    sv = *reinterpret_cast<const uint32_t*>(tmp);
+                }
+            }
+            *reinterpret_cast<uint32_t*>(&s_w_scales[tid][0]) = sv;
+        }
+
+        // 3. Load X codes [8, 32] (threads 64..79, 16B each).
+        if (tid >= 64 && tid < 80) {
+            const int idx = tid - 64;
+            const int m = idx >> 1;          // 0..7
+            const int half = idx & 1;        // 0 or 1
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (m < m_valid) {
+                const size_t pair_idx = static_cast<size_t>(desc.x_offset) + m_base + m;
+                const uint8_t* src = act_codes + pair_idx * k2 + byte_base + half * 16;
+                if (half * 16 + 16 <= valid_bytes && ((reinterpret_cast<uintptr_t>(src) & 15u) == 0)) {
+                    v = *reinterpret_cast<const uint4*>(src);
+                } else if (half * 16 < valid_bytes) {
+                    uint8_t tmp[16] = {0};
+                    int rem = valid_bytes - half * 16;
+                    for (int i = 0; i < rem; ++i) tmp[i] = src[i];
+                    v = *reinterpret_cast<const uint4*>(tmp);
+                }
+            }
+            *reinterpret_cast<uint4*>(&s_x_codes[m][half * 16]) = v;
+        }
+
+        // 4. Load X scales [8, 4] (threads 80..87, 4B each).
+        if (tid >= 80 && tid < 88) {
+            const int m = tid - 80;
+            uint32_t sv = 0;
+            if (m < m_valid) {
+                const size_t pair_idx = static_cast<size_t>(desc.x_offset) + m_base + m;
+                const uint8_t* src = act_scales + pair_idx * k16 + g_base;
+                if (valid_groups == 4 && ((reinterpret_cast<uintptr_t>(src) & 3u) == 0)) {
+                    sv = *reinterpret_cast<const uint32_t*>(src);
+                } else {
+                    uint8_t tmp[4] = {0, 0, 0, 0};
+                    for (int i = 0; i < valid_groups; ++i) tmp[i] = src[i];
+                    sv = *reinterpret_cast<const uint32_t*>(tmp);
+                }
+            }
+            *reinterpret_cast<uint32_t*>(&s_x_scales[m][0]) = sv;
+        }
+
+        __syncthreads();
+
+        // Warp MMA: warp_id owns rows [warp_id*16 .. warp_id*16 + 15] of s_w_codes.
+        const int wr0 = warp_id * 16 + group_id;
+        const int wr1 = wr0 + 8;
+        const uint32_t* w0_ptr = reinterpret_cast<const uint32_t*>(&s_w_codes[wr0][0]);
+        const uint32_t* w1_ptr = reinterpret_cast<const uint32_t*>(&s_w_codes[wr1][0]);
+        const uint32_t* x_ptr  = reinterpret_cast<const uint32_t*>(&s_x_codes[group_id][0]);
+
+        uint32_t a0 = w0_ptr[lane_t];
+        uint32_t a1 = w1_ptr[lane_t];
+        uint32_t a2 = w0_ptr[4 + lane_t];
+        uint32_t a3 = w1_ptr[4 + lane_t];
+
+        uint32_t b0 = x_ptr[lane_t];
+        uint32_t b1 = x_ptr[4 + lane_t];
+
+        const int sf_row = warp_id * 16 + group_id + (lane & 1) * 8;
+        uint32_t sfa = *reinterpret_cast<const uint32_t*>(&s_w_scales[sf_row][0]);
+        uint32_t sfb = *reinterpret_cast<const uint32_t*>(&s_x_scales[group_id][0]);
+
+        mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+
+        __syncthreads();
+    }
+
+    // Epilogue: apply alpha and store valid (m, n) elements to out[pair_idx * n + global_n].
+    const float alpha = desc.alpha;
+    const int n0 = n_base + warp_id * 16 + group_id;
+    const int n1 = n0 + 8;
+    const int m0 = lane_t * 2;
+    const int m1 = lane_t * 2 + 1;
+
+    if (m0 < m_valid) {
+        const size_t p0 = static_cast<size_t>(desc.x_offset) + m_base + m0;
+        if (n0 < n) out[p0 * n + n0] = d0 * alpha;
+        if (n1 < n) out[p0 * n + n1] = d2 * alpha;
+    }
+    if (m1 < m_valid) {
+        const size_t p1 = static_cast<size_t>(desc.x_offset) + m_base + m1;
+        if (n0 < n) out[p1 * n + n0] = d1 * alpha;
+        if (n1 < n) out[p1 * n + n1] = d3 * alpha;
+    }
+}
+
+// Dynamic NVFP4 activation quantization for grouped pairs (1 thread per 16-element group).
+// Matches phonon-engine/src/experts.rs::quantize_activation exactly.
+__global__ void nvfp4_quant_grouped_act_kernel(
+    const float* __restrict__ x_tok,             // [num_tokens, k16 * 16]
+    const uint32_t* __restrict__ pair_tok_idx,   // [num_pairs] -> token index
+    const float* __restrict__ pair_input_scale,  // [num_pairs] -> input_scale
+    uint8_t* __restrict__ act_codes,             // [num_pairs, k16 * 8]
+    uint8_t* __restrict__ act_scales,            // [num_pairs, k16]
+    int num_pairs,
+    int k16
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total_groups = num_pairs * k16;
+    if (idx >= total_groups) return;
+
+    const int pair = idx / k16;
+    const int g = idx % k16;
+    const uint32_t tok = pair_tok_idx[pair];
+    const float input_scale = pair_input_scale[pair];
+    const float global_scale = (input_scale > 0.0f) ? (1.0f / input_scale) : 1.0f;
+
+    const float* src = x_tok + (static_cast<size_t>(tok) * k16 + g) * 16;
+    float vals[16];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        float v = src[i];
+        vals[i] = v;
+        float av = fabsf(v);
+        if (av > amax) amax = av;
+    }
+
+    float s_f = fminf(fmaxf(global_scale * (amax / 6.0f), -448.0f), 448.0f);
+    uint8_t s_byte = d_f32_to_e4m3(s_f);
+    act_scales[static_cast<size_t>(pair) * k16 + g] = s_byte;
+
+    float s_val = d_e4m3_to_f32(s_byte);
+    float denom = s_val * input_scale;
+    float inv = (denom != 0.0f) ? (1.0f / denom) : 0.0f;
+
+    uint8_t* dst = act_codes + (static_cast<size_t>(pair) * k16 + g) * 8;
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        float v0 = fminf(fmaxf(vals[2 * b] * inv, -6.0f), 6.0f);
+        float v1 = fminf(fmaxf(vals[2 * b + 1] * inv, -6.0f), 6.0f);
+        dst[b] = d_f32x2_to_e2m1x2(v0, v1);
+    }
+}
+
+// Fused SiLU(gate) * up + dynamic NVFP4 quantization (1 thread per 16-element group).
+__global__ void nvfp4_silu_mul_quant_kernel(
+    const float* __restrict__ gate,              // [num_pairs, k16 * 16]
+    const float* __restrict__ up,                // [num_pairs, k16 * 16]
+    const float* __restrict__ pair_input_scale,  // [num_pairs] -> down.input_scale
+    uint8_t* __restrict__ mid_codes,             // [num_pairs, k16 * 8]
+    uint8_t* __restrict__ mid_scales,            // [num_pairs, k16]
+    int num_pairs,
+    int k16
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total_groups = num_pairs * k16;
+    if (idx >= total_groups) return;
+
+    const int pair = idx / k16;
+    const int g = idx % k16;
+    const float input_scale = pair_input_scale[pair];
+    const float global_scale = (input_scale > 0.0f) ? (1.0f / input_scale) : 1.0f;
+
+    const size_t base = (static_cast<size_t>(pair) * k16 + g) * 16;
+    float vals[16];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        float gv = gate[base + i];
+        float s = gv / (1.0f + expf(-gv));
+        float v = s * up[base + i];
+        vals[i] = v;
+        float av = fabsf(v);
+        if (av > amax) amax = av;
+    }
+
+    float s_f = fminf(fmaxf(global_scale * (amax / 6.0f), -448.0f), 448.0f);
+    uint8_t s_byte = d_f32_to_e4m3(s_f);
+    mid_scales[static_cast<size_t>(pair) * k16 + g] = s_byte;
+
+    float s_val = d_e4m3_to_f32(s_byte);
+    float denom = s_val * input_scale;
+    float inv = (denom != 0.0f) ? (1.0f / denom) : 0.0f;
+
+    uint8_t* dst = mid_codes + (static_cast<size_t>(pair) * k16 + g) * 8;
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        float v0 = fminf(fmaxf(vals[2 * b] * inv, -6.0f), 6.0f);
+        float v1 = fminf(fmaxf(vals[2 * b + 1] * inv, -6.0f), 6.0f);
+        dst[b] = d_f32x2_to_e2m1x2(v0, v1);
+    }
+}
+
+// Deterministic per-token weighted reduction over top_k routed slots (zero atomics).
+__global__ void moe_weighted_reduce_kernel(
+    const float* __restrict__ down_out,          // [num_pairs, hidden]
+    const uint32_t* __restrict__ tok_pair_slots, // [num_tokens, top_k]
+    const float* __restrict__ tok_weights,       // [num_tokens, top_k]
+    float* __restrict__ mlp_out,                 // [num_tokens, hidden]
+    int num_tokens,
+    int top_k,
+    int hidden
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = num_tokens * hidden;
+    if (idx >= total) return;
+
+    const int tok = idx / hidden;
+    const int h = idx % hidden;
+    float acc = 0.0f;
+    const int slot_base = tok * top_k;
+    for (int s = 0; s < top_k; ++s) {
+        const uint32_t pair = tok_pair_slots[slot_base + s];
+        const float w = tok_weights[slot_base + s];
+        acc += w * down_out[static_cast<size_t>(pair) * hidden + h];
+    }
+    mlp_out[static_cast<size_t>(tok) * hidden + h] = acc;
+}
+
+} // namespace
+
+extern "C" int phonon_nvfp4_mma_tile_test_host(
+    const uint8_t* w_codes,
+    const uint8_t* w_scales,
+    const uint8_t* x_codes,
+    const uint8_t* x_scales,
+    float* out,
+    float alpha
+) {
+    if (!w_codes || !w_scales || !x_codes || !x_scales || !out) return 1;
+    uint8_t *d_wc = nullptr, *d_ws = nullptr, *d_xc = nullptr, *d_xs = nullptr;
+    float* d_out = nullptr;
+    cudaError_t err = cudaMalloc(&d_wc, 16 * 32);
+    if (err == cudaSuccess) err = cudaMalloc(&d_ws, 16 * 4);
+    if (err == cudaSuccess) err = cudaMalloc(&d_xc, 8 * 32);
+    if (err == cudaSuccess) err = cudaMalloc(&d_xs, 8 * 4);
+    if (err == cudaSuccess) err = cudaMalloc(&d_out, 8 * 16 * sizeof(float));
+
+    if (err == cudaSuccess) err = cudaMemcpy(d_wc, w_codes, 16 * 32, cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) err = cudaMemcpy(d_ws, w_scales, 16 * 4, cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) err = cudaMemcpy(d_xc, x_codes, 8 * 32, cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) err = cudaMemcpy(d_xs, x_scales, 8 * 4, cudaMemcpyHostToDevice);
+
+    if (err == cudaSuccess) {
+        nvfp4_mma_tile_test_kernel<<<1, 32>>>(d_wc, d_ws, d_xc, d_xs, d_out, alpha);
+        err = cudaGetLastError();
+    }
+    if (err == cudaSuccess) err = cudaDeviceSynchronize();
+    if (err == cudaSuccess) err = cudaMemcpy(out, d_out, 8 * 16 * sizeof(float), cudaMemcpyDeviceToHost);
+
+    if (d_wc) cudaFree(d_wc);
+    if (d_ws) cudaFree(d_ws);
+    if (d_xc) cudaFree(d_xc);
+    if (d_xs) cudaFree(d_xs);
+    if (d_out) cudaFree(d_out);
+    return static_cast<int>(err);
+}
+
+extern "C" int phonon_nvfp4_grouped_gemm_dev(
+    const uint8_t* act_codes_dev,
+    const uint8_t* act_scales_dev,
+    const void* groups_dev,
+    const void* tiles_dev,
+    int num_tiles,
+    float* out_dev,
+    int n,
+    int k16,
+    int out_cols,
+    void* stream
+) {
+    if (num_tiles <= 0) return 0;
+    if (!act_codes_dev || !act_scales_dev || !groups_dev || !tiles_dev || !out_dev || n <= 0 || k16 <= 0) {
+        return 1;
+    }
+    nvfp4_grouped_gemm_sm120a_kernel<<<num_tiles, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        act_codes_dev,
+        act_scales_dev,
+        static_cast<const Nvfp4GroupDesc*>(groups_dev),
+        static_cast<const Nvfp4TileWork*>(tiles_dev),
+        num_tiles,
+        out_dev,
+        n,
+        k16,
+        out_cols
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_nvfp4_quant_grouped_act_dev(
+    const float* x_tok_dev,
+    const uint32_t* pair_tok_idx_dev,
+    const float* pair_input_scale_dev,
+    uint8_t* act_codes_dev,
+    uint8_t* act_scales_dev,
+    int num_pairs,
+    int k16,
+    void* stream
+) {
+    if (num_pairs <= 0) return 0;
+    if (!x_tok_dev || !pair_tok_idx_dev || !pair_input_scale_dev || !act_codes_dev || !act_scales_dev || k16 <= 0) {
+        return 1;
+    }
+    const int total = num_pairs * k16;
+    const int block = 256;
+    const int grid = (total + block - 1) / block;
+    nvfp4_quant_grouped_act_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
+        x_tok_dev, pair_tok_idx_dev, pair_input_scale_dev, act_codes_dev, act_scales_dev, num_pairs, k16
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_nvfp4_silu_mul_quant_dev(
+    const float* gate_dev,
+    const float* up_dev,
+    const float* pair_input_scale_dev,
+    uint8_t* mid_codes_dev,
+    uint8_t* mid_scales_dev,
+    int num_pairs,
+    int k16,
+    void* stream
+) {
+    if (num_pairs <= 0) return 0;
+    if (!gate_dev || !up_dev || !pair_input_scale_dev || !mid_codes_dev || !mid_scales_dev || k16 <= 0) {
+        return 1;
+    }
+    const int total = num_pairs * k16;
+    const int block = 256;
+    const int grid = (total + block - 1) / block;
+    nvfp4_silu_mul_quant_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
+        gate_dev, up_dev, pair_input_scale_dev, mid_codes_dev, mid_scales_dev, num_pairs, k16
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_moe_weighted_reduce_dev(
+    const float* down_out_dev,
+    const uint32_t* tok_pair_slots_dev,
+    const float* tok_weights_dev,
+    float* mlp_out_dev,
+    int num_tokens,
+    int top_k,
+    int hidden,
+    void* stream
+) {
+    if (num_tokens <= 0) return 0;
+    if (!down_out_dev || !tok_pair_slots_dev || !tok_weights_dev || !mlp_out_dev || top_k <= 0 || hidden <= 0) {
+        return 1;
+    }
+    const int total = num_tokens * hidden;
+    const int block = 256;
+    const int grid = (total + block - 1) / block;
+    moe_weighted_reduce_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
+        down_out_dev, tok_pair_slots_dev, tok_weights_dev, mlp_out_dev, num_tokens, top_k, hidden
+    );
+    return static_cast<int>(cudaGetLastError());
 }
