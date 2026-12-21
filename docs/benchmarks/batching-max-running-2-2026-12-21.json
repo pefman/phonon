@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "label": "batching-max-running-2-2026-12-21",
+  "suite": "extended",
+  "cli_style": "unified",
+  "kv_cache": "nvfp4",
+  "context": 16384,
+  "max_running": 2,
+  "seed": 42,
+  "wall_time_s": 120.71,
+  "hardware": {
+    "recorded_utc": "2026-12-21 21:09 UTC",
+    "gpu": "NVIDIA GeForce RTX 5080",
+    "vram_mib": 16303,
+    "driver": "620.85.02",
+    "cuda": "13.5",
+    "pcie_max": "Gen5 x16",
+    "cpu": "Intel(R) Core(TM) i7-14700K",
+    "cpu_threads": 28,
+    "ram_gib": 62.5,
+    "ram_type": "DDR4 (3200 MT/s)"
+  },
+  "workloads": {},
+  "golden_legacy": {
+    "prefill_tok_s": {
+      "median": 0.0
+    },
+    "decode_tok_s": {
+      "median": 0.0
+    },
+    "ttft_ms": {
+      "p50": 0.0,
+      "p99": 0.0
+    }
+  },
+  "system": {
+    "load_to_first_token_ms": 7933.55,
+    "cold_first_decode_tok_s": 57.741,
+    "warm_tg128_decode_tok_s": 0.0,
+    "vram_hwm_mib": 14890,
+    "proc_ram_hwm_gib": 38.936,
+    "host_ram_used_gib": 28.098,
+    "expert_residency": "tiering: VRAM 4077/10240 (6.72 GiB, reserve 1.00 GiB) | RAM 6163/10240 (10.16 GiB pinned) | SSD 0/10240 | ngram=ram",
+    "expert_cache_hit_rate": "not exposed by server"
+  },
+  "extended": {
+    "workloads": {},
+    "concurrency": [
+      {
+        "name": "chat-1k/256-c1",
+        "concurrency": 1,
+        "requests": 5,
+        "wall_s": 21.15,
+        "agg_output_tok_s": 60.52,
+        "per_user_decode_tok_s": {
+          "median": 68.955,
+          "mean": 68.974,
+          "min": 67.155,
+          "max": 70.705,
+          "stddev": 1.707,
+          "cv_pct": 2.48
+        },
+        "ttft_ms": {
+          "p50": 525.606,
+          "p90": 559.742,
+          "p99": 567.884,
+          "mean": 526.52,
+          "min": 490.787,
+          "max": 568.789
+        },
+        "tpot_ms": {
+          "p50": 14.502,
+          "p90": 14.87,
+          "p99": 14.889,
+          "mean": 14.505,
+          "min": 14.143,
+          "max": 14.891
+        },
+        "itl_ms": {
+          "p50": 13.928,
+          "p90": 16.792,
+          "p99": 22.224,
+          "mean": 14.505,
+          "min": 11.854,
+          "max": 40.2
+        },
+        "e2e_ms": {
+          "p50": 4266.838,
+          "p90": 4320.023,
+          "p99": 4341.018,
+          "mean": 4225.354,
+          "min": 4097.312,
+          "max": 4343.351
+        }
+      },
+      {
+        "name": "chat-1k/256-c2",
+        "concurrency": 2,
+        "requests": 10,
+        "wall_s": 28.975,
+        "agg_output_tok_s": 88.353,
+        "per_user_decode_tok_s": {
+          "median": 52.34,
+          "mean": 53.168,
+          "min": 48.838,
+          "max": 60.81,
+          "stddev": 3.648,
+          "cv_pct": 6.86
+        },
+        "ttft_ms": {
+          "p50": 993.74,
+          "p90": 1293.745,
+          "p99": 1308.193,
+          "mean": 972.978,
+          "min": 503.388,
+          "max": 1309.799
+        },
+        "tpot_ms": {
+          "p50": 19.106,
+          "p90": 20.306,
+          "p99": 20.459,
+          "mean": 18.885,
+          "min": 16.445,
+          "max": 20.476
+        },
+        "itl_ms": {
+          "p50": 16.47,
+          "p90": 18.802,
+          "p99": 25.262,
+          "mean": 18.885,
+          "min": 12.688,
+          "max": 434.19
+        },
+        "e2e_ms": {
+          "p50": 5824.216,
+          "p90": 6013.798,
+          "p99": 6022.344,
+          "mean": 5788.577,
+          "min": 5330.644,
+          "max": 6023.293
+        }
+      },
+      {
+        "name": "chat-1k/256-c4",
+        "concurrency": 4,
+        "requests": 20,
+        "wall_s": 58.71,
+        "agg_output_tok_s": 87.208,
+        "per_user_decode_tok_s": {
+          "median": 50.401,
+          "mean": 50.251,
+          "min": 47.553,
+          "max": 56.389,
+          "stddev": 1.79,
+          "cv_pct": 3.56
+        },
+        "ttft_ms": {
+          "p50": 6605.7,
+          "p90": 6869.18,
+          "p99": 7086.242,
+          "mean": 6081.715,
+          "min": 510.16,
+          "max": 7130.366
+        },
+        "tpot_ms": {
+          "p50": 19.841,
+          "p90": 20.719,
+          "p99": 21.004,
+          "mean": 19.923,
+          "min": 17.734,
+          "max": 21.029
+        },
+        "itl_ms": {
+          "p50": 16.687,
+          "p90": 19.391,
+          "p99": 25.662,
+          "mean": 19.923,
+          "min": 13.408,
+          "max": 441.548
+        },
+        "e2e_ms": {
+          "p50": 11712.559,
+          "p90": 11940.775,
+          "p99": 12157.715,
+          "mean": 11162.041,
+          "min": 5554.823,
+          "max": 12192.482
+        }
+      }
+    ]
+  }
+}

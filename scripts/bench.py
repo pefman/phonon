@@ -163,6 +163,7 @@ def build_server_cmd(
     kv_cache: str,
     mtp: str = "off",
     mtp_draft: int = 1,
+    max_running: int = 1,
 ) -> list[str]:
     cmd = [str(server_bin)]
     if style == "unified":
@@ -179,6 +180,8 @@ def build_server_cmd(
         cmd += ["--tokenizer", str(tokenizer)]
     if mtp == "on":
         cmd += ["--mtp", "on", "--mtp-draft", str(mtp_draft)]
+    if max_running > 1:
+        cmd += ["--max-running", str(max_running)]
     return cmd
 
 
@@ -679,7 +682,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"# Benchmark log — {report['label']}",
         "",
         f"> **Suite:** `{report['suite']}` · **Wall time:** {format_wall(report['wall_time_s'])} · "
-        f"**KV cache:** `{report['kv_cache']}` · **Context:** `{report['context']}` · "
+        f"**KV cache:** `{report['kv_cache']}` · **Context:** `{report['context']}` · **Max running:** `{report.get('max_running', 1)}` · "
         f"**Decoding:** greedy (`temperature=0`, `seed={report['seed']}`)",
         "",
         "## Hardware snapshot",
@@ -746,19 +749,23 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"| Expert residency | `{sys_s['expert_residency']}` |",
         f"| Expert cache hit rate | `{sys_s['expert_cache_hit_rate']}` |",
         "",
-        "## Legacy golden continuity (3 prompts, 64 tok each, 3 warmups + median of 5)",
-        "",
-        f"- **Prefill:** {gold['prefill_tok_s']['median']:.2f} tok/s (min–max {gold['prefill_tok_s']['min']:.2f}–{gold['prefill_tok_s']['max']:.2f})",
-        f"- **Decode:** {gold['decode_tok_s']['median']:.2f} tok/s (min–max {gold['decode_tok_s']['min']:.2f}–{gold['decode_tok_s']['max']:.2f})",
-        f"- **Mean TTFT:** {gold['ttft_ms']['p50']:.1f} ms",
-        "",
-        "| Prompt | Prompt tok | Gen tok | Median TTFT (ms) | Median decode (tok/s) |",
-        "|---|---:|---:|---:|---:|",
     ]
-    for p in gold["per_prompt"]:
-        lines.append(
-            f"| {p['name']} | {p['prompt_tokens']} | {p['gen_tokens']} | {p['ttft_ms_median']:.1f} | {p['decode_tok_s_median']:.2f} |"
-        )
+    if gold.get("per_prompt"):
+        lines += [
+            "",
+            "## Legacy golden continuity (3 prompts, 64 tok each, 3 warmups + median of 5)",
+            "",
+            f"- **Prefill:** {gold['prefill_tok_s']['median']:.2f} tok/s (min–max {gold['prefill_tok_s']['min']:.2f}–{gold['prefill_tok_s']['max']:.2f})",
+            f"- **Decode:** {gold['decode_tok_s']['median']:.2f} tok/s (min–max {gold['decode_tok_s']['min']:.2f}–{gold['decode_tok_s']['max']:.2f})",
+            f"- **Mean TTFT:** {gold['ttft_ms']['p50']:.1f} ms",
+            "",
+            "| Prompt | Prompt tok | Gen tok | Median TTFT (ms) | Median decode (tok/s) |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for p in gold["per_prompt"]:
+            lines.append(
+                f"| {p['name']} | {p['prompt_tokens']} | {p['gen_tokens']} | {p['ttft_ms_median']:.1f} | {p['decode_tok_s_median']:.2f} |"
+            )
 
     ext = report.get("extended")
     if ext:
@@ -781,13 +788,13 @@ def render_markdown(report: dict[str, Any]) -> str:
                 "",
                 "### Server concurrency (`chat-1k/256`)",
                 "",
-                "| Concurrency | Requests | Agg output tok/s | Per-user decode med (tok/s) | TTFT p99 (ms) | E2E p99 (ms) |",
+                "| Concurrency | Requests | Agg output tok/s | Per-user decode med (tok/s) | TTFT p50 / p99 (ms) | E2E p99 (ms) |",
                 "|---:|---:|---:|---:|---:|---:|",
             ]
             for c in ext["concurrency"]:
                 lines.append(
                     f"| {c['concurrency']} | {c['requests']} | {c['agg_output_tok_s']:.2f} | "
-                    f"{c['per_user_decode_tok_s']['median']:.2f} | {c['ttft_ms']['p99']:.1f} | {c['e2e_ms']['p99']:.1f} |"
+                    f"{c['per_user_decode_tok_s']['median']:.2f} | {c['ttft_ms']['p50']:.1f} / {c['ttft_ms']['p99']:.1f} | {c['e2e_ms']['p99']:.1f} |"
                 )
 
     lines += [
@@ -817,6 +824,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--kv-cache", choices=("nvfp4", "bf16"), default="nvfp4")
     p.add_argument("--mtp", choices=("on", "off"), default="off", help="MTP speculative decoding (default: off)")
     p.add_argument("--mtp-draft", type=int, default=1, choices=(1, 2, 3), help="MTP draft length (1..3, default: 1)")
+    p.add_argument("--max-running", type=int, default=1, help="Concurrent sequence slots (--max-running N, default: 1)")
+    p.add_argument("--concurrency-only", action="store_true", help="With --suite extended, run only the c=1,2,4 concurrency matrix")
     p.add_argument("--context", type=int, default=0, help="Context length (default: 16384 standard, 36864 extended)")
     p.add_argument("--port", type=int, default=0, help="Local HTTP port (0 = auto ephemeral)")
     p.add_argument("--seed", type=int, default=42)
@@ -833,7 +842,7 @@ def main(argv: list[str] | None = None) -> int:
     port = args.port or find_free_port()
 
     style, server_bin, cli_bin = detect_cli_style(bin_path, srv_arg)
-    server_cmd = build_server_cmd(style, server_bin, model_path, tok_path, port, context, args.kv_cache, args.mtp, args.mtp_draft)
+    server_cmd = build_server_cmd(style, server_bin, model_path, tok_path, port, context, args.kv_cache, args.mtp, args.mtp_draft, args.max_running)
 
     if args.dry_run:
         plan = {
@@ -880,25 +889,30 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         print("[bench] calibrating exact-length prompts...", flush=True)
-        p512, n512 = calibrate_exact_prompt(port, 512, args.seed + 1, "Summarize the key point.", local_tok)
         p1024, n1024 = calibrate_exact_prompt(port, 1024, args.seed + 2, TG_INSTRUCTION, local_tok)
-        p2048, n2048 = calibrate_exact_prompt(port, 2048, args.seed + 3, "Summarize the key systems trade-off.", local_tok)
-        p8192_pp, n8192_pp = calibrate_exact_prompt(port, 8192, args.seed + 4, "State the main conclusion.", local_tok)
-        p8192_tg, n8192_tg = calibrate_exact_prompt(port, 8192, args.seed + 5, TG_INSTRUCTION, local_tok)
-        print(
-            f"[bench] calibrated tokens: pp512={n512}, chat1k={n1024}, pp2048={n2048}, pp8192={n8192_pp}, d8192={n8192_tg}",
-            flush=True,
-        )
+        if args.concurrency_only:
+            p512 = p2048 = p8192_pp = p8192_tg = p1024
+            print(f"[bench] calibrated tokens: chat1k={n1024}", flush=True)
+        else:
+            p512, n512 = calibrate_exact_prompt(port, 512, args.seed + 1, "Summarize the key point.", local_tok)
+            p2048, n2048 = calibrate_exact_prompt(port, 2048, args.seed + 3, "Summarize the key systems trade-off.", local_tok)
+            p8192_pp, n8192_pp = calibrate_exact_prompt(port, 8192, args.seed + 4, "State the main conclusion.", local_tok)
+            p8192_tg, n8192_tg = calibrate_exact_prompt(port, 8192, args.seed + 5, TG_INSTRUCTION, local_tok)
+            print(
+                f"[bench] calibrated tokens: pp512={n512}, chat1k={n1024}, pp2048={n2048}, pp8192={n8192_pp}, d8192={n8192_tg}",
+                flush=True,
+            )
 
         workloads: dict[str, Any] = {}
-        for name, prompt, max_tok, wu, rn in [
+        std_list = [] if args.concurrency_only else [
             ("pp512", p512, 1, 2, 5),
             ("tg128", TG_INSTRUCTION, 128, 2, 5),
             ("pp2048", p2048, 1, 1, 5),
             ("pp8192", p8192_pp, 1, 1, 3),
             ("tg128@d8192", p8192_tg, 128, 1, 3),
             ("chat-1k/256", p1024, 256, 1, 10),
-        ]:
+        ]
+        for name, prompt, max_tok, wu, rn in std_list:
             print(f"[bench] running {name} (warmup={wu}, runs={rn})...", flush=True)
             workloads[name] = run_workload(port, name, prompt, max_tok, wu, rn, args.seed, vram_hwm)
             w = workloads[name]
@@ -908,18 +922,21 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
-        print("[bench] running legacy golden continuity set (3 warmups + 5 runs)...", flush=True)
-        golden = run_golden_legacy(port, warmups=3, runs=5, seed=args.seed, vram_tracker=vram_hwm)
-        print(
-            f"[bench]   golden: pp={golden['prefill_tok_s']['median']:.2f} | "
-            f"tg={golden['decode_tok_s']['median']:.2f} | ttft={golden['ttft_ms']['p50']:.1f} ms",
-            flush=True,
-        )
+        if args.concurrency_only:
+            golden = {"prefill_tok_s": {"median": 0.0}, "decode_tok_s": {"median": 0.0}, "ttft_ms": {"p50": 0.0, "p99": 0.0}}
+        else:
+            print("[bench] running legacy golden continuity set (3 warmups + 5 runs)...", flush=True)
+            golden = run_golden_legacy(port, warmups=3, runs=5, seed=args.seed, vram_tracker=vram_hwm)
+            print(
+                f"[bench]   golden: pp={golden['prefill_tok_s']['median']:.2f} | "
+                f"tg={golden['decode_tok_s']['median']:.2f} | ttft={golden['ttft_ms']['p50']:.1f} ms",
+                flush=True,
+            )
 
         extended: dict[str, Any] | None = None
         if args.suite == "extended":
             ext_wls: dict[str, Any] = {}
-            for name, p_len, g_len, suf, wu, rn in [
+            ext_list = [] if args.concurrency_only else [
                 ("pp4096", 4096, 1, "Summarize.", 1, 3),
                 ("tg128@d4096", 4096, 128, TG_INSTRUCTION, 1, 3),
                 ("pp16384", 16384, 1, "Summarize.", 1, 3),
@@ -931,7 +948,8 @@ def main(argv: list[str] | None = None) -> int:
                 ("isl2048/osl128", 2048, 128, TG_INSTRUCTION, 1, 3),
                 ("isl2048/osl2048", 2048, 2048, TG_INSTRUCTION, 1, 2),
                 ("isl8192/osl1024", 8192, 1024, TG_INSTRUCTION, 1, 2),
-            ]:
+            ]
+            for name, p_len, g_len, suf, wu, rn in ext_list:
                 if p_len + g_len > context:
                     continue
                 print(f"[bench:ext] calibrating & running {name}...", flush=True)
@@ -967,6 +985,7 @@ def main(argv: list[str] | None = None) -> int:
         "cli_style": style,
         "kv_cache": args.kv_cache,
         "context": context,
+        "max_running": args.max_running,
         "seed": args.seed,
         "wall_time_s": round(wall_s, 2),
         "hardware": hw,
@@ -975,7 +994,7 @@ def main(argv: list[str] | None = None) -> int:
         "system": {
             "load_to_first_token_ms": round(load_to_first_ms, 2),
             "cold_first_decode_tok_s": round(cold_decode_tps, 3),
-            "warm_tg128_decode_tok_s": workloads["tg128"]["decode_tok_s"]["median"],
+            "warm_tg128_decode_tok_s": workloads["tg128"]["decode_tok_s"]["median"] if "tg128" in workloads else 0.0,
             "vram_hwm_mib": vram_hwm[0],
             "proc_ram_hwm_gib": proc_ram_hwm,
             "host_ram_used_gib": host_ram_used,

@@ -107,6 +107,16 @@ systemd-run --user --scope --slice=background.slice \
 - **Matrix (20 checks):** Both `--thinking on` and `--thinking off` server modes; direct API checks for server default + per-request `chat_template_kwargs: {"enable_thinking": bool}` streaming override + `reasoning_content` separation; and 4 headless sandbox tasks per harness (`read-file`, `edit-file`, `shell-cmd`, `multi-turn`).
 - **Tier:** **Advisory** in v0.5.1 (eligible for promotion to hard gate per §7 after >= 3 consecutive green runs).
 
+## 6b. Continuous batching gates (B1–B4, `--max-running`)
+
+Verified in `phonon-engine/tests/batching.rs` (run serially under `/tmp/phonon-gpu.lock` with `cargo test --release -p phonon-engine --test batching -- --ignored --nocapture --test-threads=1`):
+
+- **B1 (Solo invariance):** `--max-running 1` and `--max-running 4` with a single active request produce tokens bit-identical to the golden trace.
+- **B2 (Bitwise batch invariance):** At `N = 2` and `N = 4` (mixed prompt lengths, staggered arrivals, shrinking batches `4 -> 3 -> 2 -> 1`), every sequence in the batch produces greedy output 100% bitwise-identical to its solo `N = 1` run.
+- **B3 (Cancellation & slot reuse):** Cancelling a slot mid-decode and immediately reusing it for a new prompt causes zero state leakage and leaves uninterrupted sibling slots bit-identical to solo `N = 1`.
+- **B4 (12 GiB VRAM floor & refusal):** Simulated 12 GiB VRAM (`--max-vram 12G`) at `N = 2` and `N = 4` @ 16K context starts cleanly with the 1 GiB reserve and `>= 1,024` VRAM experts intact; over-budget `N` refuses cleanly and prints the largest fitting `--max-running`.
+- **Dynamic MTP invariance:** With `--mtp on --mtp-draft 2` and `--max-running 2`, greedy output remains 100% token-identical across `1 -> 2 -> 1` active-slot transitions (MTP active -> paused -> resumed).
+
 ## 7. Governance & decision log
 
 - **Changing any gate limit or tier requires explicit owner sign-off** (PLAN.md §9.5).
