@@ -9,6 +9,7 @@
 // (Phase 2), upgradable to native cuBLASLt INT8 TC GEMM in Phase 4.
 
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -48,10 +49,20 @@ __device__ __forceinline__ float e4m3_byte_to_f32(uint8_t b) {
 
 struct CublasV2State {
     cublasHandle_t handle = nullptr;
+    cublasLtHandle_t lt_handle = nullptr;
+    bool w8a8_enabled = true;
     __nv_bfloat16* a_bf16 = nullptr;
     size_t a_bf16_cap = 0;
     __nv_bfloat16* b_bf16 = nullptr;
     size_t b_bf16_cap = 0;
+    int8_t* a_i8 = nullptr;
+    size_t a_i8_cap = 0;
+    float* a_scales = nullptr;
+    size_t a_scales_cap = 0;
+    int32_t* c_i32 = nullptr;
+    size_t c_i32_cap = 0;
+    void* lt_ws = nullptr;
+    size_t lt_ws_bytes = 0;
 };
 
 CublasV2State& get_cublas_v2_state() {
@@ -59,8 +70,225 @@ CublasV2State& get_cublas_v2_state() {
     if (!st.handle) {
         cublasCreate(&st.handle);
         cublasSetMathMode(st.handle, CUBLAS_DEFAULT_MATH);
+        if (getenv("PHONON_NO_W8A8_PREFILL") != nullptr) {
+            st.w8a8_enabled = false;
+        } else if (cublasLtCreate(&st.lt_handle) == CUBLAS_STATUS_SUCCESS) {
+            st.lt_ws_bytes = 32ULL * 1024ULL * 1024ULL;
+            if (cudaMalloc(&st.lt_ws, st.lt_ws_bytes) != cudaSuccess) {
+                st.lt_ws = nullptr;
+                st.lt_ws_bytes = 0;
+            }
+        } else {
+            st.lt_handle = nullptr;
+            st.w8a8_enabled = false;
+        }
     }
     return st;
+}
+
+template <typename T>
+int ensure_scratch_typed(T** ptr, size_t* cap, size_t need, size_t min_cap) {
+    if (*cap >= need && *ptr != nullptr) return 0;
+    if (*ptr) {
+        cudaFree(*ptr);
+        *ptr = nullptr;
+        *cap = 0;
+    }
+    size_t alloc = need > min_cap ? need : min_cap;
+    cudaError_t err = cudaMalloc(ptr, alloc * sizeof(T));
+    if (err != cudaSuccess) return static_cast<int>(err);
+    *cap = alloc;
+    return 0;
+}
+
+// Per-token symmetric INT8 quantization: a_f32 [m, k] -> a_i8 [m_pad, k] + a_scales [m_pad].
+// Rows r >= m are zeroed so cuBLASLt INT8 GEMM can run on m_pad = align4(m).
+__global__ void quantize_f32_to_i8_row_kernel(
+    const float* __restrict__ a,
+    int8_t* __restrict__ a_i8,
+    float* __restrict__ a_scales,
+    int m, int m_pad, int k
+) {
+    const int row = blockIdx.x;
+    if (row >= m_pad) return;
+    int8_t* dst = a_i8 + static_cast<size_t>(row) * static_cast<size_t>(k);
+    if (row >= m) {
+        for (int c = threadIdx.x; c < k; c += blockDim.x) dst[c] = 0;
+        if (threadIdx.x == 0) a_scales[row] = 0.0f;
+        return;
+    }
+    const float* src = a + static_cast<size_t>(row) * static_cast<size_t>(k);
+    float local_max = 0.0f;
+    if ((k & 3) == 0) {
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        const int k4 = k >> 2;
+        for (int i = threadIdx.x; i < k4; i += blockDim.x) {
+            float4 v = s4[i];
+            local_max = fmaxf(local_max, fabsf(v.x));
+            local_max = fmaxf(local_max, fabsf(v.y));
+            local_max = fmaxf(local_max, fabsf(v.z));
+            local_max = fmaxf(local_max, fabsf(v.w));
+        }
+    } else {
+        for (int c = threadIdx.x; c < k; c += blockDim.x) {
+            local_max = fmaxf(local_max, fabsf(src[c]));
+        }
+    }
+    __shared__ float smem[256];
+    smem[threadIdx.x] = local_max;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s) smem[threadIdx.x] = fmaxf(smem[threadIdx.x], smem[threadIdx.x + s]);
+        __syncthreads();
+    }
+    const float sc = fmaxf(smem[0] / 127.0f, 1e-12f);
+    const float inv_sc = 1.0f / sc;
+    if (threadIdx.x == 0) a_scales[row] = sc;
+
+    if ((k & 3) == 0) {
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
+        const int k4 = k >> 2;
+        for (int i = threadIdx.x; i < k4; i += blockDim.x) {
+            float4 v = s4[i];
+            int q0 = __float2int_rn(fminf(fmaxf(v.x * inv_sc, -127.0f), 127.0f));
+            int q1 = __float2int_rn(fminf(fmaxf(v.y * inv_sc, -127.0f), 127.0f));
+            int q2 = __float2int_rn(fminf(fmaxf(v.z * inv_sc, -127.0f), 127.0f));
+            int q3 = __float2int_rn(fminf(fmaxf(v.w * inv_sc, -127.0f), 127.0f));
+            uint32_t packed = (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0))))
+                            | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << 8)
+                            | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16)
+                            | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+            d4[i] = packed;
+        }
+    } else {
+        for (int c = threadIdx.x; c < k; c += blockDim.x) {
+            int q = __float2int_rn(fminf(fmaxf(src[c] * inv_sc, -127.0f), 127.0f));
+            dst[c] = static_cast<int8_t>(q);
+        }
+    }
+}
+
+// Epilogue: c_f32[r, col] = (float)c_i32[r, col] * a_scales[r] * w_scales[col]
+__global__ void scale_i32_to_f32_epilogue_kernel(
+    const int32_t* __restrict__ c_i32,
+    const float* __restrict__ a_scales,
+    const float* __restrict__ w_scales,
+    float* __restrict__ c_f32,
+    int m, int n
+) {
+    if ((n & 3) == 0) {
+        const size_t total4 = (static_cast<size_t>(m) * static_cast<size_t>(n)) >> 2;
+        const size_t idx4 = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx4 >= total4) return;
+        const int n4 = n >> 2;
+        const int row = static_cast<int>(idx4 / n4);
+        const int col4 = static_cast<int>(idx4 % n4);
+        const float asc = a_scales[row];
+        const int4 iv = reinterpret_cast<const int4*>(c_i32)[idx4];
+        const float4 wv = reinterpret_cast<const float4*>(w_scales)[col4];
+        float4 out;
+        out.x = static_cast<float>(iv.x) * asc * wv.x;
+        out.y = static_cast<float>(iv.y) * asc * wv.y;
+        out.z = static_cast<float>(iv.z) * asc * wv.z;
+        out.w = static_cast<float>(iv.w) * asc * wv.w;
+        reinterpret_cast<float4*>(c_f32)[idx4] = out;
+    } else {
+        const size_t total = static_cast<size_t>(m) * static_cast<size_t>(n);
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= total) return;
+        const int row = static_cast<int>(idx / n);
+        const int col = static_cast<int>(idx % n);
+        c_f32[idx] = static_cast<float>(c_i32[idx]) * a_scales[row] * w_scales[col];
+    }
+}
+
+int try_launch_w8a8_int8_lt(
+    CublasV2State& cb,
+    const float* a_dev,
+    const int8_t* codes_dev,
+    const float* scales_dev,
+    float* c_dev,
+    int m, int n, int k,
+    cudaStream_t st
+) {
+    if (!cb.w8a8_enabled || !cb.lt_handle) return -1;
+    if ((n & 3) != 0 || (k & 15) != 0 || n < 16 || k < 64) return -1;
+
+    const int m_pad = (m + 3) & ~3;
+    const size_t need_a = static_cast<size_t>(m_pad) * static_cast<size_t>(k);
+    const size_t need_c = static_cast<size_t>(m_pad) * static_cast<size_t>(n);
+    if (ensure_scratch_typed(&cb.a_i8, &cb.a_i8_cap, need_a, 2048ULL * 8192ULL) != 0) return -1;
+    if (ensure_scratch_typed(&cb.a_scales, &cb.a_scales_cap, static_cast<size_t>(m_pad), 4096ULL) != 0) return -1;
+    if (ensure_scratch_typed(&cb.c_i32, &cb.c_i32_cap, need_c, 2048ULL * 8192ULL) != 0) return -1;
+
+    quantize_f32_to_i8_row_kernel<<<m_pad, 256, 0, st>>>(a_dev, cb.a_i8, cb.a_scales, m, m_pad, k);
+    if (cudaGetLastError() != cudaSuccess) return -1;
+
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
+    cublasOperation_t trans_a = CUBLAS_OP_T;
+    cublasOperation_t trans_b = CUBLAS_OP_N;
+    cublasStatus_t stat = cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32I, CUDA_R_32I);
+    if (stat != CUBLAS_STATUS_SUCCESS) return -1;
+    cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
+    cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+
+    // Col-major: A = codes [k, n] (OP_T -> [n, k]), B = a_i8 [k, m_pad] (OP_N), C = c_i32 [n, m_pad]
+    stat = cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_8I, k, n, k);
+    if (stat == CUBLAS_STATUS_SUCCESS) stat = cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8I, k, m_pad, k);
+    if (stat == CUBLAS_STATUS_SUCCESS) stat = cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_32I, n, m_pad, n);
+
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t heur{};
+    int returned = 0;
+    if (stat == CUBLAS_STATUS_SUCCESS) {
+        stat = cublasLtMatmulPreferenceCreate(&pref);
+        if (stat == CUBLAS_STATUS_SUCCESS) {
+            cublasLtMatmulPreferenceSetAttribute(
+                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                &cb.lt_ws_bytes, sizeof(cb.lt_ws_bytes)
+            );
+            stat = cublasLtMatmulAlgoGetHeuristic(
+                cb.lt_handle, op_desc, a_desc, b_desc, c_desc, c_desc,
+                pref, 1, &heur, &returned
+            );
+        }
+    }
+
+    int rc = -1;
+    if (stat == CUBLAS_STATUS_SUCCESS && returned > 0) {
+        const int32_t alpha = 1;
+        const int32_t beta = 0;
+        stat = cublasLtMatmul(
+            cb.lt_handle, op_desc,
+            &alpha,
+            codes_dev, a_desc,
+            cb.a_i8, b_desc,
+            &beta,
+            cb.c_i32, c_desc,
+            cb.c_i32, c_desc,
+            &heur.algo,
+            cb.lt_ws, cb.lt_ws_bytes,
+            st
+        );
+        if (stat == CUBLAS_STATUS_SUCCESS) {
+            const size_t total4 = (static_cast<size_t>(m) * static_cast<size_t>(n)) >> 2;
+            scale_i32_to_f32_epilogue_kernel<<<static_cast<int>((total4 + 255) / 256), 256, 0, st>>>(
+                cb.c_i32, cb.a_scales, scales_dev, c_dev, m, n
+            );
+            if (cudaGetLastError() == cudaSuccess) {
+                rc = 0;
+            }
+        }
+    }
+
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (c_desc) cublasLtMatrixLayoutDestroy(c_desc);
+    if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
+    if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
+    if (op_desc) cublasLtMatmulDescDestroy(op_desc);
+    return rc;
 }
 
 __global__ void f32_to_bf16_v2_kernel(
@@ -481,6 +709,10 @@ int launch_linear_int8_row_async_impl(
 ) {
     CublasV2State& cb = get_cublas_v2_state();
     if (m > 16 && n >= 8 && k >= 64 && cb.handle) {
+        // Phase 4: native cuBLASLt INT8 W8A8 Tensor-Core prefill (no weight dequant).
+        if (try_launch_w8a8_int8_lt(cb, a_dev, codes_dev, scales_dev, c_dev, m, n, k, st) == 0) {
+            return 0;
+        }
         const size_t need_a = static_cast<size_t>(m) * static_cast<size_t>(k);
         const size_t need_b = static_cast<size_t>(n) * static_cast<size_t>(k);
         int rc = ensure_scratch_bf16(&cb.a_bf16, &cb.a_bf16_cap, need_a, 512ULL * 8192ULL);
