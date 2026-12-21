@@ -95,7 +95,7 @@ systemd-run --user --scope --slice=background.slice \
 
 ## 6. Agent harness gate (advisory in v0.5.1)
 
-End-to-end tests drive real coding-agent harnesses (`pi` and `opencode`) against a live `phonon-server` instance on port `18082` (`--context 131072`) using isolated repo-local configs under `tests/harness/` (user configs in `~/.pi` and `~/.config/opencode` are never touched).
+End-to-end tests drive real coding-agent harnesses (`pi` and `opencode`) against a live `phonon serve` instance on port `18082` (`--context 131072`) using isolated repo-local configs under `tests/harness/` (user configs in `~/.pi` and `~/.config/opencode` are never touched).
 
 ```bash
 systemd-run --user --scope --slice=background.slice \

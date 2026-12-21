@@ -1,4 +1,6 @@
-//! phonon CLI — one-shot greedy run and line REPL (v0.4.0, 3-tier memory policy).
+//! `phonon`: the single Phonon program. Subcommands serve, chat, run, convert, inspect,
+//! verify and card. The v1.0 top-level form (`phonon --model X [run <prompt>]`) still works
+//! with a deprecation hint until v2.0.0.
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -7,7 +9,8 @@ use std::process::ExitCode;
 use phonon_engine::engine::{Engine, EngineOpts, GenerateOpts};
 use phonon_engine::hooks::HookBus;
 use phonon_engine::loader::KvMode;
-use phonon_engine::tiering::{parse_size_mib, NgramModeOpt, TierOpts};
+use phonon_engine::tiering::TierOpts;
+use phonon_server::tier_flags::{parse_tier_flag, TIER_FLAGS_HELP};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -28,7 +31,9 @@ pub struct CliArgs {
     pub tier: TierOpts,
 }
 
-const USAGE_SHORT: &str = "Usage:\n  phonon --model <PATH> [FLAGS]                    Start line-based raw-prompt REPL\n  phonon --model <PATH> [FLAGS] run <prompt>       Run one-shot greedy generation";
+const USAGE_SHORT: &str = "Usage:
+  phonon chat --model <PATH> [FLAGS]               Start line-based raw-prompt REPL
+  phonon run --model <PATH> [FLAGS] <prompt>       Run one-shot greedy generation";
 
 pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let tier = TierOpts::from_env().map_err(|e| e.to_string())?;
@@ -45,6 +50,9 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
 
     let mut i = 0usize;
     while i < args.len() {
+        if parse_tier_flag(args, &mut i, &mut tier)? {
+            continue;
+        }
         match args[i].as_str() {
             "-h" | "--help" => {
                 return Ok(CliArgs {
@@ -107,77 +115,6 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                 };
                 i += 2;
             }
-            "--vram-reserve" => {
-                let val = args.get(i + 1).ok_or("--vram-reserve requires a size (e.g. 1G, 512M)")?;
-                tier.vram_reserve_mib = parse_size_mib(val)
-                    .map_err(|e| format!("invalid --vram-reserve '{val}': {e}"))?;
-                i += 2;
-            }
-            "--max-vram" => {
-                let val = args.get(i + 1).ok_or("--max-vram requires a size (e.g. 12G)")?;
-                tier.max_vram_mib = Some(
-                    parse_size_mib(val)
-                        .map_err(|e| format!("invalid --max-vram '{val}': {e}"))?,
-                );
-                i += 2;
-            }
-            "--ram-reserve" => {
-                let val = args.get(i + 1).ok_or("--ram-reserve requires a size (e.g. 2G)")?;
-                tier.ram_reserve_mib = Some(
-                    parse_size_mib(val)
-                        .map_err(|e| format!("invalid --ram-reserve '{val}': {e}"))?,
-                );
-                i += 2;
-            }
-            "--max-ram" => {
-                let val = args.get(i + 1).ok_or("--max-ram requires a size (e.g. 16G)")?;
-                tier.max_ram_mib = Some(
-                    parse_size_mib(val)
-                        .map_err(|e| format!("invalid --max-ram '{val}': {e}"))?,
-                );
-                i += 2;
-            }
-            "--vram-experts" => {
-                let val = args.get(i + 1).ok_or("--vram-experts requires an integer")?;
-                tier.vram_experts = Some(
-                    val.parse::<usize>()
-                        .map_err(|_| format!("invalid --vram-experts: {val}"))?,
-                );
-                i += 2;
-            }
-            "--ram-experts" => {
-                let val = args.get(i + 1).ok_or("--ram-experts requires an integer")?;
-                tier.ram_experts = Some(
-                    val.parse::<usize>()
-                        .map_err(|_| format!("invalid --ram-experts: {val}"))?,
-                );
-                i += 2;
-            }
-            "--ngram-location" => {
-                let val = args.get(i + 1).ok_or("--ngram-location requires auto|ram|ssd")?;
-                tier.ngram_mode = NgramModeOpt::parse(val).map_err(|e| e.to_string())?;
-                i += 2;
-            }
-            "--ngram-cache" => {
-                let val = args.get(i + 1).ok_or("--ngram-cache requires a size (e.g. 64M)")?;
-                tier.ngram_cache_mib = parse_size_mib(val)
-                    .map_err(|e| format!("invalid --ngram-cache '{val}': {e}"))?;
-                i += 2;
-            }
-            "--expert-profile" => {
-                let val = args.get(i + 1).ok_or("--expert-profile requires a path")?;
-                tier.expert_profile = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--save-expert-profile" => {
-                let val = args.get(i + 1).ok_or("--save-expert-profile requires a path")?;
-                tier.dump_expert_profile = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--calibrate" => {
-                tier.calibrate = true;
-                i += 1;
-            }
             "run" => {
                 if mode.is_some() {
                     return Err("unexpected duplicate subcommand 'run'".into());
@@ -198,7 +135,7 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
     }
 
     let model = model.ok_or_else(|| {
-        format!("missing required flag: --model <PATH>\n\n{USAGE_SHORT}\n\nRun `phonon --help` for all options.")
+        format!("missing required flag: --model <PATH>\n\n{USAGE_SHORT}\n\nRun `phonon chat --help` for all options.")
     })?;
 
     Ok(CliArgs {
@@ -224,17 +161,8 @@ Flags:
   --max-tokens <N>               Maximum generated tokens per turn (default: 64)
   --context <TOKENS>             Context / KV cache length in tokens (default: 8192; 131072 for 128K)
   --kv-cache <nvfp4|bf16>        QSA KV-cache representation (default: nvfp4)
-  --vram-reserve <SIZE>          Free VRAM headroom kept untouched, e.g. 1G, 512M (default: 1G; env PHONON_VRAM_RESERVE)
-  --max-vram <SIZE>              Cap total VRAM budget, e.g. 12G (env PHONON_MAX_VRAM)
-  --ram-reserve <SIZE>           Host RAM headroom kept for OS, e.g. 2G (env PHONON_RAM_RESERVE)
-  --max-ram <SIZE>               Cap total host RAM budget, e.g. 16G (env PHONON_MAX_RAM)
-  --vram-experts <N>             Explicit expert count in VRAM (env PHONON_VRAM_EXPERTS)
-  --ram-experts <N>              Explicit expert count in pinned RAM (env PHONON_RAM_EXPERTS)
-  --ngram-location <auto|ram|ssd> N-gram table placement (default: auto; env PHONON_NGRAM_LOCATION)
-  --ngram-cache <SIZE>           LRU row cache size in SSD mode, e.g. 64M (default: 64M; env PHONON_NGRAM_CACHE)
-  --expert-profile <PATH>        Static JSON expert frequency profile (env PHONON_EXPERT_PROFILE)
+{TIER_FLAGS_HELP}
   --save-expert-profile <PATH>   Write observed routing counts to JSON after run
-  --calibrate                    Run short startup prefill pass (~1-2 s) to rank hot experts (env PHONON_CALIBRATE)
   -h, --help                     Show this help
   -V, --version                  Show version",
         env!("CARGO_PKG_VERSION")
@@ -365,8 +293,114 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn top_help() -> String {
+    format!(
+        "phonon {} — Qwen4-35B-A3B-NVFP4 inference engine
+
+Usage:
+  phonon <command> [FLAGS]
+
+Commands:
+  serve     OpenAI-compatible HTTP server        phonon serve --model <PATH> [FLAGS]
+  chat      Line-based raw-prompt REPL           phonon chat --model <PATH> [FLAGS]
+  run       One-shot greedy generation           phonon run --model <PATH> [FLAGS] <prompt>
+  convert   Build a .phonon pack from safetensors
+  inspect   Show a pack's header and tensors
+  verify    Check a pack's hashes and sample experts
+  card      Write a pack's quality card
+
+Run `phonon <command> --help` for its flags.
+  -h, --help       Show this help
+  -V, --version    Show version",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Flags of `chat`/`run` that take a value (used to find the `run` prompt).
+const VALUE_FLAGS: &[&str] = &[
+    "--model", "--tokenizer", "--max-tokens", "--context", "--kv-cache", "--vram-reserve",
+    "--max-vram", "--ram-reserve", "--max-ram", "--vram-experts", "--ram-experts",
+    "--ngram-location", "--ngram-cache", "--expert-profile", "--save-expert-profile",
+];
+
+/// `phonon run [FLAGS] <prompt>` -> v1.0 argument form `[FLAGS] run <prompt>`.
+pub fn run_args(rest: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut prompt: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let a = &rest[i];
+        if VALUE_FLAGS.contains(&a.as_str()) {
+            out.extend(rest[i..rest.len().min(i + 2)].iter().cloned());
+            i += 2;
+        } else if a.starts_with('-') && a.len() > 1 {
+            out.push(a.clone());
+            i += 1;
+        } else {
+            if prompt.is_some() {
+                return Err(format!("unexpected extra argument: {a} (quote the prompt)"));
+            }
+            prompt = Some(a.clone());
+            i += 1;
+        }
+    }
+    if out.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version")) {
+        return Ok(out);
+    }
+    let p = prompt.ok_or("missing prompt: phonon run --model <PATH> [FLAGS] <prompt>")?;
+    out.push("run".into());
+    out.push(p);
+    Ok(out)
+}
+
+/// `phonon chat [FLAGS]` takes no positional arguments.
+pub fn chat_args(rest: &[String]) -> Result<Vec<String>, String> {
+    if rest.iter().any(|a| a == "run") {
+        return Err("`phonon chat` takes no prompt; use `phonon run --model <PATH> <prompt>`".into());
+    }
+    Ok(rest.to_vec())
+}
+
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    let Some(first) = raw.first().cloned() else {
+        eprintln!("{}", top_help());
+        return ExitCode::FAILURE;
+    };
+    let rest = raw[1..].to_vec();
+    let engine_args = match first.as_str() {
+        "-h" | "--help" => {
+            println!("{}", top_help());
+            return ExitCode::SUCCESS;
+        }
+        "-V" | "--version" => {
+            println!("phonon {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        "serve" => return phonon_server::cli::cli_main(rest, "phonon serve"),
+        "convert" | "inspect" | "verify" | "card" => return phonon_tool::main_with(&raw),
+        "chat" => chat_args(&rest),
+        "run" => run_args(&rest),
+        f if f.starts_with('-') => {
+            eprintln!("hint: `phonon --model <PATH> [run <prompt>]` is now `phonon chat` / `phonon run`; the old form will be removed in v2.0.0");
+            Ok(raw)
+        }
+        other => {
+            eprintln!("phonon: unknown command: {other}\n\n{}", top_help());
+            return ExitCode::FAILURE;
+        }
+    };
+    let engine_args = match engine_args {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("phonon: {e}\n\n{USAGE_SHORT}");
+            return ExitCode::FAILURE;
+        }
+    };
+    engine_main(engine_args)
+}
+
+fn engine_main(raw: Vec<String>) -> ExitCode {
     let cli = match parse_args(&raw) {
         Ok(c) => c,
         Err(e) => {
@@ -384,6 +418,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phonon_engine::tiering::NgramModeOpt;
 
     fn s(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|x| x.to_string()).collect()

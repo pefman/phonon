@@ -21,7 +21,14 @@ CONTEXT = int(os.environ.get("PHONON_HARNESS_CONTEXT", "131072"))
 REPO_ROOT = Path(os.environ["PHONON_REPO_ROOT"]).resolve()
 MODEL_PATH = Path(os.environ.get("PHONON_MODEL", REPO_ROOT / "models/packs/qwen4-35b-a3b-nvfp4.phonon"))
 TOKENIZER_DIR = Path(os.environ.get("PHONON_TOKENIZER", REPO_ROOT / "models/source/nvfp4-official/tokenizer-compat"))
-SERVER_BIN = Path(os.environ.get("PHONON_SERVER_BIN", REPO_ROOT / "target/release/phonon-server"))
+# PHONON_BIN is the single phonon program (started as "phonon serve").
+# PHONON_SERVER_BIN (old phonon-server path) is still honoured until v2.0.0.
+if os.environ.get("PHONON_SERVER_BIN") and not os.environ.get("PHONON_BIN"):
+    SERVER_BIN = Path(os.environ["PHONON_SERVER_BIN"])
+    SERVER_ARGS: list[str] = []
+else:
+    SERVER_BIN = Path(os.environ.get("PHONON_BIN", REPO_ROOT / "target/release/phonon"))
+    SERVER_ARGS = ["serve"]
 TASK_TIMEOUT = int(os.environ.get("PHONON_HARNESS_TIMEOUT", "300"))
 FULL_PROMPT = ("--full-prompt" in sys.argv) or (os.environ.get("PHONON_HARNESS_FULL_PROMPT", "0") == "1")
 PI_MINIMAL_PROMPT = "You are a concise coding assistant. Use the provided tools (read, edit, bash) to inspect files, edit files, and run commands in the current working directory. Be direct and accurate."
@@ -66,6 +73,7 @@ def http_sse(path: str, payload: dict, timeout: int = 120) -> tuple[str, str, di
 def start_server(thinking: str, log_file: Path) -> subprocess.Popen:
     cmd = [
         str(SERVER_BIN),
+        *SERVER_ARGS,
         "--model", str(MODEL_PATH),
         "--tokenizer", str(TOKENIZER_DIR),
         "--port", str(PORT),
@@ -519,14 +527,14 @@ def main() -> int:
         for mode in [m.strip() for m in modes if m.strip()]:
             srv_log = work_root / f"server-{mode}.log"
             prompt_label = "full-stock" if FULL_PROMPT else "minimal"
-            print(f"=== Starting phonon-server (port={PORT}, context={CONTEXT}, thinking={mode}, prompt={prompt_label}) ===", flush=True)
+            print(f"=== Starting phonon serve (port={PORT}, context={CONTEXT}, thinking={mode}, prompt={prompt_label}) ===", flush=True)
             proc = start_server(mode, srv_log)
             try:
                 run_api_checks(mode, results)
                 run_harness_suite_for_mode(mode, work_root, results)
             finally:
                 stop_server(proc)
-                print(f"=== Stopped phonon-server (thinking={mode}) ===", flush=True)
+                print(f"=== Stopped phonon serve (thinking={mode}) ===", flush=True)
                 for line in srv_log.read_text(errors="replace").splitlines():
                     if "phonon-server: req=" in line or "error" in line.lower():
                         print(f"  [server] {line}", flush=True)

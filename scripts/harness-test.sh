@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# End-to-end agent harness test runner (pi + opencode + thinking on/off) against phonon-server.
+# End-to-end agent harness test runner (pi + opencode + thinking on/off) against phonon serve.
 # Usage: scripts/harness-test.sh [--full-prompt]
 #   Default uses a minimal system prompt and core tools (read, edit, bash/shell) for fast prefill.
 #   Pass --full-prompt to run with each harness's stock system prompt and default tool set.
 # Optional env vars:
+#   PHONON_BIN              phonon program, started as "phonon serve" (default: target/release/phonon)
 #   PHONON_MODEL            Path to .phonon model file (default: models/packs/qwen4-35b-a3b-nvfp4.phonon)
 #   PHONON_TOKENIZER        Path to tokenizer dir (default: models/source/nvfp4-official/tokenizer-compat)
 #   PHONON_HARNESS_PORT     Server port (default: 18082)

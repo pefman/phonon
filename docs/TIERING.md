@@ -20,7 +20,7 @@ The resulting placement is printed at startup. Placement never changes results: 
 
 ## Overrides
 
-Sizes accept suffixes such as `512M` or `12G`. Every flag below exists on the `phonon` CLI; every variable works for both the CLI and `phonon-server`.
+Sizes accept suffixes such as `512M` or `12G`. Every flag below exists on `phonon serve`, `phonon chat` and `phonon run` (`--save-expert-profile` only on chat and run); every variable works for all three. A flag overrides its variable.
 
 | CLI flag | Environment | Default | Meaning |
 |---|---|---|---|
@@ -50,7 +50,7 @@ Sizes accept suffixes such as `512M` or `12G`. Every flag below exists on the `p
 **How the floor is verified.** The floor is tested by simulation on an RTX 5080 16 GB / 64 GB machine with hard budget caps:
 
 ```bash
-PHONON_MAX_VRAM=12G PHONON_MAX_RAM=16G ./target/release/phonon-server --model <pack.phonon> ...
+PHONON_MAX_VRAM=12G PHONON_MAX_RAM=16G ./target/release/phonon serve --model <pack.phonon> ...
 ```
 
 Under these caps the full golden-output suite (all hard gates in [TESTING.md](TESTING.md)) passed at every engine release since v0.4.0 (v0.4.0, v0.5.0, v0.6.0; v1.0.0 has no engine change), and the v0.4.0 and v0.5.0 benchmark logs include a simulated-floor section. **Physical 12 GB / 16 GB hardware is untested.** The caps bound Phonon's own allocations, but they cannot reproduce a smaller card's bandwidth, a slower SSD or other processes on a real 16 GB machine. Reports from real floor hardware are welcome.

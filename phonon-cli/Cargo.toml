@@ -11,3 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 phonon-engine = { path = "../phonon-engine" }
+phonon-server = { path = "../phonon-server" }
+phonon-tool = { path = "../phonon-tool" }

@@ -1,11 +1,11 @@
 # Running Phonon
 
-Two front ends load the same engine: `phonon-server` (OpenAI-compatible HTTP) and `phonon` (CLI). Both require `--model`; there is no default model path.
+Everything runs through one program, `phonon`. The engine commands are `phonon serve` (OpenAI-compatible HTTP), `phonon chat` (raw-prompt REPL) and `phonon run` (one-shot generation). All three require `--model`; there is no default model path. The pack commands (`convert`, `inspect`, `verify`, `card`) are described in [BUILD.md](BUILD.md). `phonon --help` lists the commands, and `phonon <command> --help` lists a command's flags.
 
-## Server: `phonon-server`
+## Server: `phonon serve`
 
 ```bash
-./target/release/phonon-server \
+./target/release/phonon serve \
   --model qwen4-35b-a3b-nvfp4-v1-phonon/qwen4-35b-a3b-nvfp4.phonon \
   --tokenizer qwen4-35b-a3b-nvfp4-v1-phonon \
   --context 131072 --port 8080
@@ -28,13 +28,13 @@ Endpoints:
 - `GET /v1/models`: reports `context_length` and `max_model_len`
 - `POST /v1/chat/completions`: JSON and SSE streaming (including `stream_options.include_usage`), OpenAI `tools` / `tool_choice` / `tool_calls` / `role: "tool"`. Per-request thinking via `chat_template_kwargs: {"enable_thinking": false}` or `reasoning_effort`; thinking text is returned in `reasoning_content`.
 
-Memory tiering for the server is configured with the `PHONON_*` environment variables in [TIERING.md](TIERING.md) (the server has no tiering flags).
+The server also takes the tiering flags (`--vram-reserve`, `--max-vram`, `--ram-reserve`, `--max-ram`, `--vram-experts`, `--ram-experts`, `--ngram-location`, `--ngram-cache`, `--expert-profile`, `--calibrate`) and their `PHONON_*` environment variables; see [TIERING.md](TIERING.md).
 
-## CLI: `phonon`
+## CLI: `phonon chat` and `phonon run`
 
 ```bash
-./target/release/phonon --model <pack.phonon> run "Explain what a phonon is."   # one-shot greedy
-./target/release/phonon --model <pack.phonon> --max-tokens 256                   # raw-prompt REPL
+./target/release/phonon run --model <pack.phonon> "Explain what a phonon is."   # one-shot greedy
+./target/release/phonon chat --model <pack.phonon> --max-tokens 256              # raw-prompt REPL
 ```
 
 | Flag | Default | Meaning |
@@ -45,7 +45,7 @@ Memory tiering for the server is configured with the `PHONON_*` environment vari
 | `--context <TOKENS>` | `8192` | Context / KV-cache length |
 | `--kv-cache <nvfp4\|bf16>` | `nvfp4` | KV-cache representation |
 
-The CLI also takes the tiering flags (`--vram-reserve`, `--max-vram`, `--ram-reserve`, `--max-ram`, `--vram-experts`, `--ram-experts`, `--ngram-location`, `--ngram-cache`, `--expert-profile`, `--save-expert-profile`, `--calibrate`); see [TIERING.md](TIERING.md). `phonon --help` lists everything.
+The CLI also takes the tiering flags (`--vram-reserve`, `--max-vram`, `--ram-reserve`, `--max-ram`, `--vram-experts`, `--ram-experts`, `--ngram-location`, `--ngram-cache`, `--expert-profile`, `--save-expert-profile`, `--calibrate`); see [TIERING.md](TIERING.md). `phonon chat --help` lists everything.
 
 ## Environment overrides
 
@@ -90,3 +90,16 @@ scripts/logrun.sh "harness full" scripts/harness-test.sh --full-prompt
 ```
 
 `scripts/harness-test.sh` documents its own environment variables (`PHONON_MODEL`, `PHONON_TOKENIZER`, `PHONON_HARNESS_PORT`, `PHONON_HARNESS_CONTEXT`, `PHONON_HARNESS_MODES`, `PHONON_HARNESS_TIMEOUT`). It needs the GPU to itself.
+
+## Older command names
+
+Before v1.1.0 Phonon shipped three programs. They still work and print a one-line hint, and they will be removed in v2.0.0:
+
+| Old | New |
+|---|---|
+| `phonon-server --model P ...` | `phonon serve --model P ...` |
+| `phonon --model P ...` | `phonon chat --model P ...` |
+| `phonon --model P ... run "<prompt>"` | `phonon run --model P ... "<prompt>"` |
+| `ph convert` / `inspect` / `verify` / `card` | `phonon convert` / `inspect` / `verify` / `card` |
+
+`ph` is built without CUDA, so it remains the way to convert or inspect packs on a machine that has no CUDA libraries installed.

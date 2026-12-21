@@ -30,7 +30,7 @@ cargo build --release
 hf download pefman/qwen4-35b-a3b-nvfp4-v1-phonon --local-dir qwen4-35b-a3b-nvfp4-v1-phonon
 
 # 3. Start the OpenAI-compatible server (128K context)
-./target/release/phonon-server \
+./target/release/phonon serve \
   --model qwen4-35b-a3b-nvfp4-v1-phonon/qwen4-35b-a3b-nvfp4.phonon \
   --tokenizer qwen4-35b-a3b-nvfp4-v1-phonon \
   --context 131072 --port 8080
@@ -40,28 +40,28 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.
 
 ## What you can run
 
-Linux. Rust. The converter is host-only. GPU tests need CUDA and an sm_120 card (RTX 50-series).
+Linux. Rust. Everything runs through one program, `phonon`, with the subcommands `serve`, `chat`, `run`, `convert`, `inspect`, `verify` and `card` (`phonon --help`). The converter is host-only. GPU tests need CUDA and an sm_120 card (RTX 50-series).
 
 ```bash
 cargo build --release
 
 # Convert, inspect, and verify a Phonon format v1 pack (.phonon)
-./target/release/ph convert <source-dir> qwen4-35b-a3b-nvfp4.phonon
-./target/release/ph inspect qwen4-35b-a3b-nvfp4.phonon
-./target/release/ph verify qwen4-35b-a3b-nvfp4.phonon --sample 8
-./target/release/ph card qwen4-35b-a3b-nvfp4.phonon        # quality card (also written by convert)
+./target/release/phonon convert <source-dir> qwen4-35b-a3b-nvfp4.phonon
+./target/release/phonon inspect qwen4-35b-a3b-nvfp4.phonon
+./target/release/phonon verify qwen4-35b-a3b-nvfp4.phonon --sample 8
+./target/release/phonon card qwen4-35b-a3b-nvfp4.phonon        # quality card (also written by convert)
 
 # Run one-shot generation, interactive REPL, or OpenAI-compatible server (--model is required)
 PACK=qwen4-35b-a3b-nvfp4-v1-phonon/qwen4-35b-a3b-nvfp4.phonon
 TOK=qwen4-35b-a3b-nvfp4-v1-phonon
-./target/release/phonon --model $PACK --tokenizer $TOK run "Explain what a phonon is."
-./target/release/phonon --model $PACK --tokenizer $TOK --max-tokens 256
-./target/release/phonon-server --model $PACK --tokenizer $TOK --port 8080 --context 131072 --thinking on  # or --thinking off / PHONON_THINKING=off
+./target/release/phonon run --model $PACK --tokenizer $TOK "Explain what a phonon is."
+./target/release/phonon chat --model $PACK --tokenizer $TOK --max-tokens 256
+./target/release/phonon serve --model $PACK --tokenizer $TOK --port 8080 --context 131072 --thinking on  # or --thinking off / PHONON_THINKING=off
 ```
 
 The v1 checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (Apache 2.0). Weights are not in this repository. The converted pack is 41.75 GiB and is available ready-made on [Hugging Face](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v1-phonon).
 
-### OpenAI-compatible server (`phonon-server`)
+### OpenAI-compatible server (`phonon serve`)
 
 - **Endpoints:** `GET /health`, `GET /v1/models` (reports `context_length` and `max_model_len`), `POST /v1/chat/completions` (JSON and SSE streaming, including `stream_options: {"include_usage": true}`).
 - **Thinking on/off:** Set the startup default with `--thinking on|off` (or `PHONON_THINKING=on|off`, default `on`), or override per request via `chat_template_kwargs: {"enable_thinking": false}` (or `reasoning_effort`). Thinking text is returned in `reasoning_content` (and SSE `delta.reasoning_content`), separate from the final answer in `content`.

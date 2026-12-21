@@ -203,3 +203,14 @@ fn convert_writes_card_and_card_command() {
     let bad = run(&["card", out.to_str().unwrap(), "--bogus"]);
     assert_eq!(bad.code, Some(1));
 }
+
+#[test]
+fn ph_is_cuda_free_and_prints_hint() {
+    let out = Command::new(PH).arg("--version").output().expect("spawn ph");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("phonon <command>"));
+    if let Ok(ldd) = Command::new("ldd").arg(PH).output() {
+        let libs = String::from_utf8_lossy(&ldd.stdout);
+        assert!(!libs.contains("cudart") && !libs.contains("cublas"), "ph links CUDA: {libs}");
+    }
+}

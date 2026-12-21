@@ -1,6 +1,8 @@
 //! Phonon OpenAI-compatible HTTP server library.
 
 pub mod chat_template;
+pub mod cli;
+pub mod tier_flags;
 pub mod openai;
 pub mod parser;
 

@@ -869,6 +869,8 @@ name = "phonon-cli"
 version = "1.0.1"
 dependencies = [
  "phonon-engine",
+ "phonon-server",
+ "phonon-tool",
 ]
 
 [[package]]

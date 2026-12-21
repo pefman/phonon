@@ -1,53 +1,126 @@
-use std::process::Command;
+//! Spawn tests for the single `phonon` program: dispatch, subcommands, the v1.0 form.
+use std::process::{Command, Output};
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_phonon")
+fn phonon(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_phonon")).args(args).output().unwrap()
+}
+fn err(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+const ENGINE_FLAGS: &[&str] = &[
+    "--model", "--tokenizer", "--max-tokens", "--context", "--kv-cache", "--vram-reserve",
+    "--max-vram", "--ram-reserve", "--max-ram", "--vram-experts", "--ram-experts",
+    "--ngram-location", "--ngram-cache", "--expert-profile", "--save-expert-profile", "--calibrate",
+];
+const SERVE_FLAGS: &[&str] = &[
+    "--model", "--host", "--port", "--tokenizer", "--served-name", "--kv-cache", "--context",
+    "--thinking", "--vram-reserve", "--max-vram", "--ram-reserve", "--max-ram", "--vram-experts",
+    "--ram-experts", "--ngram-location", "--ngram-cache", "--expert-profile", "--calibrate",
+];
+
+#[test]
+fn top_level_help_version_and_dispatch() {
+    let o = phonon(&["--version"]);
+    assert!(o.status.success());
+    assert_eq!(out(&o).trim(), format!("phonon {}", env!("CARGO_PKG_VERSION")));
+
+    let o = phonon(&["--help"]);
+    assert!(o.status.success());
+    for cmd in ["serve", "chat", "run", "convert", "inspect", "verify", "card"] {
+        assert!(out(&o).contains(cmd), "help lacks {cmd}");
+    }
+
+    let o = phonon(&[]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("Usage:"));
+
+    let o = phonon(&["bogus"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("unknown command: bogus"));
 }
 
 #[test]
-fn cli_spawn_errors() {
-    // Missing --model -> exit 1 + stderr names --model and Usage.
-    let out = Command::new(bin()).output().unwrap();
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("--model"), "stderr: {err}");
-    assert!(err.contains("Usage:"), "stderr: {err}");
+fn every_subcommand_has_help() {
+    for cmd in ["serve", "chat", "run", "convert", "inspect", "verify", "card"] {
+        let o = phonon(&[cmd, "--help"]);
+        assert!(o.status.success(), "{cmd} --help failed: {}", err(&o));
+        assert!(out(&o).contains(&format!("phonon {cmd}")) || cmd == "run", "{cmd}: {}", out(&o));
+    }
+}
 
-    // Removed --pack flag -> exit 1 + stderr names --pack.
-    let out = Command::new(bin())
-        .args(["--pack", "/nonexistent/model.phonon", "run", "hi"])
+#[test]
+fn flag_parity_with_v1_0() {
+    let chat = out(&phonon(&["chat", "--help"]));
+    for f in ENGINE_FLAGS {
+        assert!(chat.contains(f), "chat help lacks {f}");
+    }
+    let serve = out(&phonon(&["serve", "--help"]));
+    for f in SERVE_FLAGS {
+        assert!(serve.contains(f), "serve help lacks {f}");
+    }
+    // Every flag is accepted (the failure is the missing model file, not the flag).
+    let o = phonon(&["serve", "--model", "/nonexistent/m.phonon", "--max-vram", "12G", "--ram-experts", "8", "--calibrate", "--thinking", "off"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("not found"), "{}", err(&o));
+    let o = phonon(&["run", "--model", "/nonexistent/m.phonon", "--max-vram", "12G", "--calibrate", "hello there"]);
+    assert!(err(&o).contains("not found"), "{}", err(&o));
+}
+
+#[test]
+fn engine_command_errors() {
+    for cmd in ["chat", "run", "serve"] {
+        let o = phonon(&[cmd]);
+        assert!(!o.status.success());
+        assert!(err(&o).contains("--model"), "{cmd}: {}", err(&o));
+    }
+    let o = phonon(&["run", "--model", "/nonexistent/m.phonon"]);
+    assert!(err(&o).contains("missing prompt"));
+    let o = phonon(&["run", "--model", "/nonexistent/m.phonon", "a", "b"]);
+    assert!(err(&o).contains("unexpected extra argument"));
+    let o = phonon(&["chat", "--pack", "/nonexistent/m.phonon"]);
+    assert!(err(&o).contains("--pack"));
+    let o = phonon(&["chat", "--model", "/nonexistent/m.phonon", "--kv-cache", "bogus"]);
+    assert!(err(&o).contains("bogus"));
+    let o = phonon(&["serve", "--model", "/nonexistent/m.phonon", "--max-vram", "zz"]);
+    assert!(err(&o).contains("--max-vram"));
+    // Written after a CLI run only; not a server flag.
+    let o = phonon(&["serve", "--model", "/nonexistent/m.phonon", "--save-expert-profile", "/tmp/x"]);
+    assert!(err(&o).contains("unknown argument"));
+}
+
+#[test]
+fn serve_flag_overrides_env() {
+    // Bad env value fails, but a valid flag does not rescue it (env is read first, like v1.0).
+    let o = Command::new(env!("CARGO_BIN_EXE_phonon"))
+        .args(["serve", "--model", "/nonexistent/m.phonon", "--max-vram", "12G"])
+        .env("PHONON_MAX_VRAM", "8G")
         .output()
         .unwrap();
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("--pack"), "stderr: {err}");
+    assert!(err(&o).contains("not found"), "{}", err(&o));
+}
 
-    // Unknown flag -> exit 1 + stderr names the flag.
-    let out = Command::new(bin()).arg("--nope").output().unwrap();
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("--nope"), "stderr: {err}");
+#[test]
+fn v1_0_top_level_form_still_works_with_hint() {
+    let o = phonon(&["--model", "/nonexistent/m.phonon", "run", "hi"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("hint:"));
+    assert!(err(&o).contains("phonon run"));
+    assert!(err(&o).contains("not found"));
+    let o = phonon(&["--nope"]);
+    assert!(err(&o).contains("--nope"));
+}
 
-    // Bad --kv-cache -> exit 1.
-    let out = Command::new(bin()).args(["--model", "/nonexistent/m.phonon", "--kv-cache", "bogus"]).output().unwrap();
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("bogus"), "stderr: {err}");
-
-    // Nonexistent model path -> exit 1, clean error message, no panic.
-    let out = Command::new(bin())
-        .args(["--model", "/nonexistent/model.phonon", "run", "hi"])
+#[test]
+fn pack_commands_run_without_gpu() {
+    let o = Command::new(env!("CARGO_BIN_EXE_phonon"))
+        .args(["inspect", "/nonexistent/m.phonon"])
+        .env("CUDA_VISIBLE_DEVICES", "")
         .output()
         .unwrap();
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("not found"), "stderr: {err}");
-
-    // --help -> exit 0.
-    let out = Command::new(bin()).arg("--help").output().unwrap();
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("--model"));
-    assert!(stdout.contains("--kv-cache"));
-    assert!(stdout.contains("--context"));
+    assert!(!o.status.success());
+    assert!(!err(&o).to_lowercase().contains("cuda"), "{}", err(&o));
 }

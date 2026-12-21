@@ -90,3 +90,10 @@ fn server_cli_requires_model() {
         assert!(err.contains(old), "stderr: {err}");
     }
 }
+
+#[test]
+fn compat_binary_prints_hint() {
+    let out = Command::new(bin()).arg("--version").output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("phonon serve"));
+}
