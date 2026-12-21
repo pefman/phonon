@@ -28,8 +28,8 @@ fn cli_spawn_errors() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--nope"), "stderr: {err}");
 
-    // Bad --kv -> exit 1.
-    let out = Command::new(bin()).args(["--kv", "bogus"]).output().unwrap();
+    // Bad --kv-cache -> exit 1.
+    let out = Command::new(bin()).args(["--model", "/nonexistent/m.phonon", "--kv-cache", "bogus"]).output().unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("bogus"), "stderr: {err}");
@@ -48,5 +48,6 @@ fn cli_spawn_errors() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("--model"));
-    assert!(stdout.contains("--kv"));
+    assert!(stdout.contains("--kv-cache"));
+    assert!(stdout.contains("--context"));
 }

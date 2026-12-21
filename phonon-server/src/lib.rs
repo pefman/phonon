@@ -101,6 +101,8 @@ async fn handle_models(State(state): State<AppState>) -> Json<ModelsResponse> {
             object: "model",
             created: state.created_ts,
             owned_by: "phonon",
+            context_length: state.max_seq_len,
+            max_model_len: state.max_seq_len,
         }],
     })
 }

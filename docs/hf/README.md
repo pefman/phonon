@@ -85,12 +85,12 @@ cargo build --release
 
 Endpoints:
 - `GET http://127.0.0.1:8080/health` (reports active `context` limit)
-- `GET http://127.0.0.1:8080/v1/models`
+- `GET http://127.0.0.1:8080/v1/models` (includes `context_length` and `max_model_len`)
 - `POST http://127.0.0.1:8080/v1/chat/completions` (JSON and SSE streaming)
 
 ## Benchmarks (Phonon v0.5.0)
 
-Measured on the Phonon dev box (`dev-machine`: NVIDIA RTX 5080 16 GB, Intel i7-14700K, 62 GiB RAM, Linux, `--kv nvfp4`), median of 5 timed runs after 3 warmups on the fixed 3-prompt golden set ([benchmark log](https://github.com/pefman/phonon/blob/main/docs/benchmarks/v0.5.0-e35f531.md)):
+Measured on the Phonon dev box (`dev-machine`: NVIDIA RTX 5080 16 GB, Intel i7-14700K, 62 GiB RAM, Linux, `--kv-cache nvfp4`), median of 5 timed runs after 3 warmups on the fixed 3-prompt golden set ([benchmark log](https://github.com/pefman/phonon/blob/main/docs/benchmarks/v0.5.0-e35f531.md)):
 
 | Configuration | Prefill (tok/s) | Decode (tok/s, batch 1) | TTFT | Load → first token |
 |---|---:|---:|---:|---:|
@@ -103,7 +103,7 @@ Longer contexts on RTX 5080 16 GB (v0.5.0):
 - **~8K long-context prompt (7,900 tok):** `74.16 tok/s` prefill, `14.30 tok/s` decode
 - **128K context (`--context 131072`):** fits in `720 MiB` VRAM NVFP4 KV cache without OOM
 
-*\*The 12 GB / 16 GB floor was simulated on the RTX 5080 via `--max-vram-mib 12288 --max-ram-mib 16384`; physical 12 GB / 16 GB hardware has not been tested.*
+*\*The 12 GB / 16 GB floor was simulated on the RTX 5080 via `--max-vram 12G --max-ram 16G`; physical 12 GB / 16 GB hardware has not been tested.*
 
 **Hardware note:** The dev box uses standard DDR4 host RAM, so startup load times (`cudaMallocHost` pinning/packing of ~8.7 GiB of RAM-tier experts) and RAM-tier throughput numbers above are likely pessimistic compared to dual-channel systems.
 

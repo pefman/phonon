@@ -456,7 +456,7 @@ pub fn render_engine(
     let mut md = String::new();
     md.push_str(&format!("# Benchmark log — {label} (baseline)\n\n"));
     md.push_str(&format!(
-        "> **baseline** runtime entry (PLAN.md §6, `docs/TESTING.md §5`): fixed prompt set = the 3 frozen golden prompts (64 greedy tokens each), {} warmups + median of {} timed runs, W4A4 NVFP4 experts, `--kv {}`.\n\n",
+        "> **baseline** runtime entry (PLAN.md §6, `docs/TESTING.md §5`): fixed prompt set = the 3 frozen golden prompts (64 greedy tokens each), {} warmups + median of {} timed runs, W4A4 NVFP4 experts, `--kv-cache {}`.\n\n",
         m.warmups, m.runs, m.kv_mode
     ));
     md.push_str("## Hardware snapshot (PLAN.md §6)\n\n");

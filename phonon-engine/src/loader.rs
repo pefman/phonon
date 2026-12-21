@@ -22,7 +22,7 @@ pub enum KvMode {
     /// Default v0.2.0 path: NVFP4 quantize-on-write / dequant-on-read.
     #[default]
     Nvfp4,
-    /// Debug switch (`--kv bf16`): store raw BF16/f32 K/V without NVFP4 quantization.
+    /// Debug switch (`--kv-cache bf16`): store raw BF16/f32 K/V without NVFP4 quantization.
     Bf16,
 }
 

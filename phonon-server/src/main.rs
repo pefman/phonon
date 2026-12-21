@@ -20,8 +20,8 @@ Options:\n\
   --host ADDR          Bind host (default: 127.0.0.1)\n\
   --port PORT          Bind port (default: 8080)\n\
   --tokenizer DIR      Path to tokenizer directory (default: models/source/nvfp4-official/tokenizer-compat)\n\
-  --model-id NAME      Model ID reported by /v1/models (default: qwen4-35b-a3b-nvfp4)\n\
-  --kv nvfp4|bf16      KV cache mode (default: nvfp4)\n\
+  --served-name NAME   Model name reported by /v1/models (default: qwen4-35b-a3b-nvfp4)\n\
+  --kv-cache nvfp4|bf16 KV cache mode (default: nvfp4)\n\
   --context TOKENS     Context / KV cache length in tokens (default: 8192; 131072 for 128K)\n\
   -h, --help           Show this help";
 
@@ -83,22 +83,22 @@ async fn main() -> ExitCode {
                 }
                 i += 2;
             }
-            "--model-id" => {
+            "--served-name" => {
                 match args.get(i + 1) {
                     Some(v) => model_id = v.clone(),
                     None => {
-                        eprintln!("phonon-server: --model-id requires a value\n\n{USAGE}");
+                        eprintln!("phonon-server: --served-name requires a value\n\n{USAGE}");
                         return ExitCode::FAILURE;
                     }
                 }
                 i += 2;
             }
-            "--kv" => {
+            "--kv-cache" => {
                 kv_mode = match args.get(i + 1).map(|s| s.as_str()) {
                     Some("bf16") => KvMode::Bf16,
                     Some("nvfp4") => KvMode::Nvfp4,
                     other => {
-                        eprintln!("phonon-server: invalid --kv value: {other:?} (expected nvfp4|bf16)\n\n{USAGE}");
+                        eprintln!("phonon-server: invalid --kv-cache value: {other:?} (expected nvfp4|bf16)\n\n{USAGE}");
                         return ExitCode::FAILURE;
                     }
                 };

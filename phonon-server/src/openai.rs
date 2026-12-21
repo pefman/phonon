@@ -93,6 +93,8 @@ pub struct ModelObject {
     pub object: &'static str,
     pub created: u64,
     pub owned_by: &'static str,
+    pub context_length: usize,
+    pub max_model_len: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,5 +163,37 @@ mod tests {
         let s = serde_json::to_string(&chunk).unwrap();
         assert!(!s.contains("\"role\""));
         assert!(s.contains("\"content\":\"Hello\""));
+    }
+
+    #[test]
+    fn serializes_models_and_health_with_context() {
+        let models = ModelsResponse {
+            object: "list",
+            data: vec![ModelObject {
+                id: "qwen4-35b-a3b-nvfp4".into(),
+                object: "model",
+                created: 1700000000,
+                owned_by: "phonon",
+                context_length: 131072,
+                max_model_len: 131072,
+            }],
+        };
+        let v: serde_json::Value = serde_json::to_value(&models).unwrap();
+        let m = &v["data"][0];
+        assert_eq!(m["id"], "qwen4-35b-a3b-nvfp4");
+        assert_eq!(m["object"], "model");
+        assert_eq!(m["created"], 1700000000);
+        assert_eq!(m["owned_by"], "phonon");
+        assert_eq!(m["context_length"], 131072);
+        assert_eq!(m["max_model_len"], 131072);
+
+        let health = HealthResponse {
+            status: "ok",
+            model: "qwen4-35b-a3b-nvfp4".into(),
+            context: 131072,
+        };
+        let hv: serde_json::Value = serde_json::to_value(&health).unwrap();
+        assert_eq!(hv["status"], "ok");
+        assert_eq!(hv["context"], 131072);
     }
 }

@@ -35,16 +35,16 @@ The golden reference is a frozen capture from vLLM (`0.36.0rc1.dev461+gdd32042a1
 `tests/golden/vllm-0.36.0rc1.dev461-qwen4-nvfp4/` (3 prompts × 64 greedy tokens + prompt-0 hook dumps across calls 0–3).
 
 - **Frozen artifacts:** `tests/golden/` and `docs/spec/phonon-format-v1.md` are never edited.
-- **Expert path under test:** W4A4 NVFP4 (`E2M1` + `E4M3` per-16 scales + checkpoint `input_scale`), with NVFP4 KV cache on the 10 QSA layers (`--kv nvfp4` default; `--kv bf16` debug switch).
+- **Expert path under test:** W4A4 NVFP4 (`E2M1` + `E4M3` per-16 scales + checkpoint `input_scale`), with NVFP4 KV cache on the 10 QSA layers (`--kv-cache nvfp4` default; `--kv-cache bf16` debug switch).
 
 ### Running the golden suite
 
 ```bash
 systemd-run --user --scope --slice=background.slice \
-  cargo xtask golden --kv nvfp4
+  cargo xtask golden --kv-cache nvfp4
 ```
 
-Optional flags: `--trace DIR`, `--model PATH`, `--tokenizer DIR`, `--kv nvfp4|bf16`.
+Optional flags: `--trace DIR`, `--model PATH`, `--tokenizer DIR`, `--kv-cache nvfp4|bf16`.
 
 ### Active v0.2.0 gate table (approved by owner 2026-12-21)
 

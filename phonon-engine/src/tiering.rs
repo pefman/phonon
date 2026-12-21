@@ -60,7 +60,7 @@ impl NgramModeOpt {
             "ram" => Ok(Self::Ram),
             "ssd" => Ok(Self::Ssd),
             other => Err(EngineError::Invalid(format!(
-                "invalid --ngram mode '{other}' (expected auto|ram|ssd)"
+                "invalid --ngram-location '{other}' (expected auto|ram|ssd)"
             ))),
         }
     }
@@ -100,28 +100,91 @@ impl Default for TierOpts {
     }
 }
 
+
+/// Parse a memory size string into MiB.
+///
+/// Accepts plain integers (interpreted as MiB for backward compatibility) or
+/// decimal/integer values with case-insensitive binary suffixes:
+/// `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`.
+/// Examples: `"1024"` -> 1024, `"512M"` -> 512, `"12G"` -> 12288, `"1.5G"` -> 1536.
+pub fn parse_size_mib(raw: &str) -> EngineResult<usize> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(EngineError::Invalid("empty memory size".into()));
+    }
+    let split = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (num_str, unit_raw) = s.split_at(split);
+    if num_str.is_empty() {
+        return Err(EngineError::Invalid(format!(
+            "invalid memory size '{raw}' (expected e.g. 512M, 12G, 1.5G, or plain MiB)"
+        )));
+    }
+    let unit = unit_raw.trim().to_ascii_lowercase();
+    if unit.is_empty() {
+        return num_str.parse::<usize>().map_err(|_| {
+            EngineError::Invalid(format!(
+                "invalid memory size '{raw}' (plain numbers must be non-negative integer MiB)"
+            ))
+        });
+    }
+    let val: f64 = num_str.parse().map_err(|_| {
+        EngineError::Invalid(format!(
+            "invalid memory size '{raw}' (bad numeric part '{num_str}')"
+        ))
+    })?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(EngineError::Invalid(format!(
+            "invalid memory size '{raw}' (must be a non-negative finite number)"
+        )));
+    }
+    let mult_mib: f64 = match unit.as_str() {
+        "k" | "kb" | "kib" => 1.0 / 1024.0,
+        "m" | "mb" | "mib" => 1.0,
+        "g" | "gb" | "gib" => 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0,
+        _ => {
+            return Err(EngineError::Invalid(format!(
+                "invalid memory size unit '{unit_raw}' in '{raw}' (expected K, M, G, or T)"
+            )));
+        }
+    };
+    let mib = (val * mult_mib).round();
+    if !mib.is_finite() || mib < 0.0 || mib > (usize::MAX as f64) {
+        return Err(EngineError::Invalid(format!(
+            "memory size '{raw}' overflows usize MiB"
+        )));
+    }
+    Ok(mib as usize)
+}
+
+fn parse_size_env(name: &str, v: &str) -> EngineResult<usize> {
+    parse_size_mib(v).map_err(|e| EngineError::Invalid(format!("invalid {name}='{v}': {e}")))
+}
+
 impl TierOpts {
     /// Load tiering defaults overlaid with PHONON_* environment variables.
     pub fn from_env() -> EngineResult<Self> {
         let mut opts = Self::default();
-        if let Ok(v) = std::env::var("PHONON_VRAM_RESERVE_MIB") {
+        if let Ok(v) = std::env::var("PHONON_VRAM_RESERVE") {
             if !v.is_empty() {
-                opts.vram_reserve_mib = parse_usize_env("PHONON_VRAM_RESERVE_MIB", &v)?;
+                opts.vram_reserve_mib = parse_size_env("PHONON_VRAM_RESERVE", &v)?;
             }
         }
-        if let Ok(v) = std::env::var("PHONON_MAX_VRAM_MIB") {
+        if let Ok(v) = std::env::var("PHONON_MAX_VRAM") {
             if !v.is_empty() {
-                opts.max_vram_mib = Some(parse_usize_env("PHONON_MAX_VRAM_MIB", &v)?);
+                opts.max_vram_mib = Some(parse_size_env("PHONON_MAX_VRAM", &v)?);
             }
         }
-        if let Ok(v) = std::env::var("PHONON_RAM_RESERVE_MIB") {
+        if let Ok(v) = std::env::var("PHONON_RAM_RESERVE") {
             if !v.is_empty() {
-                opts.ram_reserve_mib = Some(parse_usize_env("PHONON_RAM_RESERVE_MIB", &v)?);
+                opts.ram_reserve_mib = Some(parse_size_env("PHONON_RAM_RESERVE", &v)?);
             }
         }
-        if let Ok(v) = std::env::var("PHONON_MAX_RAM_MIB") {
+        if let Ok(v) = std::env::var("PHONON_MAX_RAM") {
             if !v.is_empty() {
-                opts.max_ram_mib = Some(parse_usize_env("PHONON_MAX_RAM_MIB", &v)?);
+                opts.max_ram_mib = Some(parse_size_env("PHONON_MAX_RAM", &v)?);
             }
         }
         if let Ok(v) = std::env::var("PHONON_VRAM_EXPERTS") {
@@ -134,14 +197,14 @@ impl TierOpts {
                 opts.ram_experts = Some(parse_usize_env("PHONON_RAM_EXPERTS", &v)?);
             }
         }
-        if let Ok(v) = std::env::var("PHONON_NGRAM_MODE") {
+        if let Ok(v) = std::env::var("PHONON_NGRAM_LOCATION") {
             if !v.is_empty() {
                 opts.ngram_mode = NgramModeOpt::parse(&v)?;
             }
         }
-        if let Ok(v) = std::env::var("PHONON_NGRAM_CACHE_MIB") {
+        if let Ok(v) = std::env::var("PHONON_NGRAM_CACHE") {
             if !v.is_empty() {
-                opts.ngram_cache_mib = parse_usize_env("PHONON_NGRAM_CACHE_MIB", &v)?;
+                opts.ngram_cache_mib = parse_size_env("PHONON_NGRAM_CACHE", &v)?;
             }
         }
         if let Ok(v) = std::env::var("PHONON_EXPERT_PROFILE") {
@@ -421,7 +484,7 @@ pub fn check_pre_dense_vram(
         .saturating_add(reserve);
     if pre_dense_free_bytes < required {
         return Err(EngineError::InsufficientVram(format!(
-            "insufficient VRAM before dense upload: free {:.2} GiB < required {:.2} GiB (dense+ws {:.2} GiB + KV {:.2} MiB + reserve {:.2} GiB); lower --vram-reserve-mib or free GPU memory",
+            "insufficient VRAM before dense upload: free {:.2} GiB < required {:.2} GiB (dense+ws {:.2} GiB + KV {:.2} MiB + reserve {:.2} GiB); lower --vram-reserve or free GPU memory",
             pre_dense_free_bytes as f64 / (1024.0 * MIB as f64),
             required as f64 / (1024.0 * MIB as f64),
             dense_and_workspace_bytes as f64 / (1024.0 * MIB as f64),
@@ -474,7 +537,7 @@ pub fn plan_tiers(
         .saturating_add(vram_reserve_bytes);
     if effective_free_vram < min_vram_after_dense {
         return Err(EngineError::InsufficientVram(format!(
-            "insufficient VRAM after dense weights: effective free {} MiB < KV+reserve {} MiB (try lowering --vram-reserve-mib)",
+            "insufficient VRAM after dense weights: effective free {} MiB < KV+reserve {} MiB (try lowering --vram-reserve)",
             effective_free_vram / MIB,
             min_vram_after_dense / MIB,
         )));
@@ -617,4 +680,37 @@ pub fn plan_tiers(
         ram_capped: ram_capped || effective_ram_total <= 24 * 1024 * MIB,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod size_parser_tests {
+    use super::parse_size_mib;
+
+    #[test]
+    fn parses_plain_and_human_units() {
+        assert_eq!(parse_size_mib("0").unwrap(), 0);
+        assert_eq!(parse_size_mib("1024").unwrap(), 1024);
+        assert_eq!(parse_size_mib("512M").unwrap(), 512);
+        assert_eq!(parse_size_mib("512m").unwrap(), 512);
+        assert_eq!(parse_size_mib("512MiB").unwrap(), 512);
+        assert_eq!(parse_size_mib("12G").unwrap(), 12288);
+        assert_eq!(parse_size_mib("16g").unwrap(), 16384);
+        assert_eq!(parse_size_mib("1.5G").unwrap(), 1536);
+        assert_eq!(parse_size_mib("1.5gib").unwrap(), 1536);
+        assert_eq!(parse_size_mib("2048K").unwrap(), 2);
+        assert_eq!(parse_size_mib("1T").unwrap(), 1024 * 1024);
+        assert_eq!(parse_size_mib("  12G  ").unwrap(), 12288);
+    }
+
+    #[test]
+    fn rejects_invalid_sizes() {
+        assert!(parse_size_mib("").is_err());
+        assert!(parse_size_mib("   ").is_err());
+        assert!(parse_size_mib("-1G").is_err());
+        assert!(parse_size_mib("-5").is_err());
+        assert!(parse_size_mib("12GX").is_err());
+        assert!(parse_size_mib("abc").is_err());
+        assert!(parse_size_mib("G").is_err());
+        assert!(parse_size_mib("1.5").is_err());
+    }
 }

@@ -1,8 +1,8 @@
 //! xtask — build orchestration, golden-harness + benchmark runners (PLAN.md §8).
 //!
 //! Usage:
-//!   cargo xtask bench [--out DIR] [--label LABEL] [--engine] [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv nvfp4|bf16] [--warmups N] [--runs N]
-//!   cargo xtask golden [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv nvfp4|bf16]
+//!   cargo xtask bench [--out DIR] [--label LABEL] [--engine] [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv-cache nvfp4|bf16] [--warmups N] [--runs N]
+//!   cargo xtask golden [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv-cache nvfp4|bf16]
 
 mod bench;
 mod golden;
@@ -42,7 +42,7 @@ fn parse_kv_mode(v: &str) -> Result<KvMode, String> {
     match v {
         "nvfp4" => Ok(KvMode::Nvfp4),
         "bf16" => Ok(KvMode::Bf16),
-        other => Err(format!("invalid --kv '{other}' (expected nvfp4|bf16)")),
+        other => Err(format!("invalid --kv-cache '{other}' (expected nvfp4|bf16)")),
     }
 }
 
@@ -110,7 +110,7 @@ fn bench_cmd(args: &[String]) -> ExitCode {
                 tok_dir = PathBuf::from(v);
                 i += 2;
             }
-            ("--kv", Some(v)) => match parse_kv_mode(v) {
+            ("--kv-cache", Some(v)) => match parse_kv_mode(v) {
                 Ok(m) => {
                     kv_mode = m;
                     i += 2;
@@ -199,7 +199,7 @@ fn golden_cmd(args: &[String]) -> ExitCode {
                 tok_dir = PathBuf::from(v);
                 i += 2;
             }
-            ("--kv", Some(v)) => match parse_kv_mode(v) {
+            ("--kv-cache", Some(v)) => match parse_kv_mode(v) {
                 Ok(m) => {
                     kv_mode = m;
                     i += 2;
@@ -238,9 +238,9 @@ fn usage() {
         "xtask — build orchestration, golden-harness + benchmark runners (PLAN.md §8)
 
 Commands:
-  bench [--out DIR] [--label LABEL] [--engine] [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv nvfp4|bf16] [--warmups N] [--runs N]
+  bench [--out DIR] [--label LABEL] [--engine] [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv-cache nvfp4|bf16] [--warmups N] [--runs N]
       Write one benchmark log entry into DIR (default: <repo root>/docs/benchmarks).
-  golden [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv nvfp4|bf16]
+  golden [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv-cache nvfp4|bf16]
       Grade the phonon engine against the frozen golden trace (docs/TESTING.md)."
     );
 }

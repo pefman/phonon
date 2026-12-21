@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use phonon_engine::engine::{Engine, EngineOpts, GenerateOpts};
 use phonon_engine::hooks::HookBus;
 use phonon_engine::loader::KvMode;
-use phonon_engine::tiering::{NgramModeOpt, TierOpts};
+use phonon_engine::tiering::{parse_size_mib, NgramModeOpt, TierOpts};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -99,43 +99,42 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                 }
                 i += 2;
             }
-            "--kv" => {
-                let val = args.get(i + 1).ok_or("--kv requires nvfp4 or bf16")?;
+            "--kv-cache" => {
+                let val = args.get(i + 1).ok_or("--kv-cache requires nvfp4 or bf16")?;
                 kv_mode = match val.as_str() {
                     "nvfp4" => KvMode::Nvfp4,
                     "bf16" => KvMode::Bf16,
-                    other => return Err(format!("invalid --kv mode: {other} (expected nvfp4|bf16)")),
+                    other => return Err(format!("invalid --kv-cache mode: {other} (expected nvfp4|bf16)")),
                 };
                 i += 2;
             }
-            "--vram-reserve-mib" => {
-                let val = args.get(i + 1).ok_or("--vram-reserve-mib requires MiB integer")?;
-                tier.vram_reserve_mib = val
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --vram-reserve-mib: {val}"))?;
+            "--vram-reserve" => {
+                let val = args.get(i + 1).ok_or("--vram-reserve requires a size (e.g. 1G, 512M)")?;
+                tier.vram_reserve_mib = parse_size_mib(val)
+                    .map_err(|e| format!("invalid --vram-reserve '{val}': {e}"))?;
                 i += 2;
             }
-            "--max-vram-mib" => {
-                let val = args.get(i + 1).ok_or("--max-vram-mib requires MiB integer")?;
+            "--max-vram" => {
+                let val = args.get(i + 1).ok_or("--max-vram requires a size (e.g. 12G)")?;
                 tier.max_vram_mib = Some(
-                    val.parse::<usize>()
-                        .map_err(|_| format!("invalid --max-vram-mib: {val}"))?,
+                    parse_size_mib(val)
+                        .map_err(|e| format!("invalid --max-vram '{val}': {e}"))?,
                 );
                 i += 2;
             }
-            "--ram-reserve-mib" => {
-                let val = args.get(i + 1).ok_or("--ram-reserve-mib requires MiB integer")?;
+            "--ram-reserve" => {
+                let val = args.get(i + 1).ok_or("--ram-reserve requires a size (e.g. 2G)")?;
                 tier.ram_reserve_mib = Some(
-                    val.parse::<usize>()
-                        .map_err(|_| format!("invalid --ram-reserve-mib: {val}"))?,
+                    parse_size_mib(val)
+                        .map_err(|e| format!("invalid --ram-reserve '{val}': {e}"))?,
                 );
                 i += 2;
             }
-            "--max-ram-mib" => {
-                let val = args.get(i + 1).ok_or("--max-ram-mib requires MiB integer")?;
+            "--max-ram" => {
+                let val = args.get(i + 1).ok_or("--max-ram requires a size (e.g. 16G)")?;
                 tier.max_ram_mib = Some(
-                    val.parse::<usize>()
-                        .map_err(|_| format!("invalid --max-ram-mib: {val}"))?,
+                    parse_size_mib(val)
+                        .map_err(|e| format!("invalid --max-ram '{val}': {e}"))?,
                 );
                 i += 2;
             }
@@ -155,16 +154,15 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                 );
                 i += 2;
             }
-            "--ngram" => {
-                let val = args.get(i + 1).ok_or("--ngram requires auto|ram|ssd")?;
+            "--ngram-location" => {
+                let val = args.get(i + 1).ok_or("--ngram-location requires auto|ram|ssd")?;
                 tier.ngram_mode = NgramModeOpt::parse(val).map_err(|e| e.to_string())?;
                 i += 2;
             }
-            "--ngram-cache-mib" => {
-                let val = args.get(i + 1).ok_or("--ngram-cache-mib requires MiB integer")?;
-                tier.ngram_cache_mib = val
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --ngram-cache-mib: {val}"))?;
+            "--ngram-cache" => {
+                let val = args.get(i + 1).ok_or("--ngram-cache requires a size (e.g. 64M)")?;
+                tier.ngram_cache_mib = parse_size_mib(val)
+                    .map_err(|e| format!("invalid --ngram-cache '{val}': {e}"))?;
                 i += 2;
             }
             "--expert-profile" => {
@@ -172,8 +170,8 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                 tier.expert_profile = Some(PathBuf::from(val));
                 i += 2;
             }
-            "--dump-expert-profile" => {
-                let val = args.get(i + 1).ok_or("--dump-expert-profile requires a path")?;
+            "--save-expert-profile" => {
+                let val = args.get(i + 1).ok_or("--save-expert-profile requires a path")?;
                 tier.dump_expert_profile = Some(PathBuf::from(val));
                 i += 2;
             }
@@ -226,17 +224,17 @@ Flags:
   --tokenizer <DIR>              Tokenizer dir (default: {DEFAULT_TOKENIZER})
   --max-tokens <N>               Maximum generated tokens per turn (default: 64)
   --context <TOKENS>             Context / KV cache length in tokens (default: 8192; 131072 for 128K)
-  --kv <nvfp4|bf16>              QSA KV-cache representation (default: nvfp4)
-  --vram-reserve-mib <N>         Free VRAM headroom kept untouched (default: 1024; env PHONON_VRAM_RESERVE_MIB)
-  --max-vram-mib <N>             Cap total VRAM budget (env PHONON_MAX_VRAM_MIB)
-  --ram-reserve-mib <N>          Host RAM headroom kept for OS (env PHONON_RAM_RESERVE_MIB)
-  --max-ram-mib <N>              Cap total host RAM budget (env PHONON_MAX_RAM_MIB)
+  --kv-cache <nvfp4|bf16>        QSA KV-cache representation (default: nvfp4)
+  --vram-reserve <SIZE>          Free VRAM headroom kept untouched, e.g. 1G, 512M (default: 1G; env PHONON_VRAM_RESERVE)
+  --max-vram <SIZE>              Cap total VRAM budget, e.g. 12G (env PHONON_MAX_VRAM)
+  --ram-reserve <SIZE>           Host RAM headroom kept for OS, e.g. 2G (env PHONON_RAM_RESERVE)
+  --max-ram <SIZE>               Cap total host RAM budget, e.g. 16G (env PHONON_MAX_RAM)
   --vram-experts <N>             Explicit expert count in VRAM (env PHONON_VRAM_EXPERTS)
   --ram-experts <N>              Explicit expert count in pinned RAM (env PHONON_RAM_EXPERTS)
-  --ngram <auto|ram|ssd>         N-gram table placement mode (default: auto; env PHONON_NGRAM_MODE)
-  --ngram-cache-mib <N>          LRU row cache size in SSD mode (default: 64; env PHONON_NGRAM_CACHE_MIB)
+  --ngram-location <auto|ram|ssd> N-gram table placement (default: auto; env PHONON_NGRAM_LOCATION)
+  --ngram-cache <SIZE>           LRU row cache size in SSD mode, e.g. 64M (default: 64M; env PHONON_NGRAM_CACHE)
   --expert-profile <PATH>        Static JSON expert frequency profile (env PHONON_EXPERT_PROFILE)
-  --dump-expert-profile <PATH>   Write observed routing counts to JSON after run
+  --save-expert-profile <PATH>   Write observed routing counts to JSON after run
   --calibrate                    Run short startup prefill pass (~1-2 s) to rank hot experts (env PHONON_CALIBRATE)
   -h, --help                     Show this help
   -V, --version                  Show version",
@@ -419,17 +417,17 @@ mod tests {
                 "--tokenizer", "/tmp/tok",
                 "--max-tokens", "16",
                 "--context", "131072",
-                "--kv", "bf16",
-                "--vram-reserve-mib", "1536",
-                "--max-vram-mib", "12288",
-                "--ram-reserve-mib", "3072",
-                "--max-ram-mib", "16384",
+                "--kv-cache", "bf16",
+                "--vram-reserve", "1.5G",
+                "--max-vram", "12G",
+                "--ram-reserve", "3G",
+                "--max-ram", "16G",
                 "--vram-experts", "2048",
                 "--ram-experts", "4096",
-                "--ngram", "ssd",
-                "--ngram-cache-mib", "128",
+                "--ngram-location", "ssd",
+                "--ngram-cache", "128M",
                 "--expert-profile", "/tmp/prof.json",
-                "--dump-expert-profile", "/tmp/out.json",
+                "--save-expert-profile", "/tmp/out.json",
                 "--calibrate",
                 "run", "hello world",
             ]),
@@ -455,8 +453,13 @@ mod tests {
         assert!(b.tier.calibrate);
 
         assert!(parse_args_with_base_tier(&s(&["--bogus"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--kv", "int4"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--ngram", "tape"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--kv-cache", "int4"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--ngram-location", "tape"]), TierOpts::default()).is_err());
+        // Old flag names must be rejected (no aliases).
+        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--kv", "nvfp4"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--max-vram-mib", "12288"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--ngram", "ssd"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--dump-expert-profile", "/tmp/x"]), TierOpts::default()).is_err());
         assert!(parse_args_with_base_tier(&s(&["--max-tokens", "0"]), TierOpts::default()).is_err());
         assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--context", "0"]), TierOpts::default()).is_err());
         assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--max-seq-len", "8192"]), TierOpts::default()).is_err());

@@ -55,6 +55,7 @@ async fn live_server_health_models_json_and_sse() {
     .await;
     assert!(r_health.starts_with("HTTP/1.1 200 OK"), "health failed: {r_health}");
     assert!(r_health.contains("\"status\":\"ok\""));
+    assert!(r_health.contains("\"context\":8192"));
     println!("GET /health -> OK");
 
     // 2. GET /v1/models

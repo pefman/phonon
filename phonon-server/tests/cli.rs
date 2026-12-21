@@ -46,4 +46,17 @@ fn server_cli_requires_model() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("--model"));
     assert!(stdout.contains("--context"));
+    assert!(stdout.contains("--served-name"));
+    assert!(stdout.contains("--kv-cache"));
+
+    // Removed --model-id and --kv flags must be rejected.
+    for old in ["--model-id", "--kv"] {
+        let out = Command::new(bin())
+            .args(["--model", "/nonexistent/model.phonon", old, "x"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(old), "stderr: {err}");
+    }
 }
