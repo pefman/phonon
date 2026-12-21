@@ -4,3 +4,7 @@ version = "0.0.0"
 edition = "2024"
 description = "Build orchestration, golden-harness and benchmark runners (PLAN.md §8)"
 license = "MIT"
+
+[dependencies]
+phonon-engine = { path = "../phonon-engine" }
+serde_json = "1"
