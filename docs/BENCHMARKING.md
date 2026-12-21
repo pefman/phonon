@@ -78,6 +78,48 @@ Offline tests (no GPU required): `scripts/test-bench.sh`.
 
 The legacy in-process runner (`cargo run --release -p xtask -- bench --engine ...`) remains available for direct engine-only golden runs.
 
+## Settings sweep (~2 minutes per combination)
+
+`scripts/sweep.py` finds the best server settings for a card. It runs every combination of the settings you list, starting `phonon serve` once per combination, runs a quick workload subset, and ends with one ranked table and a suggested best setting. It reuses the measurement code from `scripts/bench.py`.
+
+Every axis takes comma-separated values; the sweep runs all combinations:
+
+| Option | Axis |
+|---|---|
+| `--model a.phonon,b.phonon` | Model pack, to compare packs |
+| `--context 16k,64k,128k` | Context length (`k` = 1,024 tokens) |
+| `--max-running 1,2,4` | Concurrent sequence slots; the chat workload runs at the same concurrency (c = max-running) |
+| `--serve-flag 'NAME=v1,v2'` | Any `phonon serve` flag, passed as `--NAME <value>` (repeatable), so new flags can be swept without changing the script |
+| `--axis NAME=v1,v2` | Generic form of all of the above (built-in name or serve flag) |
+| `--env-axis KEY=v1,v2` | A server environment variable, such as `PHONON_MAX_VRAM` |
+
+Per combination, quick mode records decode `tg128`, `tg128@d8192` (when the context holds it), `chat-1k/256` with TTFT p50 and output tok/s (aggregate at c > 1), `pp2048`, peak VRAM, VRAM-resident experts and load time. Combinations the engine refuses because they don't fit in VRAM are recorded as "doesn't fit" and skipped. The ranking uses decode `tg128`, or aggregate chat throughput when `--max-running` varies; change it with `--rank-by {tg128,d8192,agg,ttft,pp2048}`. Quick-mode numbers are for comparing settings, not for the speed history.
+
+```bash
+# Print the plan and an estimated time, without running anything
+python3 scripts/sweep.py --model <pack.phonon> --context 16k,64k,128k --max-running 1,2,4 --dry-run
+
+# Context sweep on one pack (log it like any benchmark)
+scripts/logrun.sh "sweep context" python3 scripts/sweep.py \
+  --model <pack.phonon> --context 16k,64k,128k --name context
+
+# Concurrency: max-running 1,2,4 paired with c=1,2,4
+python3 scripts/sweep.py --model <pack.phonon> --max-running 1,2,4 --name batching
+
+# Compare two packs
+python3 scripts/sweep.py --model <old.phonon>,<new.phonon> --name packs
+
+# Sweep any serve flag
+python3 scripts/sweep.py --model <pack.phonon> --serve-flag 'dflash-block=4,5,6,7,8' --serve-flag 'dflash=on,off'
+
+# Full standard suite per combination (~7 minutes each); each run's report is kept next to the sweep
+python3 scripts/sweep.py --model <pack.phonon> --context 16k,64k --full --name context-full
+```
+
+Results go to `docs/benchmarks/sweeps/<date>-<name>.md` and `.json`. Use `--bin` for a binary other than `target/release/phonon`, `--tokenizer` when `tokenizer.json` is not next to the pack, and `--extra-env KEY=VAL` for a fixed environment variable. `scripts/bench.py --serve-arg` passes extra arguments to the server the same way.
+
+Offline tests (no GPU required): `scripts/test-sweep.sh`.
+
 ## Rules for the speed history
 
 - Files in `docs/benchmarks/` are append-only; a new version gets a new file.

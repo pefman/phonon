@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "name": "v1-context-validation",
+  "date": "2026-12-21",
+  "full": false,
+  "kv_cache": "nvfp4",
+  "seed": 42,
+  "rank_by": "tg128",
+  "axes": [
+    [
+      "model",
+      [
+        "qwen4-35b-a3b-nvfp4.phonon"
+      ]
+    ],
+    [
+      "context",
+      [
+        "16384",
+        "65536"
+      ]
+    ],
+    [
+      "max-running",
+      [
+        "1"
+      ]
+    ]
+  ],
+  "hardware": {
+    "recorded_utc": "2026-12-21 22:00 UTC",
+    "gpu": "NVIDIA GeForce RTX 5080",
+    "vram_mib": 16303,
+    "driver": "620.85.02",
+    "cuda": "13.5",
+    "pcie_max": "Gen5 x16",
+    "cpu": "Intel(R) Core(TM) i7-14700K",
+    "cpu_threads": 28,
+    "ram_gib": 62.5,
+    "ram_type": "DDR4 (3200 MT/s)"
+  },
+  "wall_time_s": 160.15,
+  "results": [
+    {
+      "label": "context=16k",
+      "combo": {
+        "model": "qwen4-35b-a3b-nvfp4.phonon",
+        "context": "16384",
+        "max-running": "1"
+      },
+      "result": {
+        "status": "ok",
+        "load_s": 14.25,
+        "tg128_tok_s": 70.027,
+        "tg128_d8192_tok_s": 68.557,
+        "pp2048_tok_s": 2700.196,
+        "chat_ttft_p50_ms": 540.159,
+        "chat_decode_tok_s": 69.724,
+        "chat_agg_tok_s": 60.861,
+        "chat_concurrency": 1,
+        "vram_peak_mib": 14829,
+        "vram_baseline_mib": 1120,
+        "vram_experts": 4228,
+        "experts_total": 10240
+      }
+    },
+    {
+      "label": "context=64k",
+      "combo": {
+        "model": "qwen4-35b-a3b-nvfp4.phonon",
+        "context": "65536",
+        "max-running": "1"
+      },
+      "result": {
+        "status": "ok",
+        "load_s": 8.23,
+        "tg128_tok_s": 61.522,
+        "tg128_d8192_tok_s": 64.611,
+        "pp2048_tok_s": 2697.868,
+        "chat_ttft_p50_ms": 550.194,
+        "chat_decode_tok_s": 69.447,
+        "chat_agg_tok_s": 60.975,
+        "chat_concurrency": 1,
+        "vram_peak_mib": 14843,
+        "vram_baseline_mib": 1120,
+        "vram_experts": 4077,
+        "experts_total": 10240
+      }
+    }
+  ],
+  "best": {
+    "label": "context=16k",
+    "value": 70.027,
+    "command": "phonon serve --model qwen4-35b-a3b-nvfp4.phonon --tokenizer <tokenizer-dir> --context 16384 --kv-cache nvfp4"
+  }
+}

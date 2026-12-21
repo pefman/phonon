@@ -164,6 +164,7 @@ def build_server_cmd(
     mtp: str = "off",
     mtp_draft: int = 1,
     max_running: int = 1,
+    serve_args: list[str] | None = None,
 ) -> list[str]:
     cmd = [str(server_bin)]
     if style == "unified":
@@ -182,6 +183,8 @@ def build_server_cmd(
         cmd += ["--mtp", "on", "--mtp-draft", str(mtp_draft)]
     if max_running > 1:
         cmd += ["--max-running", str(max_running)]
+    if serve_args:
+        cmd += list(serve_args)
     return cmd
 
 
@@ -830,6 +833,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=0, help="Local HTTP port (0 = auto ephemeral)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--extra-env", action="append", default=[], help="Extra KEY=VAL env var for the server")
+    p.add_argument("--serve-arg", action="append", default=[], help="Extra argument passed to the server as-is (repeatable, e.g. --serve-arg=--flag --serve-arg=value)")
     p.add_argument("--dry-run", action="store_true", help="Validate CLI detection and print plan without running")
     args = p.parse_args(argv)
 
@@ -842,7 +846,7 @@ def main(argv: list[str] | None = None) -> int:
     port = args.port or find_free_port()
 
     style, server_bin, cli_bin = detect_cli_style(bin_path, srv_arg)
-    server_cmd = build_server_cmd(style, server_bin, model_path, tok_path, port, context, args.kv_cache, args.mtp, args.mtp_draft, args.max_running)
+    server_cmd = build_server_cmd(style, server_bin, model_path, tok_path, port, context, args.kv_cache, args.mtp, args.mtp_draft, args.max_running, args.serve_arg)
 
     if args.dry_run:
         plan = {
