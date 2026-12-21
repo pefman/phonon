@@ -3,7 +3,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/pefman/phonon/actions/workflows/ci.yml"><img src="https://github.com/pefman/phonon/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   &nbsp;
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1f6feb" alt="MIT license"></a>
   &nbsp;
