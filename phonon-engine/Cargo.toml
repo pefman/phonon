@@ -2,7 +2,7 @@
 name = "phonon-engine"
 version = "0.2.0"
 edition = "2024"
-description = "Phonon v0.2.0 inference engine for Qwen4-35B-A3B-NVFP4 on PP1"
+description = "Phonon inference engine for Qwen4-35B-A3B-NVFP4 on Phonon format v1"
 license = "MIT"
 
 [dependencies]

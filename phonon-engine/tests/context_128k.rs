@@ -55,7 +55,7 @@ fn kv_cache_128k_full_span_split_kv_decode() {
 #[test]
 #[ignore = "runs 128K-context KV allocation, chunked prefill, and decode on real pack (RTX 5080)"]
 fn context_128k_nvfp4_prefill_and_decode_without_oom() {
-    let pack = Path::new("./models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1");
+    let pack = Path::new("./models/packs/qwen4-35b-a3b-nvfp4.phonon");
     let max_seq_len = 131_072usize;
     let prompt_len: usize = std::env::var("PHONON_128K_PROMPT_LEN")
         .ok()

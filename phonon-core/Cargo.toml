@@ -2,7 +2,7 @@
 name = "phonon-core"
 version = "0.0.0"
 edition = "2024"
-description = "PP1 pack format core: header types, codec registry, dual hash, pack writer"
+description = "Phonon format v1 pack core: header types, codec registry, dual hash, pack writer"
 license = "MIT"
 
 [dependencies]

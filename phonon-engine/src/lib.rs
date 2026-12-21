@@ -1,4 +1,4 @@
-//! phonon-engine — Qwen4-35B-A3B-NVFP4 inference engine over PP1 packs.
+//! phonon-engine — Qwen4-35B-A3B-NVFP4 inference engine over Phonon format v1 packs.
 
 pub mod registry;
 pub mod dense;

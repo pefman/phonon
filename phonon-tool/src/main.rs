@@ -1,4 +1,4 @@
-//! `ph` — PhononPack CLI: convert / inspect / verify.
+//! `ph` — Phonon pack format v1 CLI: convert / inspect / verify.
 //!
 //! Hand-rolled arg parsing (no clap — zero-dep lean, consistent with the
 //! phase-0 launcher choice; owner-veto-able). Exit codes: 0 ok, 1 error
@@ -14,7 +14,7 @@ use phonon_core::header::Header;
 use phonon_core::{codec_name, PhError, TensorRecord};
 use phonon_mmap::Pack;
 
-const USAGE: &str = "usage: ph convert <source-dir> <out.pp1> [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       ph inspect <pack.pp1> [--json]\n       ph verify <pack.pp1> [--sample N]";
+const USAGE: &str = "usage: ph convert <source-dir> <out.phonon> [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       ph inspect <pack.phonon> [--json]\n       ph verify <pack.phonon> [--sample N]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -100,7 +100,7 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
     }
     if f.positional.len() != 2 {
         return Err(PhError::Config(format!(
-            "convert takes <source-dir> <out.pp1>\n{USAGE}"
+            "convert takes <source-dir> <out.phonon>\n{USAGE}"
         )));
     }
     let src = Path::new(&f.positional[0]);
@@ -157,7 +157,7 @@ fn inspect(args: &[String]) -> phonon_core::Result<()> {
     }
     if f.positional.len() != 1 {
         return Err(PhError::Config(format!(
-            "inspect takes <pack.pp1>\n{USAGE}"
+            "inspect takes <pack.phonon>\n{USAGE}"
         )));
     }
     let pack = Pack::open(Path::new(&f.positional[0]))?;
@@ -217,7 +217,7 @@ fn verify(args: &[String]) -> phonon_core::Result<()> {
     }
     if f.positional.len() != 1 {
         return Err(PhError::Config(format!(
-            "verify takes <pack.pp1>\n{USAGE}"
+            "verify takes <pack.phonon>\n{USAGE}"
         )));
     }
     let pack = Pack::open(Path::new(&f.positional[0]))?;

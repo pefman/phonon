@@ -1,7 +1,7 @@
 //! Benchmark runner — phase-0 stub and real `--engine` mode (PLAN.md §6, docs/TESTING.md §5).
 //!
 //! Without `--engine`, writes the phase-0 stub entry (runtime metrics N/A).
-//! With `--engine`, loads the PP1 pack onto the RTX 5080, runs 3 warmups + 5 timed
+//! With `--engine`, loads the Phonon format v1 pack onto the RTX 5080, runs 3 warmups + 5 timed
 //! passes over the 3 frozen golden prompts (median of 5), records all 8 §6 metrics,
 //! labels the entry `baseline` (for v0.2.0), and appends the observed golden gate
 //! margins (margin-recording rule, docs/TESTING.md §5).
@@ -337,7 +337,7 @@ pub fn write_engine_entry(
 
     let pack_bytes = fs::metadata(pack_path).map(|m| m.len()).unwrap_or(0);
     let pack_gib = (pack_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-    let expert_gib = 18.1f64; // warm expert section in canonical v0.1.0 PP1 pack
+    let expert_gib = 18.1f64; // warm expert section in canonical Phonon format v1 pack
     let expert_pct = if pack_gib > 0.0 {
         (expert_gib / pack_gib) * 100.0
     } else {

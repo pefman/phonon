@@ -7,24 +7,31 @@
   &nbsp;
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1f6feb" alt="MIT license"></a>
   &nbsp;
-  <a href="docs/spec/pp1.md"><img src="https://img.shields.io/badge/format-PhononPack%20PP1-0b3d91" alt="PhononPack PP1"></a>
+  <a href="docs/spec/phonon-format-v1.md"><img src="https://img.shields.io/badge/format-Phonon%20v1-0b3d91" alt="Phonon format v1"></a>
 </p>
 
 # phonon
 
-A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-written CUDA on the hot path and its own open weight format, [PhononPack (PP1)](docs/spec/pp1.md).
+A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-written CUDA on the hot path and its own open weight format, [Phonon format v1](docs/spec/phonon-format-v1.md) (`.phonon`).
 
-**Pre-alpha.** [v0.1.0](docs/benchmarks/v0.1.0-ca0c9b1.md) is a verified pack on disk. `ph` converts, inspects, and verifies it. The first tokens are v0.2.0. There is no chat server yet, and no speed number to quote.
+**Pre-alpha (v0.5.0).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single RTX 5080 (16 GB VRAM) with GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
 
 ## What you can run
 
 Linux. Rust. The converter is host-only. GPU tests need CUDA and an sm_120 card (RTX 50-series).
 
 ```bash
-cargo build -p phonon-tool --release
-./target/release/ph convert <source-dir> out.pp1
-./target/release/ph inspect out.pp1
-./target/release/ph verify out.pp1 --sample 8
+cargo build --release
+
+# Convert, inspect, and verify a Phonon format v1 pack (.phonon)
+./target/release/ph convert <source-dir> qwen4-35b-a3b-nvfp4.phonon
+./target/release/ph inspect qwen4-35b-a3b-nvfp4.phonon
+./target/release/ph verify qwen4-35b-a3b-nvfp4.phonon --sample 8
+
+# Run one-shot generation, interactive REPL, or OpenAI-compatible server (--model is required)
+./target/release/phonon --model models/packs/qwen4-35b-a3b-nvfp4.phonon run "Explain what a phonon is."
+./target/release/phonon --model models/packs/qwen4-35b-a3b-nvfp4.phonon --max-tokens 256
+./target/release/phonon-server --model models/packs/qwen4-35b-a3b-nvfp4.phonon --port 8080
 ```
 
 The v1 checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (Apache 2.0). Weights are not in this repository. A full conversion of that checkpoint finished in 89 s and wrote a 42.83 GiB pack (`docs/benchmarks/v0.1.0-ca0c9b1.md`). Two runs were byte-identical.
@@ -34,7 +41,7 @@ The v1 checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidi
 - **MoE models only.** Dense kernels stay (attention, embeddings, the router, shared experts). Dense models are not a target.
 - **Blackwell first.** Hot-path kernels are hand-written CUDA for sm_120. cuBLAS is a correctness reference, never the hot path.
 - **Measured speed.** Each version appends a benchmark log under [docs/benchmarks/](docs/benchmarks/). Each optimization ships with the delta it actually measured. Nothing is fast until that file says so.
-- **One open format at runtime.** The engine reads PhononPack only. Safetensors is an import source. There is no GGUF runtime in v1. The spec is [docs/spec/pp1.md](docs/spec/pp1.md) (CC-BY-4.0): sectioned, dual-hash (BLAKE3 and SHA-256), expert-aware.
+- **One open format at runtime.** The engine reads `.phonon` packs (Phonon format v1; legacy `.pp1` accepted with a deprecation warning) only. Safetensors is an import source. There is no GGUF runtime in v1. The spec is [docs/spec/phonon-format-v1.md](docs/spec/phonon-format-v1.md) (CC-BY-4.0): sectioned, dual-hash (BLAKE3 and SHA-256), expert-aware.
 
 Text only, one GPU, Linux only. A version ships when its exit gate passes. There is no calendar. The full record is [PLAN.md](PLAN.md).
 
@@ -49,7 +56,7 @@ Text only, one GPU, Linux only. A version ships when its exit gate passes. There
 | Under 12 GB VRAM | Out of scope. A smaller pack is a later, demand-driven option. |
 | 12 GB VRAM, 16 GB RAM | Support floor. It runs, slower. |
 | 16 GB VRAM, 32 GB RAM | The mainstream case (RTX 5070 Ti / 5080 class). |
-| 16 GB VRAM, 64 GB RAM | Experts and the n-gram table fit in host RAM. This is the dev and test machine (RTX 5080). |
+| 16 GB VRAM, 64 GB RAM | Experts and the n-gram table fit in host RAM. This is the dev and test machine (RTX 5080, i7-14700K, 62 GiB RAM). |
 
 ## Roadmap
 
@@ -64,11 +71,13 @@ Text only, one GPU, Linux only. A version ships when its exit gate passes. There
 
 Speeds are the median of 5 timed runs (after 3 warmups) on the fixed prompt set, per [docs/TESTING.md](docs/TESTING.md) §5. TTFT is the mean across the 3 prompts. Rows are append-only. In the v0.3.0 benchmark, the §6 mid-chat and long-context results are **reduced size (approved by Peter 2026-12-21)**: mid-chat ran at 293 prompt tokens instead of ~2K and long-context at 620 instead of ~8K (commit 1f2dc99), because GDN/QSA attention still runs single-threaded on the CPU and the full-size prompts were impractically slow. The full ~2K / ~8K prompts returned in v0.5.0 once GDN/QSA attention moved to the GPU. The reduced-size v0.3.0/v0.4.0 mid-chat and long-context rows are not comparable to the full-size v0.5.0+ §6 results. The table numbers above (3 golden prompts) are unaffected.
 
+**Hardware note:** The dev box (`dev-machine`: RTX 5080 16 GB, i7-14700K, 62 GiB RAM) uses standard DDR4 host RAM. Load times (`cudaMallocHost` pinning and packing of ~8.7 GiB of experts) and RAM-tier throughput numbers in the table above are therefore likely pessimistic compared to dual-channel systems.
+
 Later, and only if someone needs them: speculative decoding, a slim pack, the vision tower, multi-GPU.
 
 ## License
 
-Engine and tooling are [MIT](LICENSE). Docs and the PP1 spec are [CC-BY-4.0](docs/spec/LICENSE).
+Engine and tooling are [MIT](LICENSE). Docs and the Phonon format v1 spec are [CC-BY-4.0](docs/spec/LICENSE).
 
 ---
 

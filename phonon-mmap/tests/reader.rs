@@ -69,7 +69,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn tmp_path(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    std::env::temp_dir().join(format!("ph-reader-{}-{}-{}.pp1", std::process::id(), tag, n))
+    std::env::temp_dir().join(format!("ph-reader-{}-{}-{}.phonon", std::process::id(), tag, n))
 }
 
 fn build_pack(path: &PathBuf) -> (Vec<u8>, Vec<u8>) {

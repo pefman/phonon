@@ -1,4 +1,4 @@
-//! Dual hashing: BLAKE3 + SHA-256 over the same bytes (PLAN.md §2 — PP1
+//! Dual hashing: BLAKE3 + SHA-256 over the same bytes (PLAN.md §2 — Phonon format v1
 //! dual hash). Every section and the pack_id carry both.
 
 use sha2::Digest as _;

@@ -1,6 +1,6 @@
-//! PP1 pack format core: header types, codec registry, dual hash, pack writer.
+//! Phonon format v1 pack core: header types, codec registry, dual hash, pack writer.
 //!
-//! Physical layout (format 1, frozen in docs/spec/pp1.md):
+//! Physical layout (format 1, frozen in docs/spec/phonon-format-v1.md):
 //! 22-byte preheader → JSON header (zero-padded to 4096) → 2 MiB-aligned sections.
 
 pub mod codec;
@@ -23,7 +23,7 @@ pub fn align_up(x: usize, a: usize) -> usize {
 /// Pack file magic, bytes 0..10. Owner-approved name "PHONONPKG1" is 10 bytes,
 /// so the preheader is 22 bytes (magic ‖ version ‖ header_len ‖ flags), not 20.
 pub const MAGIC: [u8; 10] = *b"PHONONPKG1";
-/// PP1 format version this crate writes. Readers accept N and N−1.
+/// Phonon pack format version this crate writes. Readers accept N and N−1.
 pub const FORMAT_VERSION: u32 = 1;
 /// JSON header is zero-padded to a multiple of this many bytes.
 pub const HEADER_ALIGN: usize = 4096;

@@ -2,7 +2,7 @@
 name = "phonon-mmap"
 version = "0.0.0"
 edition = "2024"
-description = "Zero-copy PP1 pack reader (mmap) with dual-hash verify"
+description = "Zero-copy Phonon format v1 pack reader (mmap) with dual-hash verify"
 license = "MIT"
 
 [dependencies]

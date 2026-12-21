@@ -1,7 +1,7 @@
-# PhononPack (PP1) — format 1
+# Phonon pack format v1
 
 **Status:** format 1 frozen 2026-12-20. This document is normative for the
-PP1 pack format as written by `phonon-core`'s `PackWriter` and read by
+Phonon pack format v1 as written by `phonon-core`'s `PackWriter` and read by
 `phonon-mmap`. Every constant below is pasted from proven, verified pack
 bytes — never retyped from memory. The frozen example (§3) is pinned
 byte-for-byte by `phonon-core/tests/spec.rs`: it must parse as `Header` and
@@ -14,7 +14,8 @@ directory (verbatim legal code). Engine + tooling code is MIT.
 
 ## 1. Physical layout
 
-A `.pp1` file is a sequence of 2 MiB-aligned sections behind a fixed
+A `.phonon` file (legacy extension `.pp1`, accepted with a deprecation
+warning) is a sequence of 2 MiB-aligned sections behind a fixed
 preheader and a zero-padded JSON header. All integers are
 little-endian unsigned.
 

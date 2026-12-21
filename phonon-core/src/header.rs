@@ -1,4 +1,4 @@
-//! PP1 JSON header types. Serialization is canonical by construction:
+//! Phonon format v1 JSON header types. Serialization is canonical by construction:
 //! `BTreeMap` keys sort, struct fields serialize in declaration order, no
 //! timestamps — so the same logical header always yields the same bytes, and
 //! `pack_id` (BLAKE3-128 over the canonical JSON) is deterministic.

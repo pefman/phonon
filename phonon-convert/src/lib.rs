@@ -1,4 +1,4 @@
-//! PP1 importer side: safetensors directory reader, hf_quant_config parser,
+//! Phonon format v1 importer side: safetensors directory reader, hf_quant_config parser,
 //! model map + classification, plan building, slice conversion, and the
 //! synthetic fixture for tests.
 

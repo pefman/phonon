@@ -1,4 +1,4 @@
-//! PP1 codec mirrors — pure `std`, zero runtime deps.
+//! Phonon format v1 codec mirrors — pure `std`, zero runtime deps.
 //!
 //! These are the *reference* mirrors of the pack's on-disk layouts: the
 //! importer tiles with them, the v0.2.0 golden-output tests dequantize with

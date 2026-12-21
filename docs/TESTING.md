@@ -16,7 +16,7 @@ cargo test --workspace --locked
 
 ## 2. Real-pack and GPU test rules (Linux dev machine)
 
-The dev box has 62 GiB RAM, 8 GiB swap, an RTX 5080 (16 GiB VRAM), and `systemd-oomd` enabled on `app.slice` (graphical terminals die at >60% memory PSI for 10s).
+The dev box (`dev-machine`: i7-14700K, 62 GiB RAM, 8 GiB swap, RTX 5080 16 GiB VRAM) uses standard DDR4 host RAM — load times (`cudaMallocHost` pinning/packing of ~8.7 GiB) and RAM-tier throughput numbers measured here are therefore likely pessimistic versus dual-channel systems. `systemd-oomd` is enabled on `app.slice` (graphical terminals die at >60% memory PSI for 10s).
 
 1. **Stop any other GPU server first** (wrapper-first so the supervisor does not respawn it):
    ```bash
@@ -34,7 +34,7 @@ The dev box has 62 GiB RAM, 8 GiB swap, an RTX 5080 (16 GiB VRAM), and `systemd-
 The golden reference is a frozen capture from vLLM (`0.36.0rc1.dev461+gdd32042a1`, RTX 5090, no offload) on `nvidia/Qwen4-35B-A3B-NVFP4`:
 `tests/golden/vllm-0.36.0rc1.dev461-qwen4-nvfp4/` (3 prompts × 64 greedy tokens + prompt-0 hook dumps across calls 0–3).
 
-- **Frozen artifacts:** `tests/golden/` and `docs/spec/pp1.md` are never edited.
+- **Frozen artifacts:** `tests/golden/` and `docs/spec/phonon-format-v1.md` are never edited.
 - **Expert path under test:** W4A4 NVFP4 (`E2M1` + `E4M3` per-16 scales + checkpoint `input_scale`), with NVFP4 KV cache on the 10 QSA layers (`--kv nvfp4` default; `--kv bf16` debug switch).
 
 ### Running the golden suite
@@ -44,7 +44,7 @@ systemd-run --user --scope --slice=background.slice \
   cargo xtask golden --kv nvfp4
 ```
 
-Optional flags: `--trace DIR`, `--engine-pack PATH`, `--tokenizer DIR`, `--kv nvfp4|bf16`.
+Optional flags: `--trace DIR`, `--model PATH`, `--tokenizer DIR`, `--kv nvfp4|bf16`.
 
 ### Active v0.2.0 gate table (approved by owner 2026-12-21)
 

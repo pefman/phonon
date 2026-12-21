@@ -10,15 +10,27 @@ use phonon_engine::tiering::TierOpts;
 use phonon_engine::tokenizer::Tok;
 use phonon_server::{build_router, AppState};
 
-const DEFAULT_PACK: &str = "models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1";
 const DEFAULT_TOKENIZER: &str = "models/source/nvfp4-official/tokenizer-compat";
+
+const USAGE: &str = "phonon-server — OpenAI-compatible HTTP server for Phonon\n\n\
+Usage:\n\
+  phonon-server --model <PATH> [OPTIONS]\n\n\
+Options:\n\
+  --model PATH         Path to .phonon model file (legacy .pp1 accepted) [required]\n\
+  --host ADDR          Bind host (default: 127.0.0.1)\n\
+  --port PORT          Bind port (default: 8080)\n\
+  --tokenizer DIR      Path to tokenizer directory (default: models/source/nvfp4-official/tokenizer-compat)\n\
+  --model-id NAME      Model ID reported by /v1/models (default: qwen4-35b-a3b-nvfp4)\n\
+  --kv nvfp4|bf16      KV cache mode (default: nvfp4)\n\
+  --max-seq-len N      Max sequence / KV length (default: 8192; 131072 for 128K)\n\
+  -h, --help           Show this help";
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
-    let mut pack = PathBuf::from(DEFAULT_PACK);
+    let mut model: Option<PathBuf> = None;
     let mut tokenizer = PathBuf::from(DEFAULT_TOKENIZER);
     let mut model_id = "qwen4-35b-a3b-nvfp4".to_string();
     let mut kv_mode = KvMode::Nvfp4;
@@ -28,43 +40,98 @@ async fn main() -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!(
-                    "phonon-server — OpenAI-compatible HTTP server for Phonon\n\n\
-                     Options:\n\
-                       --host ADDR          Bind host (default: 127.0.0.1)\n\
-                       --port PORT          Bind port (default: 8080)\n\
-                       --pack PATH          Path to .pp1 pack\n\
-                       --tokenizer DIR      Path to tokenizer directory\n\
-                       --model-id NAME      Model ID reported by /v1/models (default: qwen4-35b-a3b-nvfp4)\n\
-                       --kv nvfp4|bf16      KV cache mode (default: nvfp4)\n\
-                       --max-seq-len N      Max sequence / KV length (default: 8192; 131072 for 128K)"
-                );
+                println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
-            "--host" => { host = args.get(i + 1).cloned().unwrap_or(host); i += 2; }
-            "--port" => {
-                port = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(port);
+            "--host" => {
+                match args.get(i + 1) {
+                    Some(v) => host = v.clone(),
+                    None => {
+                        eprintln!("phonon-server: --host requires a value\n\n{USAGE}");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 i += 2;
             }
-            "--pack" => { pack = PathBuf::from(args.get(i + 1).expect("--pack needs value")); i += 2; }
-            "--tokenizer" => { tokenizer = PathBuf::from(args.get(i + 1).expect("--tokenizer needs value")); i += 2; }
-            "--model-id" => { model_id = args.get(i + 1).cloned().unwrap_or(model_id); i += 2; }
+            "--port" => {
+                match args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    Some(p) => port = p,
+                    None => {
+                        eprintln!("phonon-server: --port requires a valid integer\n\n{USAGE}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--model" => {
+                match args.get(i + 1) {
+                    Some(v) => model = Some(PathBuf::from(v)),
+                    None => {
+                        eprintln!("phonon-server: --model requires a path\n\n{USAGE}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--tokenizer" => {
+                match args.get(i + 1) {
+                    Some(v) => tokenizer = PathBuf::from(v),
+                    None => {
+                        eprintln!("phonon-server: --tokenizer requires a directory\n\n{USAGE}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--model-id" => {
+                match args.get(i + 1) {
+                    Some(v) => model_id = v.clone(),
+                    None => {
+                        eprintln!("phonon-server: --model-id requires a value\n\n{USAGE}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             "--kv" => {
                 kv_mode = match args.get(i + 1).map(|s| s.as_str()) {
                     Some("bf16") => KvMode::Bf16,
-                    _ => KvMode::Nvfp4,
+                    Some("nvfp4") => KvMode::Nvfp4,
+                    other => {
+                        eprintln!("phonon-server: invalid --kv value: {other:?} (expected nvfp4|bf16)\n\n{USAGE}");
+                        return ExitCode::FAILURE;
+                    }
                 };
                 i += 2;
             }
             "--max-seq-len" => {
-                max_seq_len = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(max_seq_len);
+                match args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    Some(n) => max_seq_len = n,
+                    None => {
+                        eprintln!("phonon-server: --max-seq-len requires a valid integer\n\n{USAGE}");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 i += 2;
             }
             other => {
-                eprintln!("phonon-server: unknown argument: {other}");
+                eprintln!("phonon-server: unknown argument: {other}\n\n{USAGE}");
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    let model = match model {
+        Some(m) => m,
+        None => {
+            eprintln!("phonon-server: missing required flag: --model <PATH>\n\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if !model.is_file() {
+        eprintln!("phonon-server: model file not found: {}", model.display());
+        return ExitCode::FAILURE;
     }
 
     let tier = match TierOpts::from_env() {
@@ -83,9 +150,9 @@ async fn main() -> ExitCode {
         }
     };
 
-    eprintln!("phonon-server: loading {} (kv={:?}, max_seq_len={})...", pack.display(), kv_mode, max_seq_len);
+    eprintln!("phonon-server: loading {} (kv={:?}, max_seq_len={})...", model.display(), kv_mode, max_seq_len);
     let engine = match Engine::load(
-        &pack,
+        &model,
         Some(&tokenizer),
         EngineOpts {
             kv_mode,

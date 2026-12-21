@@ -62,7 +62,7 @@ fn moe_layer0_tier_invariance_is_bit_identical() {
         eprintln!("skipping tier_parity: built without CUDA");
         return;
     }
-    let pack_path = repo_root().join("models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1");
+    let pack_path = repo_root().join("models/packs/qwen4-35b-a3b-nvfp4.phonon");
     if !pack_path.is_file() {
         eprintln!("skipping tier_parity: pack absent");
         return;

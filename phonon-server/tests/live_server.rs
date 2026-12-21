@@ -23,7 +23,7 @@ async fn http_request(addr: std::net::SocketAddr, req: &str) -> String {
 #[tokio::test]
 #[ignore = "loads real pack on RTX 5080 and exercises HTTP JSON + SSE endpoints"]
 async fn live_server_health_models_json_and_sse() {
-    let pack = Path::new("./models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1");
+    let pack = Path::new("./models/packs/qwen4-35b-a3b-nvfp4.phonon");
     let tok_dir = Path::new("./models/source/nvfp4-official/tokenizer-compat");
 
     let tok = Tok::load(tok_dir).expect("load tok");

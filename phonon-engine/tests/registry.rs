@@ -68,7 +68,7 @@ fn registry_qsa_indexer_semantics() {
 
 #[test]
 fn registry_covers_real_pack() {
-    let pack_path = repo_root().join("models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1");
+    let pack_path = repo_root().join("models/packs/qwen4-35b-a3b-nvfp4.phonon");
     if !pack_path.is_file() {
         eprintln!("skipping registry_covers_real_pack: {} absent", pack_path.display());
         return;

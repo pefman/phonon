@@ -71,7 +71,7 @@ fn tile_work_covers_all_n_and_m_tiles() {
 
 #[test]
 fn real_pack_weight_scales_are_non_negative() {
-    let pack_path = Path::new("../models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1");
+    let pack_path = Path::new("../models/packs/qwen4-35b-a3b-nvfp4.phonon");
     if !pack_path.is_file() {
         return;
     }
@@ -369,7 +369,7 @@ fn moe_layer_grouped_matches_v020_real_pack() {
     if !has_cuda() {
         return;
     }
-    let pack_path = Path::new("../models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1");
+    let pack_path = Path::new("../models/packs/qwen4-35b-a3b-nvfp4.phonon");
     if !pack_path.is_file() {
         return;
     }

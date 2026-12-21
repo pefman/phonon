@@ -22,7 +22,7 @@ fn main() {
     let dense_subset = vec!["model.language_model.embed_tokens.weight".to_string()];
     let plan = build_plan(&st, &qc, Some((0u32, 0u32)), Some(&dense_subset)).unwrap();
 
-    let out = dir.path().join("frozen.pp1");
+    let out = dir.path().join("frozen.phonon");
     convert_plan(&st, &plan, &out).unwrap();
 
     // The spec freezes from verified bytes only.

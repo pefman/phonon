@@ -71,7 +71,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 fn tmp_path(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     std::env::temp_dir().join(format!(
-        "ph-writer-{}-{}-{}.pp1",
+        "ph-writer-{}-{}-{}.phonon",
         std::process::id(),
         tag,
         n

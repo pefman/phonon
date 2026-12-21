@@ -1,4 +1,4 @@
-//! PP1 pack loader and fixed-placement map (PLAN.md §7, design doc §5.2).
+//! Phonon format v1 pack loader and fixed-placement map (PLAN.md §7, design doc §5.2).
 //!
 //! Placement is a constant on the RTX 5080 dev box:
 //! - `dense` (`hot` tier, ~5.65 GiB): targeted for VRAM (resident BF16).
@@ -54,7 +54,7 @@ pub enum Placement {
     Unmapped,
 }
 
-/// Loaded PP1 pack with placement table and fast expert/tensor accessors.
+/// Loaded Phonon format v1 pack with placement table and fast expert/tensor accessors.
 pub struct EngineWeights {
     pack: Pack,
     pack_file: Option<File>,
@@ -70,7 +70,7 @@ pub struct EngineWeights {
 }
 
 impl EngineWeights {
-    /// Open a PP1 pack from `path` and apply the fixed placement policy.
+    /// Open a Phonon format v1 pack from `path` and apply the fixed placement policy.
     pub fn open(path: &Path, opts: &PlacementOpts) -> EngineResult<Self> {
         let pack = Pack::open(path)?;
         let file = File::open(path)?;

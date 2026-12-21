@@ -39,7 +39,7 @@ fn greedy_sampler_and_hook_bus_unit() {
 fn engine_real_pack_smoke() {
     let _guard = REAL_PACK_LOCK.lock().unwrap();
     let root = repo_root();
-    let pack_path = root.join("models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1");
+    let pack_path = root.join("models/packs/qwen4-35b-a3b-nvfp4.phonon");
     let tok_dir = root.join("models/source/nvfp4-official/tokenizer-compat");
     let trace_path = root.join("tests/golden/vllm-0.36.0rc1.dev461-qwen4-nvfp4/trace.json");
     if !pack_path.is_file() || !trace_path.is_file() {

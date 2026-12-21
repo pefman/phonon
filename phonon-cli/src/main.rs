@@ -20,7 +20,7 @@ pub enum Mode {
 #[derive(Debug, Clone)]
 pub struct CliArgs {
     pub mode: Mode,
-    pub pack: PathBuf,
+    pub model: PathBuf,
     pub tokenizer: PathBuf,
     pub max_tokens: usize,
     pub max_seq_len: usize,
@@ -28,8 +28,8 @@ pub struct CliArgs {
     pub tier: TierOpts,
 }
 
-const DEFAULT_PACK: &str = "models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1";
 const DEFAULT_TOKENIZER: &str = "models/source/nvfp4-official/tokenizer-compat";
+const USAGE_SHORT: &str = "Usage:\n  phonon --model <PATH> [FLAGS]                    Start line-based raw-prompt REPL\n  phonon --model <PATH> [FLAGS] run <prompt>       Run one-shot greedy generation";
 
 pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let tier = TierOpts::from_env().map_err(|e| e.to_string())?;
@@ -37,7 +37,7 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
 }
 
 pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<CliArgs, String> {
-    let mut pack = PathBuf::from(DEFAULT_PACK);
+    let mut model: Option<PathBuf> = None;
     let mut tokenizer = PathBuf::from(DEFAULT_TOKENIZER);
     let mut max_tokens = 64usize;
     let mut max_seq_len = 8192usize;
@@ -50,7 +50,7 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
             "-h" | "--help" => {
                 return Ok(CliArgs {
                     mode: Mode::Help,
-                    pack,
+                    model: model.unwrap_or_default(),
                     tokenizer,
                     max_tokens,
                     max_seq_len,
@@ -61,7 +61,7 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
             "-V" | "--version" => {
                 return Ok(CliArgs {
                     mode: Mode::Version,
-                    pack,
+                    model: model.unwrap_or_default(),
                     tokenizer,
                     max_tokens,
                     max_seq_len,
@@ -69,9 +69,9 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                     tier,
                 });
             }
-            "--pack" => {
-                let val = args.get(i + 1).ok_or("--pack requires a path")?;
-                pack = PathBuf::from(val);
+            "--model" => {
+                let val = args.get(i + 1).ok_or("--model requires a path")?;
+                model = Some(PathBuf::from(val));
                 i += 2;
             }
             "--tokenizer" => {
@@ -200,9 +200,13 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
         }
     }
 
+    let model = model.ok_or_else(|| {
+        format!("missing required flag: --model <PATH>\n\n{USAGE_SHORT}\n\nRun `phonon --help` for all options.")
+    })?;
+
     Ok(CliArgs {
         mode: mode.unwrap_or(Mode::Repl),
-        pack,
+        model,
         tokenizer,
         max_tokens,
         max_seq_len,
@@ -213,14 +217,12 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
 
 fn print_help() {
     println!(
-        "phonon {} — Qwen4-35B-A3B-NVFP4 inference CLI (v0.4.0, 3-tier memory policy)
+        "phonon {} — Qwen4-35B-A3B-NVFP4 inference CLI
 
-Usage:
-  phonon [FLAGS]                    Start line-based raw-prompt REPL
-  phonon [FLAGS] run <prompt>       Run one-shot greedy generation
+{USAGE_SHORT}
 
 Flags:
-  --pack <PATH>                  PP1 pack file (default: {DEFAULT_PACK})
+  --model <PATH>                 Phonon model file (.phonon; legacy .pp1 accepted) [required]
   --tokenizer <DIR>              Tokenizer dir (default: {DEFAULT_TOKENIZER})
   --max-tokens <N>               Maximum generated tokens per turn (default: 64)
   --kv <nvfp4|bf16>              QSA KV-cache representation (default: nvfp4)
@@ -254,8 +256,8 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
         Mode::Run(_) | Mode::Repl => {}
     }
 
-    if !cli.pack.is_file() {
-        return Err(format!("pack file not found: {}", cli.pack.display()));
+    if !cli.model.is_file() {
+        return Err(format!("model file not found: {}", cli.model.display()));
     }
     if !cli.tokenizer.is_dir() {
         return Err(format!(
@@ -272,7 +274,7 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
         upload_dense_to_vram: true,
         tier: cli.tier,
     };
-    let mut engine = Engine::load(&cli.pack, Some(&cli.tokenizer), opts)
+    let mut engine = Engine::load(&cli.model, Some(&cli.tokenizer), opts)
         .map_err(|e| format!("failed to load engine: {e}"))?;
     let mut hooks = HookBus::disabled();
 
@@ -390,8 +392,21 @@ mod tests {
 
     #[test]
     fn cli_args_unit() {
-        let a = parse_args_with_base_tier(&s(&[]), TierOpts::default()).unwrap();
+        // Missing --model must error (except --help / --version).
+        assert!(parse_args_with_base_tier(&s(&[]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--pack", "/tmp/a.phonon"]), TierOpts::default()).is_err());
+        assert_eq!(
+            parse_args_with_base_tier(&s(&["--help"]), TierOpts::default()).unwrap().mode,
+            Mode::Help
+        );
+        assert_eq!(
+            parse_args_with_base_tier(&s(&["--version"]), TierOpts::default()).unwrap().mode,
+            Mode::Version
+        );
+
+        let a = parse_args_with_base_tier(&s(&["--model", "/tmp/m.phonon"]), TierOpts::default()).unwrap();
         assert_eq!(a.mode, Mode::Repl);
+        assert_eq!(a.model, PathBuf::from("/tmp/m.phonon"));
         assert_eq!(a.max_tokens, 64);
         assert_eq!(a.kv_mode, KvMode::Nvfp4);
         assert_eq!(a.tier.vram_reserve_mib, 1024);
@@ -399,7 +414,7 @@ mod tests {
 
         let b = parse_args_with_base_tier(
             &s(&[
-                "--pack", "/tmp/a.pp1",
+                "--model", "/tmp/a.phonon",
                 "--tokenizer", "/tmp/tok",
                 "--max-tokens", "16",
                 "--kv", "bf16",
@@ -420,7 +435,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(b.mode, Mode::Run("hello world".into()));
-        assert_eq!(b.pack, PathBuf::from("/tmp/a.pp1"));
+        assert_eq!(b.model, PathBuf::from("/tmp/a.phonon"));
         assert_eq!(b.tokenizer, PathBuf::from("/tmp/tok"));
         assert_eq!(b.max_tokens, 16);
         assert_eq!(b.kv_mode, KvMode::Bf16);

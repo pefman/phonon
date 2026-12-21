@@ -38,7 +38,7 @@ fn convert_inspect_verify_synthetic() {
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("model");
     build_synthetic_model(&model).unwrap();
-    let out = dir.path().join("synthetic.pp1");
+    let out = dir.path().join("synthetic.phonon");
 
     let c = run(&[
         "convert",
@@ -69,7 +69,7 @@ fn verify_detects_corruption() {
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("model");
     build_synthetic_model(&model).unwrap();
-    let out = dir.path().join("corrupt.pp1");
+    let out = dir.path().join("corrupt.phonon");
 
     let c = run(&[
         "convert",
@@ -103,7 +103,7 @@ fn convert_slice_flag() {
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("model");
     build_synthetic_model(&model).unwrap();
-    let out = dir.path().join("slice.pp1");
+    let out = dir.path().join("slice.phonon");
 
     let c = run(&[
         "convert",
@@ -130,8 +130,43 @@ fn convert_slice_flag() {
 
 #[test]
 fn missing_file_errors() {
-    let v = run(&["verify", "/nonexistent/ph-task8.pp1"]);
+    let v = run(&["verify", "/nonexistent/ph-task8.phonon"]);
     assert!(!v.ok, "verify of a missing file must fail");
     assert_eq!(v.code, Some(1), "exit code must be 1, not a panic");
     assert!(!v.stderr.is_empty(), "stderr must carry the error");
+}
+
+#[test]
+fn legacy_pp1_extension_warns_and_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model");
+    build_synthetic_model(&model).unwrap();
+    let out = dir.path().join("legacy.pp1");
+
+    let c = run(&[
+        "convert",
+        model.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "--slice",
+        "0,1",
+        "--dense-subset",
+        "model.language_model.embed_tokens.weight",
+    ]);
+    assert!(c.ok, "convert failed: {}", c.stderr);
+
+    let i = run(&["inspect", out.to_str().unwrap()]);
+    assert!(i.ok, "inspect on .pp1 must succeed: {}", i.stderr);
+    assert!(
+        i.stderr.contains("deprecated") && i.stderr.contains(".phonon"),
+        "expected deprecation warning on stderr, got: {}",
+        i.stderr
+    );
+
+    let v = run(&["verify", out.to_str().unwrap()]);
+    assert!(v.ok, "verify on .pp1 must succeed: {}", v.stderr);
+    assert!(
+        v.stderr.contains("deprecated"),
+        "expected deprecation warning on stderr, got: {}",
+        v.stderr
+    );
 }

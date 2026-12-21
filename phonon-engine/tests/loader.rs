@@ -24,7 +24,7 @@ fn loader_placement_synthetic() {
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&dir);
-    let pack_path = dir.join("synth.pp1");
+    let pack_path = dir.join("synth.phonon");
 
     let dense_bytes = vec![0x3Cu8; 64];
     let expert_codes = vec![0x12u8; 32];
@@ -212,7 +212,7 @@ fn loader_placement_synthetic() {
 #[ignore = "opens the 44 GiB real pack; run serially with no other GPU server running"]
 fn loader_real_pack_counts() {
     let _guard = REAL_PACK_LOCK.lock().unwrap();
-    let pack_path = repo_root().join("models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1");
+    let pack_path = repo_root().join("models/packs/qwen4-35b-a3b-nvfp4.phonon");
     if !pack_path.is_file() {
         eprintln!("skipping loader_real_pack_counts: pack absent");
         return;

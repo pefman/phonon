@@ -129,7 +129,7 @@ fn slice_synthetic_e2e() {
         .collect();
     assert_eq!(expert_records.len(), 6); // gate/up/down × (codes, scales)
 
-    let out = dir.path().join("synthetic.pp1");
+    let out = dir.path().join("synthetic.phonon");
     convert_plan(&st, &plan, &out).unwrap();
 
     // --- reader verifies everything -----------------------------------------
@@ -244,7 +244,7 @@ fn slice_synthetic_e2e() {
     }
 
     // Byte-stability: same plan → identical file bytes.
-    let out2 = dir.path().join("synthetic2.pp1");
+    let out2 = dir.path().join("synthetic2.phonon");
     convert_plan(&st, &plan, &out2).unwrap();
     assert_eq!(
         std::fs::read(&out).unwrap(),
@@ -424,7 +424,7 @@ fn slice_real_pack_dequant() {
     let dense_subset = vec!["model.language_model.embed_tokens.weight".to_string()];
     let plan = build_plan(&st, &qc, Some((0, 0)), Some(&dense_subset)).unwrap();
 
-    let out = std::env::temp_dir().join("pp1-task6-slice-real.pp1");
+    let out = std::env::temp_dir().join("phonon-task6-slice-real.phonon");
     convert_plan(&st, &plan, &out).unwrap();
     let pack = Pack::open(&out).unwrap();
     pack.verify().unwrap();

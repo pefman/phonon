@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Every error the PP1 toolchain raises. Messages name the offending section /
+/// Every error the Phonon pack toolchain raises. Messages name the offending section /
 /// tensor / codec so `ph verify` output is actionable.
 #[derive(Debug)]
 pub enum PhError {

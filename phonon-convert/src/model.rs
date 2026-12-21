@@ -3,7 +3,7 @@
 //! The importer's brain: every safetensors name in the checkpoint maps to a
 //! `(SectionKind, TensorKind)` pair; the plan builder turns the mapped set
 //! into a `Plan` (section sizes, tensor records, expert layout, ngram sidecar)
-//! and `convert_plan` streams the plan into a PP1 pack via `PackWriter`.
+//! and `convert_plan` streams the plan into a Phonon format v1 pack via `PackWriter`.
 //!
 //! Design calls pinned in the SDD ledger (`.superpowers/sdd/`):
 //! - Expert tensor records = codes + scales only (6 per expert);
@@ -765,7 +765,7 @@ fn cross_check_quant_config(st: &SafetensorsDir, qc: &QuantConfig) -> Result<()>
     Ok(())
 }
 
-/// Build the PP1 `Header` from a plan (pack_id left zeroed — `PackWriter`
+/// Build the Phonon format v1 `Header` from a plan (pack_id left zeroed — `PackWriter`
 /// finalizes it).
 pub fn header_from(plan: &Plan) -> Header {
     Header {
@@ -780,7 +780,7 @@ pub fn header_from(plan: &Plan) -> Header {
     }
 }
 
-/// Convert a plan into a PP1 pack at `out`.
+/// Convert a plan into a Phonon format v1 pack at `out`.
 ///
 /// Order of operations (the T6↔T2 ruling):
 /// 1. Build the header from the plan (zeroed section offsets).

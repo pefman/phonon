@@ -2,8 +2,8 @@
 //! REAL pack (`PP_PACK_DIR`), run the exact task-6 slice conversion
 //! (layer 0 expert 0 + `embed_tokens` — same shape as the ignored gate
 //! test), verify the slice pack end-to-end, and dump its canonical header
-//! bytes to stdout and to `/tmp/opencode/pp1-real-slice-header.json` for
-//! splicing into `phonon-core/tests/spec.rs` + `docs/spec/pp1.md` §3.
+//! bytes to stdout and to `/tmp/opencode/phonon-real-slice-header.json` for
+//! splicing into `phonon-core/tests/spec.rs` + `docs/spec/phonon-format-v1.md` §3.
 //!
 //! The gate test deletes its own slice pack (slice.rs), so this walk is
 //! separate. ~18 GiB RSS during `build_plan` — run it with the model
@@ -32,7 +32,7 @@ fn main() {
     let dense_subset = vec!["model.language_model.embed_tokens.weight".to_string()];
     let plan = build_plan(&st, &qc, Some((0, 0)), Some(&dense_subset)).unwrap();
 
-    let out = std::env::temp_dir().join("pp1-real-slice-header.pp1");
+    let out = std::env::temp_dir().join("phonon-real-slice-header.phonon");
     convert_plan(&st, &plan, &out).unwrap();
 
     // Verified bytes only — same discipline as the spec freeze.
@@ -43,12 +43,12 @@ fn main() {
     let text = String::from_utf8_lossy(&json).into_owned();
 
     std::fs::create_dir_all("/tmp/opencode").unwrap();
-    std::fs::write("/tmp/opencode/pp1-real-slice-header.json", &json).unwrap();
+    std::fs::write("/tmp/opencode/phonon-real-slice-header.json", &json).unwrap();
     std::fs::remove_file(&out).ok();
 
     println!("pack_id: {}", pack.header().pack_id);
     println!("header bytes: {}", json.len());
-    println!("written: /tmp/opencode/pp1-real-slice-header.json");
+    println!("written: /tmp/opencode/phonon-real-slice-header.json");
     println!("--- header ---");
     println!("{text}");
 }

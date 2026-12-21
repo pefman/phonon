@@ -2,7 +2,7 @@
 name = "phonon-convert"
 version = "0.0.0"
 edition = "2024"
-description = "PP1 importer side: safetensors + hf_quant_config parsing"
+description = "Phonon format v1 importer side: safetensors + hf_quant_config parsing"
 license = "MIT"
 
 [dependencies]

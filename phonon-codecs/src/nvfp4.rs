@@ -1,6 +1,6 @@
 //! NVFP4 reference: E2M1 nibble decode, 128×4 scale tiling, row dequant.
 //!
-//! On-disk layout (PP1 `NVFP4_PLANES`, codec 256):
+//! On-disk layout (Phonon format v1 `NVFP4_PLANES`, codec 256):
 //! - codes: U8, `[n, k2]` row-major, `k2 = k16 * 8` bytes per row; the LOW
 //!   nibble of each byte is the even element (`c % 2 == 0`), the high nibble
 //!   the odd one.

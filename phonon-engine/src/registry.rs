@@ -1,6 +1,6 @@
-//! Architecture registry for Qwen4-35B-A3B-NVFP4 on PP1 (format 1).
+//! Architecture registry for Qwen4-35B-A3B-NVFP4 on Phonon format v1.
 //!
-//! Maps engine components to verbatim PP1 tensor names (source safetensors
+//! Maps engine components to verbatim Phonon format v1 tensor names (source safetensors
 //! names, spec §4) and pins the model semantics derived from the pinned vLLM
 //! reference checkout `models/vllm-ref/` at commit `dd32042a1eaee37a59056c49033ba84fb7de9552`.
 //!

@@ -1,8 +1,8 @@
 //! xtask — build orchestration, golden-harness + benchmark runners (PLAN.md §8).
 //!
 //! Usage:
-//!   cargo xtask bench [--out DIR] [--label LABEL] [--engine] [--trace DIR] [--engine-pack PATH] [--tokenizer DIR] [--kv nvfp4|bf16] [--warmups N] [--runs N]
-//!   cargo xtask golden [--trace DIR] [--engine-pack PATH] [--tokenizer DIR] [--kv nvfp4|bf16]
+//!   cargo xtask bench [--out DIR] [--label LABEL] [--engine] [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv nvfp4|bf16] [--warmups N] [--runs N]
+//!   cargo xtask golden [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv nvfp4|bf16]
 
 mod bench;
 mod golden;
@@ -52,7 +52,7 @@ fn bench_cmd(args: &[String]) -> ExitCode {
     let mut label = "phase0-stub".to_string();
     let mut engine_mode = false;
     let mut trace_dir = golden::default_trace_dir(&root);
-    let mut pack_path = root.join("models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1");
+    let mut pack_path = root.join("models/packs/qwen4-35b-a3b-nvfp4.phonon");
     let mut tok_dir = root.join("models/source/nvfp4-official/tokenizer-compat");
     let mut kv_mode = KvMode::Nvfp4;
     let mut warmups = 3usize;
@@ -102,7 +102,7 @@ fn bench_cmd(args: &[String]) -> ExitCode {
                 trace_dir = PathBuf::from(v);
                 i += 2;
             }
-            ("--engine-pack", Some(v)) => {
+            ("--model", Some(v)) => {
                 pack_path = PathBuf::from(v);
                 i += 2;
             }
@@ -180,7 +180,7 @@ fn bench_cmd(args: &[String]) -> ExitCode {
 fn golden_cmd(args: &[String]) -> ExitCode {
     let root = repo_root();
     let mut trace_dir = golden::default_trace_dir(&root);
-    let mut pack_path = root.join("models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1");
+    let mut pack_path = root.join("models/packs/qwen4-35b-a3b-nvfp4.phonon");
     let mut tok_dir = root.join("models/source/nvfp4-official/tokenizer-compat");
     let mut kv_mode = KvMode::Nvfp4;
 
@@ -191,7 +191,7 @@ fn golden_cmd(args: &[String]) -> ExitCode {
                 trace_dir = PathBuf::from(v);
                 i += 2;
             }
-            ("--engine-pack", Some(v)) => {
+            ("--model", Some(v)) => {
                 pack_path = PathBuf::from(v);
                 i += 2;
             }
@@ -238,9 +238,9 @@ fn usage() {
         "xtask — build orchestration, golden-harness + benchmark runners (PLAN.md §8)
 
 Commands:
-  bench [--out DIR] [--label LABEL] [--engine] [--trace DIR] [--engine-pack PATH] [--tokenizer DIR] [--kv nvfp4|bf16] [--warmups N] [--runs N]
+  bench [--out DIR] [--label LABEL] [--engine] [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv nvfp4|bf16] [--warmups N] [--runs N]
       Write one benchmark log entry into DIR (default: <repo root>/docs/benchmarks).
-  golden [--trace DIR] [--engine-pack PATH] [--tokenizer DIR] [--kv nvfp4|bf16]
+  golden [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv nvfp4|bf16]
       Grade the phonon engine against the frozen golden trace (docs/TESTING.md)."
     );
 }
