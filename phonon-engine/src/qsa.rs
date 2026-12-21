@@ -224,3 +224,173 @@ pub fn qsa_core_forward(
 
     out
 }
+
+// ---------------------------------------------------------------------------
+// GPU QSA workspace & weights (v0.5.0)
+// ---------------------------------------------------------------------------
+
+use phonon_kernels::{
+    alloc_bytes, alloc_pinned_bytes, copy_d2h_async, copy_h2d_async, create_stream, qsa_gqa_dev,
+    qsa_prep_and_kv_append_dev, stream_sync, upload_f32, CudaStream, DeviceBuf, PinnedBuf,
+};
+
+use crate::kv::KvCacheGpu;
+use crate::loader::KvMode;
+use crate::{EngineError, EngineResult};
+
+pub struct QsaWeightsGpu {
+    pub q_norm_w: DeviceBuf,
+    pub k_norm_w: DeviceBuf,
+}
+
+impl QsaWeightsGpu {
+    pub fn upload(q_norm_w: &[f32], k_norm_w: &[f32]) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        Ok(Self {
+            q_norm_w: upload_f32(q_norm_w).map_err(map_err)?,
+            k_norm_w: upload_f32(k_norm_w).map_err(map_err)?,
+        })
+    }
+}
+
+pub struct QsaGpuWorkspace {
+    pub max_chunk_tokens: usize,
+    pub max_splits: usize,
+    pub stream: CudaStream,
+    q_gate_dev: DeviceBuf,
+    k_raw_dev: DeviceBuf,
+    v_raw_dev: DeviceBuf,
+    q_rot_dev: DeviceBuf,
+    gate_dev: DeviceBuf,
+    out_dev: DeviceBuf,
+    partial_acc_dev: DeviceBuf,
+    partial_m_dev: DeviceBuf,
+    partial_l_dev: DeviceBuf,
+    pinned_out: PinnedBuf,
+}
+
+impl QsaGpuWorkspace {
+    pub fn new(cfg: QsaConfig, max_chunk_tokens: usize) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let stream = create_stream().map_err(map_err)?;
+        let max_splits = 64usize;
+        let q_elems = max_chunk_tokens * cfg.num_heads * cfg.head_dim;
+        let kv_elems = max_chunk_tokens * cfg.num_kv_heads * cfg.head_dim;
+        Ok(Self {
+            max_chunk_tokens,
+            max_splits,
+            stream,
+            q_gate_dev: alloc_bytes(q_elems * 2 * 4).map_err(map_err)?,
+            k_raw_dev: alloc_bytes(kv_elems * 4).map_err(map_err)?,
+            v_raw_dev: alloc_bytes(kv_elems * 4).map_err(map_err)?,
+            q_rot_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
+            gate_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
+            out_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
+            partial_acc_dev: alloc_bytes(cfg.num_heads * max_splits * cfg.head_dim * 4).map_err(map_err)?,
+            partial_m_dev: alloc_bytes(cfg.num_heads * max_splits * 4).map_err(map_err)?,
+            partial_l_dev: alloc_bytes(cfg.num_heads * max_splits * 4).map_err(map_err)?,
+            pinned_out: alloc_pinned_bytes(q_elems * 4).map_err(map_err)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_chunk(
+        &mut self,
+        cfg: &QsaConfig,
+        kv: &mut KvCacheGpu,
+        w: &QsaWeightsGpu,
+        q_gate: &[f32],
+        k_raw: &[f32],
+        v_raw: &[f32],
+        start_pos: usize,
+        t: usize,
+    ) -> EngineResult<Vec<f32>> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        assert!(t <= self.max_chunk_tokens, "QSA chunk {t} > max {}", self.max_chunk_tokens);
+        if start_pos + t > kv.max_seq_len {
+            return Err(EngineError::Invalid(format!(
+                "QSA KV cache overflow: pos {} + {} > max_seq_len {}",
+                start_pos, t, kv.max_seq_len
+            )));
+        }
+        let as_bytes = |s: &[f32]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
+        };
+
+        copy_h2d_async(&mut self.q_gate_dev, 0, as_bytes(q_gate), &self.stream).map_err(map_err)?;
+        copy_h2d_async(&mut self.k_raw_dev, 0, as_bytes(k_raw), &self.stream).map_err(map_err)?;
+        copy_h2d_async(&mut self.v_raw_dev, 0, as_bytes(v_raw), &self.stream).map_err(map_err)?;
+
+        let rotary_dim = ((cfg.head_dim as f32) * cfg.partial_rotary_factor).round() as usize;
+        let is_bf16 = kv.mode == KvMode::Bf16;
+
+        qsa_prep_and_kv_append_dev(
+            &self.q_gate_dev,
+            &self.k_raw_dev,
+            &self.v_raw_dev,
+            &w.q_norm_w,
+            &w.k_norm_w,
+            &mut self.q_rot_dev,
+            &mut self.gate_dev,
+            kv.k_codes.as_mut(),
+            kv.k_scales.as_mut(),
+            kv.v_codes.as_mut(),
+            kv.v_scales.as_mut(),
+            kv.k_bf16.as_mut(),
+            kv.v_bf16.as_mut(),
+            start_pos,
+            t,
+            cfg.num_heads,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            rotary_dim,
+            cfg.rope_theta,
+            cfg.rms_norm_eps,
+            is_bf16,
+            &self.stream,
+        )
+        .map_err(map_err)?;
+
+        kv.seq_len = start_pos + t;
+
+        qsa_gqa_dev(
+            &self.q_rot_dev,
+            &self.gate_dev,
+            kv.k_codes.as_ref(),
+            kv.k_scales.as_ref(),
+            kv.v_codes.as_ref(),
+            kv.v_scales.as_ref(),
+            kv.k_bf16.as_ref(),
+            kv.v_bf16.as_ref(),
+            &mut self.partial_acc_dev,
+            &mut self.partial_m_dev,
+            &mut self.partial_l_dev,
+            &mut self.out_dev,
+            start_pos,
+            t,
+            cfg.num_heads,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            self.max_splits,
+            is_bf16,
+            &self.stream,
+        )
+        .map_err(map_err)?;
+
+        let out_elems = t * cfg.num_heads * cfg.head_dim;
+        let out_bytes = out_elems * 4;
+        copy_d2h_async(
+            &self.out_dev,
+            0,
+            &mut self.pinned_out.as_mut_slice()[..out_bytes],
+            &self.stream,
+        )
+        .map_err(map_err)?;
+        stream_sync(&self.stream).map_err(map_err)?;
+
+        let out_slice = unsafe {
+            std::slice::from_raw_parts(self.pinned_out.as_ptr() as *const f32, out_elems)
+        };
+        Ok(out_slice.to_vec())
+    }
+}

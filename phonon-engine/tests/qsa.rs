@@ -115,3 +115,63 @@ fn qsa_dump_width_shapes() {
     assert_eq!(cfg.head_dim, reg.dims.head_dim);
     assert_eq!(cfg.block_topk(), reg.qsa_indexer.block_topk);
 }
+
+#[test]
+fn qsa_gpu_matches_cpu_oracle_nvfp4_and_bf16_and_split_kv() {
+    if !phonon_kernels::has_cuda() {
+        return;
+    }
+    use phonon_engine::kv::KvCacheGpu;
+    use phonon_engine::loader::KvMode;
+    use phonon_engine::qsa::{QsaGpuWorkspace, QsaWeightsGpu};
+
+    let cfg = QsaConfig::qwen4_default();
+    let nh = cfg.num_heads;
+    let nkv = cfg.num_kv_heads;
+    let hd = cfg.head_dim;
+
+    let q_nw: Vec<f32> = (0..hd).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+    let k_nw: Vec<f32> = (0..hd).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+    let w_gpu = QsaWeightsGpu::upload(&q_nw, &k_nw).expect("QsaWeightsGpu");
+    let mut ws = QsaGpuWorkspace::new(cfg, 512).expect("QsaGpuWorkspace");
+
+    for mode in [KvMode::Nvfp4, KvMode::Bf16] {
+        let mut cpu_kv = KvCache::new(mode, nkv, hd, 1024, 4, 128);
+        let mut gpu_kv = KvCacheGpu::new(mode, nkv, hd, 1024).expect("KvCacheGpu");
+
+        // Step 0: prefill 300 tokens (exercises direct kernel)
+        // Step 1: decode 1 token at pos 300 (exercises split-KV kernel since causal_len=301 >= 256!)
+        let mut pos = 0usize;
+        for (step, t) in [300usize, 1].into_iter().enumerate() {
+            let q_gate: Vec<f32> = (0..t * nh * 2 * hd)
+                .map(|i| (((i * 17 + step * 11 + 3) % 43) as f32 - 21.0) * 0.06)
+                .collect();
+            let k_raw: Vec<f32> = (0..t * nkv * hd)
+                .map(|i| (((i * 13 + step * 7 + 5) % 37) as f32 - 18.0) * 0.06)
+                .collect();
+            let v_raw: Vec<f32> = (0..t * nkv * hd)
+                .map(|i| (((i * 19 + step * 5 + 1) % 31) as f32 - 15.0) * 0.06)
+                .collect();
+            let pos3d: Vec<[u32; 3]> = (0..t).map(|k| [(pos + k) as u32; 3]).collect();
+
+            let cpu_out = qsa_core_forward(&cfg, &mut cpu_kv, &q_gate, &k_raw, &v_raw, &q_nw, &k_nw, &pos3d, t);
+            let gpu_out = ws
+                .forward_chunk(&cfg, &mut gpu_kv, &w_gpu, &q_gate, &k_raw, &v_raw, pos, t)
+                .expect("gpu qsa");
+            pos += t;
+
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            let mut max_abs = 0.0f32;
+            for (&c, &g) in cpu_out.iter().zip(gpu_out.iter()) {
+                let d = (c - g).abs();
+                if d > max_abs { max_abs = d; }
+                num += (d as f64) * (d as f64);
+                den += (c as f64) * (c as f64);
+            }
+            let rel_l2 = (num / den.max(1e-30)).sqrt();
+            eprintln!("qsa_gpu [{mode:?}] step {step} (T={t}, seq={pos}): rel_l2={rel_l2:.3e}, max_abs={max_abs:.3e}");
+            assert!(rel_l2 < 1e-4, "QSA GPU [{mode:?}] step {step} mismatch: rel_l2={rel_l2}");
+        }
+    }
+}

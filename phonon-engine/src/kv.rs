@@ -257,3 +257,81 @@ impl KvCache {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Resident VRAM KV cache for QSA (v0.5.0: 47.5 MiB @ 8K, 760 MiB @ 128K NVFP4)
+// ---------------------------------------------------------------------------
+
+use phonon_kernels::{alloc_bytes, DeviceBuf};
+
+use crate::{EngineError, EngineResult};
+
+/// Resident GPU KV cache for one QSA layer.
+pub struct KvCacheGpu {
+    pub mode: KvMode,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub max_seq_len: usize,
+    pub seq_len: usize,
+    pub k_codes: Option<DeviceBuf>,
+    pub k_scales: Option<DeviceBuf>,
+    pub v_codes: Option<DeviceBuf>,
+    pub v_scales: Option<DeviceBuf>,
+    pub k_bf16: Option<DeviceBuf>,
+    pub v_bf16: Option<DeviceBuf>,
+    pub total_vram_bytes: usize,
+}
+
+impl KvCacheGpu {
+    pub fn new(mode: KvMode, num_kv_heads: usize, head_dim: usize, max_seq_len: usize) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let slots = max_seq_len * num_kv_heads;
+        match mode {
+            KvMode::Nvfp4 => {
+                let c_bytes = slots * (head_dim / 2);
+                let s_bytes = slots * (head_dim / GROUP);
+                let k_codes = alloc_bytes(c_bytes).map_err(map_err)?;
+                let k_scales = alloc_bytes(s_bytes).map_err(map_err)?;
+                let v_codes = alloc_bytes(c_bytes).map_err(map_err)?;
+                let v_scales = alloc_bytes(s_bytes).map_err(map_err)?;
+                Ok(Self {
+                    mode,
+                    num_kv_heads,
+                    head_dim,
+                    max_seq_len,
+                    seq_len: 0,
+                    k_codes: Some(k_codes),
+                    k_scales: Some(k_scales),
+                    v_codes: Some(v_codes),
+                    v_scales: Some(v_scales),
+                    k_bf16: None,
+                    v_bf16: None,
+                    total_vram_bytes: 2 * (c_bytes + s_bytes),
+                })
+            }
+            KvMode::Bf16 => {
+                let b_bytes = slots * head_dim * 2;
+                let k_bf16 = alloc_bytes(b_bytes).map_err(map_err)?;
+                let v_bf16 = alloc_bytes(b_bytes).map_err(map_err)?;
+                Ok(Self {
+                    mode,
+                    num_kv_heads,
+                    head_dim,
+                    max_seq_len,
+                    seq_len: 0,
+                    k_codes: None,
+                    k_scales: None,
+                    v_codes: None,
+                    v_scales: None,
+                    k_bf16: Some(k_bf16),
+                    v_bf16: Some(v_bf16),
+                    total_vram_bytes: 2 * b_bytes,
+                })
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.seq_len = 0;
+    }
+}

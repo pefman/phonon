@@ -37,7 +37,9 @@ __device__ __forceinline__ float block128_sum(float v, float* sh_red) {
         if (lane == 0) sh_red[0] = total;
     }
     __syncthreads();
-    return sh_red[0];
+    float res = sh_red[0];
+    __syncthreads();
+    return res;
 }
 
 // Kernel 1: Causal depthwise conv1d (kernel=4, hist=3) + SiLU + state update.

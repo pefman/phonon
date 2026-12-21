@@ -215,6 +215,53 @@ mod cuda {
         fn phonon_cuda_memset_async(dst: *mut c_void, value: i32, bytes: usize, stream: *mut c_void) -> i32;
         fn phonon_cuda_sync() -> i32;
         fn phonon_cuda_mem_get_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+        fn phonon_qsa_prep_and_kv_append_dev(
+            q_gate: *const f32,
+            k_raw: *const f32,
+            v_raw: *const f32,
+            q_norm_w: *const f32,
+            k_norm_w: *const f32,
+            q_out: *mut f32,
+            gate_out: *mut f32,
+            kv_k_codes: *mut u8,
+            kv_k_scales: *mut u8,
+            kv_v_codes: *mut u8,
+            kv_v_scales: *mut u8,
+            kv_k_bf16: *mut u16,
+            kv_v_bf16: *mut u16,
+            start_pos: i32,
+            t: i32,
+            nh: i32,
+            nkv: i32,
+            head_dim: i32,
+            rotary_dim: i32,
+            rope_theta: f64,
+            eps: f32,
+            is_bf16: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_qsa_gqa_dev(
+            q_in: *const f32,
+            gate_in: *const f32,
+            kv_k_codes: *const u8,
+            kv_k_scales: *const u8,
+            kv_v_codes: *const u8,
+            kv_v_scales: *const u8,
+            kv_k_bf16: *const u16,
+            kv_v_bf16: *const u16,
+            partial_acc: *mut f32,
+            partial_m: *mut f32,
+            partial_l: *mut f32,
+            out: *mut f32,
+            start_pos: i32,
+            t: i32,
+            nh: i32,
+            nkv: i32,
+            head_dim: i32,
+            max_splits: i32,
+            is_bf16: i32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_gdn_conv1d_silu_dev(
             qkv_in: *const f32,
             conv_state: *mut f32,
@@ -598,6 +645,123 @@ mod cuda {
         })
     }
 
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_prep_and_kv_append_dev(
+        q_gate: &DeviceBuf,
+        k_raw: &DeviceBuf,
+        v_raw: &DeviceBuf,
+        q_norm_w: &DeviceBuf,
+        k_norm_w: &DeviceBuf,
+        q_out: &mut DeviceBuf,
+        gate_out: &mut DeviceBuf,
+        kv_k_codes: Option<&mut DeviceBuf>,
+        kv_k_scales: Option<&mut DeviceBuf>,
+        kv_v_codes: Option<&mut DeviceBuf>,
+        kv_v_scales: Option<&mut DeviceBuf>,
+        kv_k_bf16: Option<&mut DeviceBuf>,
+        kv_v_bf16: Option<&mut DeviceBuf>,
+        start_pos: usize,
+        t: usize,
+        nh: usize,
+        nkv: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f64,
+        eps: f32,
+        is_bf16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let ptr_u8 = |b: Option<&mut DeviceBuf>| {
+            b.map(|x| x.as_mut_ptr() as *mut u8).unwrap_or(std::ptr::null_mut())
+        };
+        let ptr_u16 = |b: Option<&mut DeviceBuf>| {
+            b.map(|x| x.as_mut_ptr() as *mut u16).unwrap_or(std::ptr::null_mut())
+        };
+        check(unsafe {
+            phonon_qsa_prep_and_kv_append_dev(
+                q_gate.as_ptr() as *const f32,
+                k_raw.as_ptr() as *const f32,
+                v_raw.as_ptr() as *const f32,
+                q_norm_w.as_ptr() as *const f32,
+                k_norm_w.as_ptr() as *const f32,
+                q_out.as_mut_ptr() as *mut f32,
+                gate_out.as_mut_ptr() as *mut f32,
+                ptr_u8(kv_k_codes),
+                ptr_u8(kv_k_scales),
+                ptr_u8(kv_v_codes),
+                ptr_u8(kv_v_scales),
+                ptr_u16(kv_k_bf16),
+                ptr_u16(kv_v_bf16),
+                start_pos as i32,
+                t as i32,
+                nh as i32,
+                nkv as i32,
+                head_dim as i32,
+                rotary_dim as i32,
+                rope_theta,
+                eps,
+                if is_bf16 { 1 } else { 0 },
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_dev(
+        q_in: &DeviceBuf,
+        gate_in: &DeviceBuf,
+        kv_k_codes: Option<&DeviceBuf>,
+        kv_k_scales: Option<&DeviceBuf>,
+        kv_v_codes: Option<&DeviceBuf>,
+        kv_v_scales: Option<&DeviceBuf>,
+        kv_k_bf16: Option<&DeviceBuf>,
+        kv_v_bf16: Option<&DeviceBuf>,
+        partial_acc: &mut DeviceBuf,
+        partial_m: &mut DeviceBuf,
+        partial_l: &mut DeviceBuf,
+        out: &mut DeviceBuf,
+        start_pos: usize,
+        t: usize,
+        nh: usize,
+        nkv: usize,
+        head_dim: usize,
+        max_splits: usize,
+        is_bf16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let ptr_u8 = |b: Option<&DeviceBuf>| {
+            b.map(|x| x.as_ptr() as *const u8).unwrap_or(std::ptr::null())
+        };
+        let ptr_u16 = |b: Option<&DeviceBuf>| {
+            b.map(|x| x.as_ptr() as *const u16).unwrap_or(std::ptr::null())
+        };
+        check(unsafe {
+            phonon_qsa_gqa_dev(
+                q_in.as_ptr() as *const f32,
+                gate_in.as_ptr() as *const f32,
+                ptr_u8(kv_k_codes),
+                ptr_u8(kv_k_scales),
+                ptr_u8(kv_v_codes),
+                ptr_u8(kv_v_scales),
+                ptr_u16(kv_k_bf16),
+                ptr_u16(kv_v_bf16),
+                partial_acc.as_mut_ptr() as *mut f32,
+                partial_m.as_mut_ptr() as *mut f32,
+                partial_l.as_mut_ptr() as *mut f32,
+                out.as_mut_ptr() as *mut f32,
+                start_pos as i32,
+                t as i32,
+                nh as i32,
+                nkv as i32,
+                head_dim as i32,
+                max_splits as i32,
+                if is_bf16 { 1 } else { 0 },
+                stream.raw(),
+            )
+        })
+    }
+
     /// Query (free_bytes, total_bytes) of current CUDA device VRAM via cudaMemGetInfo.
     pub fn mem_get_info() -> Result<(usize, usize), CudaError> {
         let mut free: usize = 0;
@@ -971,6 +1135,14 @@ mod cuda {
     pub fn mem_get_info() -> Result<(usize, usize), CudaError> {
         Err(CudaError(-1))
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_prep_and_kv_append_dev(_qg: &DeviceBuf, _kr: &DeviceBuf, _vr: &DeviceBuf, _qn: &DeviceBuf, _kn: &DeviceBuf, _qo: &mut DeviceBuf, _go: &mut DeviceBuf, _kc: Option<&mut DeviceBuf>, _ks: Option<&mut DeviceBuf>, _vc: Option<&mut DeviceBuf>, _vs: Option<&mut DeviceBuf>, _kb: Option<&mut DeviceBuf>, _vb: Option<&mut DeviceBuf>, _sp: usize, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _rd: usize, _th: f64, _eps: f32, _ib: bool, _s: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_dev(_q: &DeviceBuf, _g: &DeviceBuf, _kc: Option<&DeviceBuf>, _ks: Option<&DeviceBuf>, _vc: Option<&DeviceBuf>, _vs: Option<&DeviceBuf>, _kb: Option<&DeviceBuf>, _vb: Option<&DeviceBuf>, _pa: &mut DeviceBuf, _pm: &mut DeviceBuf, _pl: &mut DeviceBuf, _o: &mut DeviceBuf, _sp: usize, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _ms: usize, _ib: bool, _s: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     pub fn gdn_conv1d_silu_dev(_q: &DeviceBuf, _cs: &mut DeviceBuf, _cw: &DeviceBuf, _qa: &mut DeviceBuf, _t: usize, _qd: usize, _s: &CudaStream) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
@@ -1042,7 +1214,7 @@ mod cuda {
 }
 
 pub use cuda::{
-    alloc_bytes, alloc_pinned_bytes, gdn_conv1d_silu_dev, gdn_recurrence_gated_norm_dev, mem_get_info, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
+    alloc_bytes, alloc_pinned_bytes, gdn_conv1d_silu_dev, qsa_gqa_dev, qsa_prep_and_kv_append_dev, gdn_recurrence_gated_norm_dev, mem_get_info, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
     download_bytes, download_f32, event_record, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
     hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, linear_bf16_w_dev_async, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
     moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,
