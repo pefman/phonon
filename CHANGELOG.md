@@ -1,0 +1,70 @@
+# Changelog
+
+All notable changes to Phonon are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/). Speeds are medians of 5 runs on the fixed prompt set (RTX 5080 16 GB); see [docs/benchmarks/](docs/benchmarks/).
+
+## [1.0.0] - 2026-12-21
+
+First stable release. No engine change since 0.6.0.
+
+### Added
+- User guides: docs/BUILD.md, docs/RUN.md, docs/TIERING.md (with the support floor), docs/BENCHMARKING.md.
+- Quality card from the pack builder: `ph convert` writes `<pack>.card.md` and `<pack>.card.json` after full verification; `ph card [--verify] [--sample N]` for existing packs.
+- Release standard (docs/RELEASING.md) and this changelog.
+
+### Changed
+- The v1.0 gate targets the agent harnesses (pi, opencode); the Anthropic-compatible endpoint and MCP server were dropped from v1.0.
+
+### Performance
+- Same as 0.6.0: prefill 143.06 tok/s, decode 55.70 tok/s, TTFT 63 ms.
+
+## [0.6.0] - 2026-12-21
+
+### Performance
+- GPU activation chaining, tensor-core prefill, Flash-GQA, per-layer LRU VRAM expert cache and per-layer decode CUDA graphs (`PHONON_CUDA_GRAPHS=0` disables them). Prefill 143.06 tok/s (1,344 @ 2K), decode 55.70 tok/s (62.3 @ 8K), TTFT 63 ms. Decode 2.31x vs 0.5.1. OPT-5.
+
+## [0.5.1] - 2026-12-21
+
+### Changed
+- Pack layout: contiguous gate|up expert layout and NVFP4 MTP routed experts (41.75 GiB pack). OPT-4.
+- Agent harness tests with pi and opencode, tool calls, thinking on/off, minimal-prompt configs.
+
+### Performance
+- Prefill 57.10 tok/s, decode 24.12 tok/s, TTFT 158 ms.
+
+## [0.5.0] - 2026-12-21
+
+### Added
+- OpenAI-compatible server (`phonon-server`): `/v1/chat/completions` (JSON + SSE), `/v1/models`, `/health`, tool calling, thinking on/off.
+- 128K context with an NVFP4 KV cache; GPU attention (CUDA GDN and QSA). OPT-3.
+
+### Changed
+- Pack extension renamed to `.phonon` (legacy `.pp1` still loads with a warning); `--model` is required.
+
+### Performance
+- Prefill 58.18 tok/s, decode 24.47 tok/s, TTFT 155 ms.
+
+## [0.4.0] - 2026-12-21
+
+### Added
+- Auto-sizing 3-tier memory policy (VRAM / pinned RAM / SSD) with a 1 GiB VRAM reserve, overrides and opt-in `--calibrate`. Support floor 12 GB VRAM / 16 GB RAM verified by simulation. OPT-2.
+
+### Performance
+- Prefill 38.58 tok/s, decode 16.30 tok/s, TTFT 233 ms.
+
+## [0.3.0] - 2026-12-21
+
+### Performance
+- Hand-written sm_120a NVFP4 grouped GEMM for the MoE experts. Prefill 14.14 tok/s, decode 6.93 tok/s, TTFT 637 ms. OPT-1.
+
+## [0.2.0] - 2026-12-21
+
+### Added
+- Engine and CLI: full 40-layer forward pass on one Blackwell GPU, greedy decoding, matched to the frozen vLLM golden trace (hard gates G1a-G4).
+- Benchmark harness. Baseline: prefill 3.70 tok/s, decode 3.25 tok/s, TTFT 2430 ms.
+
+## [0.1.0] - 2026-12-20
+
+### Added
+- Phonon format v1 spec and the `ph` pack tool (`convert`, `inspect`, `verify`): byte-reproducible, dual-hashed packs. Full conversion of nvidia/Qwen4-35B-A3B-NVFP4 in 89 s.
+
+[1.0.0]: https://github.com/pefman/phonon/releases/tag/v1.0.0
