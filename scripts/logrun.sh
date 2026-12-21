@@ -13,7 +13,10 @@ fi
 title="$1"
 shift
 
-logfile="${PHONON_TEST_LOG:-logs/test-runs.log}"
+# Always log to the main checkout's logs/, even when run from a git worktree,
+# so every run lands in one file Peter can watch.
+main_root="$(cd "$(git rev-parse --git-common-dir 2>/dev/null || echo .git)/.." 2>/dev/null && pwd)"
+logfile="${PHONON_TEST_LOG:-${main_root:-.}/logs/test-runs.log}"
 mkdir -p "$(dirname "$logfile")"
 
 {
