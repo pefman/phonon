@@ -67,6 +67,7 @@ Text only, one GPU, Linux only. A version ships when its exit gate passes. There
 | **v0.3.0** | Hand-written NVFP4 grouped GEMM, same numerics, with a measured delta. | Done | 14.14 | 6.93 | 637 ms | RTX 5080 16 GB, `--kv nvfp4` | [v0.3.0-1f2dc99](docs/benchmarks/v0.3.0-1f2dc99.md) ([OPT-1](docs/notes/OPT-1-nvfp4-grouped-gemm.md)) |
 | **v0.4.0** | Memory tiering so smaller machines run. | Done | 38.58 | 16.30 | 233 ms | RTX 5080 16 GB, `--kv nvfp4` | [v0.4.0-690802c](docs/benchmarks/v0.4.0-690802c.md) ([OPT-2](docs/notes/OPT-2-memory-tiering.md)) |
 | **v0.5.0** | OpenAI-compatible chat completions, 128K context, GPU attention. | Done | 58.18 | 24.47 | 155 ms | RTX 5080 16 GB, `--kv nvfp4` | [v0.5.0-e35f531](docs/benchmarks/v0.5.0-e35f531.md) ([OPT-3](docs/notes/OPT-3-gpu-attention.md)) |
+| **v0.5.1** | Contiguous gate\|up expert layout & NVFP4 MTP routed experts (41.75 GiB pack). | Done | 57.10 | 24.12 | 158 ms | RTX 5080 16 GB, `--kv-cache nvfp4` | [v0.5.1-layout](docs/benchmarks/v0.5.1-layout.md) ([OPT-4](docs/notes/OPT-4-pack-layout-mtp-nvfp4.md)) |
 | v1.0.0 | Anthropic-compatible messages and an MCP server. | — | — | — | — | — | — |
 
 Speeds are the median of 5 timed runs (after 3 warmups) on the fixed prompt set, per [docs/TESTING.md](docs/TESTING.md) §5. TTFT is the mean across the 3 prompts. Rows are append-only. In the v0.3.0 benchmark, the §6 mid-chat and long-context results are **reduced size (approved by Peter 2026-12-21)**: mid-chat ran at 293 prompt tokens instead of ~2K and long-context at 620 instead of ~8K (commit 1f2dc99), because GDN/QSA attention still runs single-threaded on the CPU and the full-size prompts were impractically slow. The full ~2K / ~8K prompts returned in v0.5.0 once GDN/QSA attention moved to the GPU. The reduced-size v0.3.0/v0.4.0 mid-chat and long-context rows are not comparable to the full-size v0.5.0+ §6 results. The table numbers above (3 golden prompts) are unaffected.
@@ -74,6 +75,10 @@ Speeds are the median of 5 timed runs (after 3 warmups) on the fixed prompt set,
 **Hardware note:** The dev box (`dev-machine`: RTX 5080 16 GB, i7-14700K, 62 GiB RAM) uses standard DDR4 host RAM. Load times (`cudaMallocHost` pinning and packing of ~8.7 GiB of experts) and RAM-tier throughput numbers in the table above are therefore likely pessimistic compared to dual-channel systems.
 
 Later, and only if someone needs them: speculative decoding, a slim pack, the vision tower, multi-GPU.
+
+## Benchmark reference
+
+We use an external reference inference engine as the external performance reference we benchmark against on the same RTX 5080 hardware.
 
 ## License
 

@@ -239,7 +239,8 @@ The importer keys off `hf_quant_config.json` (source of truth) and
 - PLE: one FP8 block under `layers.1.ple.*` → `ngram` section + `ngram`
   header object (aux tensors lifted, not tensor records); `ple_layer_ids`
   is 1-based against the index;
-- MTP: top-level `mtp.*` prefix, fused `gate_up_proj`/`down_proj` keys;
+- MTP: top-level `mtp.*` prefix. Dense, norm, attention, shared-expert, router, and hyper-connection tensors stay BF16 (`CODEC_BF16`). The two routed-expert tensors (`mtp.layers.0.mlp.experts.gate_up_proj`, `mtp.layers.0.mlp.experts.down_proj`) are quantized per-expert from BF16 to `NVFP4_PLANES` (codec 256, 128×4 tiled E4M3 scales, per-expert FP32 `weight_scale_2` and `input_scale` records of shape `[256]`) using amax-based block scaling (ModelOpt NVFP4 recipe). This is lossy for the draft head only; the target model verifies every drafted token during speculative decoding.
+- Expert write order (contiguous gate|up): within each expert blob (1,769,472 bytes, 4 KiB aligned), the six blocks are laid out as `gate_codes`, `up_codes`, `gate_scales`, `up_scales`, `down_codes`, `down_scales`, enabling a single contiguous gate+up projection read or fused GPU kernel launch. Readers always index via `experts_layout.{gate,up,down}.{codes_off,scales_off}`.
 - `model.visual.*` (333 tensors) skipped — text-only v1;
 - `embed_tokens` + `lm_head.weight` → dense BF16 records.
 
