@@ -5,6 +5,7 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 ## [Unreleased]
 
 ### Added
+- `scripts/cloudbench.py`: runs the benchmark on a rented Vast.ai Blackwell GPU (offer filter and ranking, typed approval before renting, guaranteed destroy, time and price caps); results go to `docs/benchmarks/cloud/`. See docs/BENCHMARKING.md, "Cloud runs".
 - One program, `phonon`, with subcommands: `serve` (OpenAI-compatible server), `chat` (raw-prompt REPL), `run` (one-shot generation), `convert`, `inspect`, `verify` and `card`. Flag and environment variable names are unchanged.
 - `phonon serve` accepts the memory-tiering flags (`--vram-reserve`, `--max-vram`, `--ram-reserve`, `--max-ram`, `--vram-experts`, `--ram-experts`, `--ngram-location`, `--ngram-cache`, `--expert-profile`, `--calibrate`); before, the server read them only from `PHONON_*` variables.
 - `--help` works on every pack command (`phonon convert --help` and so on).
