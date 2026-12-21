@@ -655,3 +655,92 @@ impl PleStateGpu {
         std::mem::swap(&mut self.conv_state, &mut self.conv_snaps[accepted_idx]);
     }
 }
+
+/// Shared GPU weights for the layer-1 PLE block (uploaded once per Engine).
+pub struct PleWeightsGpu {
+    pub norm_key_w: phonon_kernels::DeviceBuf,
+    pub norm_query_w: phonon_kernels::DeviceBuf,
+    pub norm_conv_w: phonon_kernels::DeviceBuf,
+    pub conv1d_weight: phonon_kernels::DeviceBuf,
+}
+
+impl PleWeightsGpu {
+    pub fn new(
+        norm_key_w: &[f32],
+        norm_query_w: &[f32],
+        norm_conv_w: &[f32],
+        conv1d_weight: &[f32],
+    ) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        Ok(Self {
+            norm_key_w: phonon_kernels::upload_f32(norm_key_w).map_err(map_err)?,
+            norm_query_w: phonon_kernels::upload_f32(norm_query_w).map_err(map_err)?,
+            norm_conv_w: phonon_kernels::upload_f32(norm_conv_w).map_err(map_err)?,
+            conv1d_weight: phonon_kernels::upload_f32(conv1d_weight).map_err(map_err)?,
+        })
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        self.norm_key_w.len_bytes()
+            + self.norm_query_w.len_bytes()
+            + self.norm_conv_w.len_bytes()
+            + self.conv1d_weight.len_bytes()
+    }
+}
+
+/// Per-sequence GPU conv state for the layer-1 PLE block (~0.28 MiB per slot).
+pub struct PleConvStateGpu {
+    pub hc_hidden_size: usize,
+    pub conv_kernel: usize,
+    pub dilation: usize,
+    pub conv_state_len: usize,
+    pub conv_state: phonon_kernels::DeviceBuf,
+}
+
+impl PleConvStateGpu {
+    pub fn new(
+        hc_hidden_size: usize,
+        conv_kernel: usize,
+        ngram_size: usize,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let dilation = ngram_size;
+        let conv_state_len = (conv_kernel - 1) * dilation;
+        let mut conv_state =
+            phonon_kernels::alloc_bytes(hc_hidden_size * conv_state_len * 4).map_err(map_err)?;
+        let len = conv_state.len_bytes();
+        phonon_kernels::memset_zero_async(&mut conv_state, 0, len, stream).map_err(map_err)?;
+        Ok(Self {
+            hc_hidden_size,
+            conv_kernel,
+            dilation,
+            conv_state_len,
+            conv_state,
+        })
+    }
+
+    pub fn reset(&mut self, stream: &phonon_kernels::CudaStream) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let len = self.conv_state.len_bytes();
+        phonon_kernels::memset_zero_async(&mut self.conv_state, 0, len, stream).map_err(map_err)
+    }
+
+    pub fn alloc_snaps(
+        &self,
+        slots: usize,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<(Vec<phonon_kernels::DeviceBuf>, usize)> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let len = self.conv_state.len_bytes();
+        let mut snaps = Vec::with_capacity(slots);
+        let mut total = 0usize;
+        for _ in 0..slots {
+            let mut cs = phonon_kernels::alloc_bytes(len).map_err(map_err)?;
+            phonon_kernels::memset_zero_async(&mut cs, 0, len, stream).map_err(map_err)?;
+            total += len;
+            snaps.push(cs);
+        }
+        Ok((snaps, total))
+    }
+}

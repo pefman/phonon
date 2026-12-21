@@ -97,3 +97,37 @@ fn compat_binary_prints_hint() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("phonon serve"));
 }
+
+#[test]
+fn help_lists_max_running_flag() {
+    let out = std::process::Command::new(bin()).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("--max-running"), "missing --max-running in --help: {s}");
+    assert!(s.contains("PHONON_MAX_RUNNING"), "missing PHONON_MAX_RUNNING in --help: {s}");
+}
+
+#[test]
+fn invalid_max_running_is_rejected() {
+    for bad in ["0", "17", "abc"] {
+        let out = std::process::Command::new(bin())
+            .args(["--max-running", bad, "--model", "/nonexistent.phonon"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for --max-running {bad}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--max-running"), "unexpected stderr for {bad}: {err}");
+    }
+}
+
+#[test]
+fn invalid_max_running_env_is_rejected() {
+    let out = std::process::Command::new(bin())
+        .env("PHONON_MAX_RUNNING", "0")
+        .args(["--help"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("PHONON_MAX_RUNNING"), "unexpected stderr: {err}");
+}

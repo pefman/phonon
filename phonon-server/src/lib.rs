@@ -6,9 +6,10 @@ pub mod tier_flags;
 pub mod openai;
 pub mod parser;
 pub mod progress;
+pub mod scheduler;
 
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,10 +20,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use phonon_engine::engine::{Engine, GenerateOpts, SamplingOpts};
-use phonon_engine::hooks::HookBus;
 use phonon_engine::tokenizer::Tok;
 use serde_json::Value;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
@@ -33,19 +33,22 @@ use crate::openai::{
     HealthResponse, ModelObject, ModelsResponse, ToolCallDelta, ToolCallFunctionDelta, Usage,
 };
 use crate::parser::{OutputParser, ParseOutput};
+use crate::scheduler::{SchedulerHandle, SubmitRequest, TokenEvent};
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct AppState {
-    pub engine: Arc<Mutex<Engine>>,
+    pub scheduler: SchedulerHandle,
     /// Live stderr progress line (disabled unless enabled by the CLI).
     pub progress: Arc<progress::Progress>,
     pub tok: Arc<Tok>,
     pub model_id: String,
     pub max_seq_len: usize,
+    pub max_running: usize,
     pub mtp_active: bool,
     pub default_thinking: bool,
+    pub eos_token_id: u32,
     pub im_end_id: Option<u32>,
     pub created_ts: u64,
 }
@@ -61,17 +64,38 @@ impl AppState {
         model_id: impl Into<String>,
         default_thinking: bool,
     ) -> Self {
+        Self::with_options(
+            engine,
+            tok,
+            model_id,
+            default_thinking,
+            progress::Progress::disabled(),
+        )
+    }
+
+    pub fn with_options(
+        engine: Engine,
+        tok: Tok,
+        model_id: impl Into<String>,
+        default_thinking: bool,
+        progress: Arc<progress::Progress>,
+    ) -> Self {
         let max_seq_len = engine.max_seq_len();
+        let max_running = engine.max_running();
         let mtp_active = engine.mtp_active();
+        let eos_token_id = engine.eos_token_id();
         let im_end_id = tok.token_to_id("<|im_end|>");
+        let scheduler = SchedulerHandle::spawn(engine, progress.clone());
         Self {
-            engine: Arc::new(Mutex::new(engine)),
-            progress: progress::Progress::disabled(),
+            scheduler,
+            progress,
             tok: Arc::new(tok),
             model_id: model_id.into(),
             max_seq_len,
+            max_running,
             mtp_active,
             default_thinking,
+            eos_token_id,
             im_end_id,
             created_ts: now_unix(),
         }
@@ -131,6 +155,7 @@ async fn handle_models(State(state): State<AppState>) -> Json<ModelsResponse> {
             context_length: state.max_seq_len,
             max_model_len: state.max_seq_len,
             mtp: state.mtp_active,
+            max_running: state.max_running,
         }],
     })
 }
@@ -305,164 +330,214 @@ async fn handle_chat_completions(
     let pre_opened_think = effort.thinking_enabled();
     let im_end_id = state.im_end_id;
 
+    let eos_id = state.eos_token_id;
+    let mut stop_token_ids = vec![eos_id];
+    if let Some(im_end) = im_end_id {
+        if !stop_token_ids.contains(&im_end) {
+            stop_token_ids.push(im_end);
+        }
+    }
+
     if !stream {
-        let engine_arc = state.engine.clone();
+        let scheduler = state.scheduler.clone();
         let progress = state.progress.clone();
         let tok_arc = state.tok.clone();
         let req_id_bg = req_id.clone();
         let tools_bg = active_tools;
 
-        let res = tokio::task::spawn_blocking(
-            move || -> Result<(ChatResponseMessage, usize, usize, String), String> {
-                let prompt_ids = tok_arc
-                    .encode_ids(&prompt_text)
-                    .map_err(|e| format!("tokenize: {e}"))?;
-                let prompt_len = prompt_ids.len();
-                let ticket = progress.enqueue();
-                let mut eng = engine_arc.blocking_lock();
-                let rp = progress.begin(ticket, prompt_len);
-                let eos_id = eng.eos_token_id();
-                let gen_opts = GenerateOpts {
-                    max_tokens,
-                    stop_on_eos: true,
-                    record_routed_experts: false,
-                    sampling,
-                };
+        let prompt_ids = match tokio::task::spawn_blocking(move || {
+            tok_arc
+                .encode_ids(&prompt_text)
+                .map_err(|e| format!("tokenize: {e}"))
+        })
+        .await
+        {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}")),
+        };
+        let prompt_len = prompt_ids.len();
 
-                let mut acc_ids: Vec<u32> = Vec::with_capacity(max_tokens.min(4096));
-                let mut total_gen = 0usize;
-                let mut hit_stop = false;
+        let (token_tx, mut token_rx) = mpsc::unbounded_channel::<TokenEvent>();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let ticket = progress.enqueue();
+        let gen_opts = GenerateOpts {
+            max_tokens,
+            stop_on_eos: true,
+            record_routed_experts: false,
+            sampling,
+        };
+        if let Err(e) = scheduler.submit(SubmitRequest {
+            req_id: req_id_bg.clone(),
+            prompt_ids,
+            gen_opts,
+            stop_token_ids,
+            token_tx,
+            cancel_flag: cancel_flag.clone(),
+            queue_ticket: ticket,
+        }) {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
 
-                eng.generate_streaming(
-                    &prompt_ids,
-                    gen_opts,
-                    &mut HookBus::disabled(),
-                    |tid, _lp| {
-                        rp.token();
-                        total_gen += 1;
-                        if tid == eos_id || Some(tid) == im_end_id {
-                            hit_stop = true;
-                            return false;
-                        }
-                        acc_ids.push(tid);
-                        if !stop_seqs.is_empty() {
-                            if let Ok(full) = tok_arc.decode_ids_raw(&acc_ids) {
-                                if stop_seqs.iter().any(|s| !s.is_empty() && full.ends_with(s)) {
-                                    hit_stop = true;
-                                    return false;
-                                }
+        let mut acc_ids: Vec<u32> = Vec::with_capacity(max_tokens.min(4096));
+        let mut total_gen = 0usize;
+        let mut hit_stop = false;
+        let tok_arc = state.tok.clone();
+
+        while let Some(ev) = token_rx.recv().await {
+            match ev {
+                TokenEvent::Token { token_id: tid, .. } => {
+                    total_gen += 1;
+                    if tid == eos_id || Some(tid) == im_end_id {
+                        hit_stop = true;
+                        cancel_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    acc_ids.push(tid);
+                    if !stop_seqs.is_empty() {
+                        if let Ok(full) = tok_arc.decode_ids_raw(&acc_ids) {
+                            if stop_seqs.iter().any(|s| !s.is_empty() && full.ends_with(s)) {
+                                hit_stop = true;
+                                cancel_flag.store(true, Ordering::Relaxed);
+                                break;
                             }
-                        }
-                        true
-                    },
-                )
-                .map_err(|e| format!("generate: {e}"))?;
-
-                let mut raw_text = tok_arc
-                    .decode_ids_raw(&acc_ids)
-                    .map_err(|e| format!("decode: {e}"))?;
-                for s in &stop_seqs {
-                    if !s.is_empty() {
-                        if let Some(idx) = raw_text.find(s) {
-                            raw_text.truncate(idx);
-                            hit_stop = true;
                         }
                     }
                 }
-
-                let tools_count = tools_bg.len();
-                let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
-                let mut parsed = parser.feed(&raw_text);
-                let tail = parser.finish();
-                parsed.reasoning.push_str(&tail.reasoning);
-                parsed.content.push_str(&tail.content);
-                parsed.tool_calls.extend(tail.tool_calls);
-
-                let has_tools = !parsed.tool_calls.is_empty();
-                let finish_reason = if has_tools {
-                    "tool_calls"
-                } else if hit_stop {
-                    "stop"
-                } else {
-                    "length"
+                TokenEvent::Done => break,
+                TokenEvent::Error(e) => {
+                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, e);
                 }
-                .to_string();
-
-                let content = if has_tools && parsed.content.trim().is_empty() {
-                    None
-                } else {
-                    Some(parsed.content)
-                };
-                let reasoning_content = if parsed.reasoning.is_empty() {
-                    None
-                } else {
-                    Some(parsed.reasoning)
-                };
-                let tool_calls = if parsed.tool_calls.is_empty() {
-                    None
-                } else {
-                    Some(parsed.tool_calls)
-                };
-
-                let msg = ChatResponseMessage {
-                    role: "assistant".into(),
-                    content,
-                    reasoning_content,
-                    tool_calls,
-                };
-                rp.finish();
-                progress.log_line(&format!("phonon-server: req={} stream=false effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}", req_id_bg, effort.as_str(), tools_count, prompt_len, total_gen, msg.tool_calls.as_ref().map(|v| v.len()).unwrap_or(0), finish_reason));
-                Ok((msg, prompt_len, total_gen, finish_reason))
-            },
-        )
-        .await;
-
-        match res {
-            Ok(Ok((message, prompt_tokens, completion_tokens, finish_reason))) => Json(
-                ChatCompletionResponse {
-                    id: req_id,
-                    object: "chat.completion",
-                    created,
-                    model,
-                    choices: vec![ChatChoice {
-                        index: 0,
-                        message,
-                        finish_reason,
-                    }],
-                    usage: Usage {
-                        prompt_tokens,
-                        completion_tokens,
-                        total_tokens: prompt_tokens + completion_tokens,
-                    },
-                },
-            )
-            .into_response(),
-            Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-            Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}")),
+            }
         }
+
+        let mut raw_text = match tok_arc.decode_ids_raw(&acc_ids) {
+            Ok(s) => s,
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("decode: {e}")),
+        };
+        for s in &stop_seqs {
+            if !s.is_empty() {
+                if let Some(idx) = raw_text.find(s) {
+                    raw_text.truncate(idx);
+                    hit_stop = true;
+                }
+            }
+        }
+
+        let tools_count = tools_bg.len();
+        let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
+        let mut parsed = parser.feed(&raw_text);
+        let tail = parser.finish();
+        parsed.reasoning.push_str(&tail.reasoning);
+        parsed.content.push_str(&tail.content);
+        parsed.tool_calls.extend(tail.tool_calls);
+
+        let has_tools = !parsed.tool_calls.is_empty();
+        let finish_reason = if has_tools {
+            "tool_calls"
+        } else if hit_stop {
+            "stop"
+        } else {
+            "length"
+        }
+        .to_string();
+
+        let content = if has_tools && parsed.content.trim().is_empty() {
+            None
+        } else {
+            Some(parsed.content)
+        };
+        let reasoning_content = if parsed.reasoning.is_empty() {
+            None
+        } else {
+            Some(parsed.reasoning)
+        };
+        let tool_calls = if parsed.tool_calls.is_empty() {
+            None
+        } else {
+            Some(parsed.tool_calls)
+        };
+
+        let message = ChatResponseMessage {
+            role: "assistant".into(),
+            content,
+            reasoning_content,
+            tool_calls,
+        };
+        progress.log_line(&format!(
+            "phonon-server: req={} stream=false effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}",
+            req_id_bg,
+            effort.as_str(),
+            tools_count,
+            prompt_len,
+            total_gen,
+            message.tool_calls.as_ref().map(|v| v.len()).unwrap_or(0),
+            finish_reason
+        ));
+
+        Json(ChatCompletionResponse {
+            id: req_id,
+            object: "chat.completion",
+            created,
+            model,
+            choices: vec![ChatChoice {
+                index: 0,
+                message,
+                finish_reason,
+            }],
+            usage: Usage {
+                prompt_tokens: prompt_len,
+                completion_tokens: total_gen,
+                total_tokens: prompt_len + total_gen,
+            },
+        })
+        .into_response()
     } else {
         let (tx, rx) = mpsc::unbounded_channel::<Event>();
-        let engine_arc = state.engine.clone();
+        let scheduler = state.scheduler.clone();
         let progress = state.progress.clone();
         let tok_arc = state.tok.clone();
         let req_id_bg = req_id.clone();
         let model_bg = model.clone();
         let tools_bg = active_tools;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_for_stream = cancel_flag.clone();
 
-        tokio::task::spawn_blocking(move || {
-            let prompt_ids = match tok_arc.encode_ids(&prompt_text) {
-                Ok(ids) => ids,
-                Err(e) => {
+        tokio::spawn(async move {
+            let tok_enc = tok_arc.clone();
+            let prompt_ids = match tokio::task::spawn_blocking(move || tok_enc.encode_ids(&prompt_text)).await {
+                Ok(Ok(ids)) => ids,
+                Ok(Err(e)) => {
                     let _ = tx.send(Event::default().data(format!("{{\"error\":\"tokenize: {e}\"}}")));
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::default().data(format!("{{\"error\":\"task join: {e}\"}}")));
                     return;
                 }
             };
             let prompt_tokens = prompt_ids.len();
 
+            let (token_tx, mut token_rx) = mpsc::unbounded_channel::<TokenEvent>();
             let ticket = progress.enqueue();
-            let mut eng = engine_arc.blocking_lock();
-            let rp = progress.begin(ticket, prompt_tokens);
-            let eos_id = eng.eos_token_id();
+            let gen_opts = GenerateOpts {
+                max_tokens,
+                stop_on_eos: true,
+                record_routed_experts: false,
+                sampling,
+            };
+            if let Err(e) = scheduler.submit(SubmitRequest {
+                req_id: req_id_bg.clone(),
+                prompt_ids,
+                gen_opts,
+                stop_token_ids,
+                token_tx,
+                cancel_flag: cancel_flag.clone(),
+                queue_ticket: ticket,
+            }) {
+                let _ = tx.send(Event::default().data(format!("{{\"error\":\"{e}\"}}")));
+                return;
+            }
 
             let init_chunk = ChatCompletionChunk {
                 id: req_id_bg.clone(),
@@ -481,6 +556,7 @@ async fn handle_chat_completions(
             };
             if let Ok(s) = serde_json::to_string(&init_chunk) {
                 if tx.send(Event::default().data(s)).is_err() {
+                    cancel_flag.store(true, Ordering::Relaxed);
                     return;
                 }
             }
@@ -488,68 +564,70 @@ async fn handle_chat_completions(
             let mut acc_ids: Vec<u32> = Vec::with_capacity(max_tokens.min(4096));
             let mut prev_text = String::new();
             let mut hit_stop = false;
+            let mut hit_error = false;
             let mut completion_tokens = 0usize;
             let tools_count = tools_bg.len();
-                let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
+            let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
             let mut next_stream_tool_idx = 0usize;
 
-            let gen_opts = GenerateOpts {
-                max_tokens,
-                stop_on_eos: true,
-                record_routed_experts: false,
-                sampling,
-            };
-
-            let gen_res = eng.generate_streaming(
-                &prompt_ids,
-                gen_opts,
-                &mut HookBus::disabled(),
-                |tid, _lp| {
-                    rp.token();
-                    completion_tokens += 1;
-                    if tid == eos_id || Some(tid) == im_end_id {
-                        hit_stop = true;
-                        return false;
-                    }
-                    acc_ids.push(tid);
-                    let Ok(full) = tok_arc.decode_ids_raw(&acc_ids) else {
-                        return true;
-                    };
-                    if full.len() <= prev_text.len() || !full.is_char_boundary(prev_text.len()) {
-                        return true;
-                    }
-                    let mut delta = full[prev_text.len()..].to_string();
-                    prev_text = full;
-
-                    for s in &stop_seqs {
-                        if !s.is_empty() && prev_text.ends_with(s) {
+            while let Some(ev) = token_rx.recv().await {
+                match ev {
+                    TokenEvent::Token { token_id: tid, .. } => {
+                        completion_tokens += 1;
+                        if tid == eos_id || Some(tid) == im_end_id {
                             hit_stop = true;
-                            if delta.ends_with(s) {
-                                let new_len = delta.len() - s.len();
-                                delta.truncate(new_len);
+                            cancel_flag.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        acc_ids.push(tid);
+                        let Ok(full) = tok_arc.decode_ids_raw(&acc_ids) else {
+                            continue;
+                        };
+                        if full.len() <= prev_text.len() || !full.is_char_boundary(prev_text.len()) {
+                            continue;
+                        }
+                        let mut delta = full[prev_text.len()..].to_string();
+                        prev_text = full;
+
+                        for s in &stop_seqs {
+                            if !s.is_empty() && prev_text.ends_with(s) {
+                                hit_stop = true;
+                                if delta.ends_with(s) {
+                                    let new_len = delta.len() - s.len();
+                                    delta.truncate(new_len);
+                                }
+                                break;
                             }
+                        }
+
+                        if !delta.is_empty() {
+                            let parsed = parser.feed(&delta);
+                            if !parsed.is_empty()
+                                && !emit_parse_output(
+                                    &tx,
+                                    &req_id_bg,
+                                    created,
+                                    &model_bg,
+                                    parsed,
+                                    &mut next_stream_tool_idx,
+                                )
+                            {
+                                cancel_flag.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                        if hit_stop {
+                            cancel_flag.store(true, Ordering::Relaxed);
                             break;
                         }
                     }
-
-                    if !delta.is_empty() {
-                        let parsed = parser.feed(&delta);
-                        if !parsed.is_empty()
-                            && !emit_parse_output(
-                                &tx,
-                                &req_id_bg,
-                                created,
-                                &model_bg,
-                                parsed,
-                                &mut next_stream_tool_idx,
-                            )
-                        {
-                            return false;
-                        }
+                    TokenEvent::Done => break,
+                    TokenEvent::Error(_) => {
+                        hit_error = true;
+                        break;
                     }
-                    !hit_stop
-                },
-            );
+                }
+            }
 
             let tail = parser.finish();
             if !tail.is_empty() {
@@ -565,12 +643,10 @@ async fn handle_chat_completions(
 
             let finish_reason = if parser.tool_call_count() > 0 {
                 "tool_calls"
+            } else if hit_stop || hit_error {
+                "stop"
             } else {
-                match gen_res {
-                    Ok(_) if hit_stop => "stop",
-                    Ok(_) => "length",
-                    Err(_) => "stop",
-                }
+                "length"
             };
 
             let final_chunk = ChatCompletionChunk {
@@ -607,12 +683,30 @@ async fn handle_chat_completions(
                 }
             }
 
-            rp.finish();
-            progress.log_line(&format!("phonon-server: req={} stream=true effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}", req_id_bg, effort.as_str(), tools_count, prompt_tokens, completion_tokens, parser.tool_call_count(), finish_reason));
+            progress.log_line(&format!(
+                "phonon-server: req={} stream=true effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}",
+                req_id_bg,
+                effort.as_str(),
+                tools_count,
+                prompt_tokens,
+                completion_tokens,
+                parser.tool_call_count(),
+                finish_reason
+            ));
             let _ = tx.send(Event::default().data("[DONE]"));
         });
 
-        let stream = UnboundedReceiverStream::new(rx).map(Ok::<Event, Infallible>);
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let guard = CancelOnDrop(cancel_for_stream);
+        let stream = UnboundedReceiverStream::new(rx).map(move |ev| {
+            let _keep = &guard;
+            Ok::<Event, Infallible>(ev)
+        });
         Sse::new(stream)
             .keep_alive(KeepAlive::default())
             .into_response()

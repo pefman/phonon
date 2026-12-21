@@ -232,6 +232,7 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
         tier: cli.tier,
         mtp: cli.mtp,
         mtp_draft: cli.mtp_draft,
+            max_running: 1,
     };
     let mut engine = Engine::load(&cli.model, Some(&tokenizer_dir), opts)
         .map_err(|e| format!("failed to load engine: {e}"))?;

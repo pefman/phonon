@@ -160,6 +160,7 @@ pub struct ModelObject {
     pub context_length: usize,
     pub max_model_len: usize,
     pub mtp: bool,
+    pub max_running: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +251,7 @@ mod tests {
                 context_length: 131072,
                 max_model_len: 131072,
                 mtp: false,
+                max_running: 1,
             }],
         };
         let v: serde_json::Value = serde_json::to_value(&models).unwrap();

@@ -31,6 +31,7 @@ Options:
   --progress <on|off>            Live per-request progress line on stderr (env PHONON_PROGRESS; default: on when stderr is a terminal)
   --mtp <on|off>                 MTP speculative decoding (default: off)
   --mtp-draft <1|2|3>            MTP draft tokens per step (default: 1)
+  --max-running <N>              Max concurrent requests for continuous batching (env PHONON_MAX_RUNNING; 1..=16, default: 1)
 
 Memory tiering:
 {TIER_FLAGS_HELP}
@@ -88,6 +89,16 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
     };
     let mut mtp = false;
     let mut mtp_draft = 1usize;
+    let mut max_running: usize = match std::env::var("PHONON_MAX_RUNNING") {
+        Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
+            Ok(n) if (1..=16).contains(&n) => n,
+            _ => {
+                eprintln!("phonon-server: invalid PHONON_MAX_RUNNING={v:?} (expected integer 1..=16)");
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => 1,
+    };
     let mut default_thinking = match std::env::var("PHONON_THINKING") {
         Ok(val) if !val.trim().is_empty() => match parse_thinking_flag(&val) {
             Some(b) => b,
@@ -232,6 +243,20 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                 }
                 i += 2;
             }
+            "--max-running" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("phonon-server: --max-running requires an integer 1..=16\n\n{usage}");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<usize>() {
+                    Ok(n) if (1..=16).contains(&n) => max_running = n,
+                    _ => {
+                        eprintln!("phonon-server: invalid --max-running '{val}' (expected integer 1..=16)\n\n{usage}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             "--thinking" => {
                 match args.get(i + 1).and_then(|s| parse_thinking_flag(s)) {
                     Some(b) => default_thinking = b,
@@ -279,13 +304,14 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
     };
 
     eprintln!(
-        "phonon-server: loading {} (kv={:?}, context={}, thinking={})...",
+        "phonon-server: loading {} (kv={:?}, context={}, thinking={}, max_running={})...",
         model.display(),
         kv_mode,
         context,
-        if default_thinking { "on" } else { "off" }
+        if default_thinking { "on" } else { "off" },
+        max_running
     );
-    let mut engine = match Engine::load(
+    let engine = match Engine::load(
         &model,
         Some(&tokenizer),
         EngineOpts {
@@ -294,6 +320,7 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
             tier,
             mtp,
             mtp_draft,
+            max_running,
             ..Default::default()
         },
     ) {
@@ -305,13 +332,8 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
     };
 
     let progress = crate::progress::Progress::new(progress_mode.unwrap_or_else(crate::progress::auto_enabled));
-    if progress.enabled() {
-        engine.set_prefill_progress(Some(progress.prefill_counter()));
-    }
     let addr: SocketAddr = format!("{host}:{port}").parse().expect("valid host:port");
-    let state = AppState::with_thinking(engine, tok, model_id, default_thinking);
-    let mut state = state;
-    state.progress = progress;
+    let state = AppState::with_options(engine, tok, model_id, default_thinking, progress);
     let app = build_router(state);
 
     let listener = match tokio::net::TcpListener::bind(addr).await {

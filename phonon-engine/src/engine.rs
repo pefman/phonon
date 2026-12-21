@@ -22,7 +22,8 @@ use crate::moe::{eval_w4a4_expert, topk_softmax, ExpertProjView};
 use crate::moe_gpu::{ExpertSlotLayout, MoeWorkspace};
 use crate::mtp::{logits_to_top_p_probs, sample_from_probs, speculative_reject_step, MtpRuntime, MtpStats, MtpWeightsGpu, MTP_MAX_DRAFT};
 use crate::ple::{
-    compute_ngram_ids, ple_dilated_conv_seq, ple_gate_cpu, NgramStore, PleState, PleStateGpu,
+    compute_ngram_ids, ple_dilated_conv_seq, ple_gate_cpu, NgramStore, PleConvStateGpu, PleState,
+    PleWeightsGpu,
 };
 use crate::qsa::{qsa_core_forward, QsaConfig, QsaGpuWorkspace, QsaWeightsGpu};
 use crate::registry::{LayerKind, Registry};
@@ -45,6 +46,8 @@ pub struct EngineOpts {
     pub mtp: bool,
     /// Number of MTP draft tokens per speculative step (1..=3, default 1).
     pub mtp_draft: usize,
+    /// Maximum concurrent sequences for continuous batching (1..=16, default 1).
+    pub max_running: usize,
 }
 
 impl Default for EngineOpts {
@@ -57,6 +60,7 @@ impl Default for EngineOpts {
             tier: TierOpts::from_env().unwrap_or_default(),
             mtp: false,
             mtp_draft: 1,
+            max_running: 1,
         }
     }
 }
@@ -170,6 +174,19 @@ enum MtpDraftOut {
     Logits(Vec<f32>),
 }
 
+/// Per-sequence mutable state (KV cache, GDN recurrent state, PLE conv state, cursor).
+pub struct SeqSlot {
+    pub(crate) gdn_states: Vec<Option<GdnState>>,
+    pub(crate) kv_caches: Vec<Option<KvCache>>,
+    pub(crate) gdn_states_gpu: Vec<Option<GdnStateGpu>>,
+    pub(crate) kv_caches_gpu: Vec<Option<KvCacheGpu>>,
+    pub(crate) ple_state: PleState,
+    pub(crate) ple_state_gpu: Option<PleConvStateGpu>,
+    pub(crate) pos_cursor: usize,
+    /// Per-slot CUDA graph execs for GDN decode (embed this slot's state pointers).
+    pub(crate) decode_gdn_pre_router: Vec<Option<phonon_kernels::CudaGraphExec>>,
+}
+
 /// Loaded Qwen4-35B-A3B-NVFP4 inference engine.
 pub struct Engine {
     reg: Registry,
@@ -180,17 +197,13 @@ pub struct Engine {
     vram_mats: HashMap<String, DenseMat>,
     /// Pre-decoded f32 1D / small weights (norms, biases, conv1d, A_log, dt_bias, HC weights).
     f32_weights: HashMap<String, Vec<f32>>,
-    // Per-sequence recurrent / KV states (reset between prompts).
-    gdn_states: Vec<Option<GdnState>>,
-    kv_caches: Vec<Option<KvCache>>,
-    gdn_states_gpu: Vec<Option<GdnStateGpu>>,
+    /// Per-sequence slots (length == opts.max_running).
+    slots: Vec<SeqSlot>,
     gdn_weights_gpu: Vec<Option<GdnWeightsGpu>>,
     gdn_ws: Option<GdnGpuWorkspace>,
-    kv_caches_gpu: Vec<Option<KvCacheGpu>>,
     qsa_weights_gpu: Vec<Option<QsaWeightsGpu>>,
     qsa_ws: Option<QsaGpuWorkspace>,
-    ple_state: PleState,
-    ple_state_gpu: Option<PleStateGpu>,
+    ple_weights_gpu: Option<PleWeightsGpu>,
     chain_ws: Option<ChainWorkspace>,
     moe_ws: Option<MoeWorkspace>,
     hc_ws: Option<HcWorkspace>,
@@ -199,11 +212,15 @@ pub struct Engine {
     ngram_store: NgramStore,
     tier_plan: TierPlan,
     observed_profile: ExpertProfile,
-    pos_cursor: usize,
     prefill_chunk: usize,
     /// Optional progress sink: prompt tokens prefilled so far (bumped once per chunk).
     prefill_progress: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Optional cancellation flag checked between prefill chunks.
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     mtp: Option<MtpRuntime>,
+    /// Shared MTP rollback snapshot rings (1 set total, used whenever active_slots == 1).
+    mtp_gdn_snaps: Vec<Option<(Vec<DeviceBuf>, Vec<DeviceBuf>)>>,
+    mtp_ple_snaps: Vec<DeviceBuf>,
     mtp_snap_vram_bytes: usize,
     last_chain_cur_is_a: bool,
 }
@@ -212,6 +229,10 @@ impl Engine {
     /// Report prefill progress (tokens done) into the counter after each prefill chunk.
     pub fn set_prefill_progress(&mut self, counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>) {
         self.prefill_progress = counter;
+    }
+
+    pub fn set_cancel_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.cancel_flag = flag;
     }
 
     /// Load pack + optional tokenizer and upload resident dense weights to VRAM.
@@ -231,8 +252,17 @@ impl Engine {
             None => None,
         };
 
+        if opts.max_running == 0 || opts.max_running > 16 {
+            return Err(EngineError::Invalid(format!(
+                "--max-running must be between 1 and 16 (got {})",
+                opts.max_running
+            )));
+        }
+        let max_running = opts.max_running;
+
         let qsa_cfg_pre = QsaConfig::qwen4_default();
         let num_qsa_layers = reg.layers.iter().filter(|l| l.kind == LayerKind::Qsa).count();
+        let num_gdn_layers = reg.layers.iter().filter(|l| l.kind == LayerKind::Gdn).count();
         let kv_budget = kv_vram_budget_bytes(
             num_qsa_layers,
             qsa_cfg_pre.num_kv_heads,
@@ -240,11 +270,61 @@ impl Engine {
             opts.max_seq_len,
             opts.kv_mode,
         );
+        let gdn_per_slot_bytes = num_gdn_layers * (8192 * 3 + 32 * 128 * 128) * 4;
+        let ple_per_slot_bytes = (reg.dims.hc_count * reg.dims.hidden_size)
+            * ((reg.dims.ple_conv_kernel_size - 1) * reg.dims.ngram_size)
+            * 4;
+        let per_slot_state_bytes = gdn_per_slot_bytes + ple_per_slot_bytes;
+        let per_slot_total_bytes = kv_budget + per_slot_state_bytes;
+        let total_kv_budget = kv_budget * max_running;
+        let layout_pre = ExpertSlotLayout::for_dims(
+            reg.dims.hidden_size,
+            reg.dims.moe_intermediate_size,
+        );
 
-        // Pre-dense VRAM check: ensure dense BF16 (~4.48 GiB) + KV + reserve fit before uploading.
+        // Pre-dense VRAM check: ensure dense BF16 (~4.48 GiB) + slots + reserve + 1024-expert floor fit.
         if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
-            if let Ok((pre_free, _)) = phonon_kernels::mem_get_info() {
-                check_pre_dense_vram(pre_free, 4586 * MIB, kv_budget, &opts.tier)?;
+            if let Ok((pre_free, pre_total)) = phonon_kernels::mem_get_info() {
+                if max_running > 1 {
+                    let effective_total = opts
+                        .tier
+                        .max_vram_mib
+                        .map(|m| m * MIB)
+                        .unwrap_or(pre_total);
+                    let ws_est_mib = if effective_total / MIB >= 14 * 1024 { 720 } else { 290 };
+                    let base_est = (4586 + ws_est_mib + 260) * MIB;
+                    let reserve = opts.tier.vram_reserve_mib * MIB;
+                    let avail = if opts.tier.max_vram_mib.is_some() {
+                        effective_total.saturating_sub(base_est + reserve)
+                    } else {
+                        pre_free.saturating_sub(base_est + reserve)
+                    };
+                    let min_experts = 1024usize;
+                    let experts_for = |n: usize| -> usize {
+                        avail.saturating_sub(n * per_slot_total_bytes) / layout_pre.stride_bytes
+                    };
+                    if experts_for(max_running) < min_experts {
+                        let max_fit = (1..max_running)
+                            .rev()
+                            .find(|&n| experts_for(n) >= min_experts)
+                            .unwrap_or(1);
+                        return Err(EngineError::Invalid(format!(
+                            "--max-running {max_running} at --context {} needs {:.1} MiB/slot ({:.1} MiB total), leaving only {} VRAM experts (< {min_experts} floor with {} MiB reserve on {:.2} GiB VRAM); largest --max-running that fits is {max_fit} (or lower --context)",
+                            opts.max_seq_len,
+                            per_slot_total_bytes as f64 / MIB as f64,
+                            (max_running * per_slot_total_bytes) as f64 / MIB as f64,
+                            experts_for(max_running),
+                            opts.tier.vram_reserve_mib,
+                            effective_total as f64 / (1024.0 * 1024.0 * 1024.0),
+                        )));
+                    }
+                }
+                check_pre_dense_vram(
+                    pre_free,
+                    4586 * MIB,
+                    total_kv_budget + per_slot_state_bytes * max_running.saturating_sub(1),
+                    &opts.tier,
+                )?;
             }
         }
 
@@ -278,9 +358,6 @@ impl Engine {
         let gdn_cfg = GdnConfig::qwen4_default();
         let qsa_cfg = QsaConfig::qwen4_default();
         let use_gpu_attn = opts.upload_dense_to_vram && phonon_kernels::has_cuda();
-        let mut gdn_states = Vec::with_capacity(reg.dims.num_layers);
-        let mut kv_caches = Vec::with_capacity(reg.dims.num_layers);
-        let mut gdn_states_gpu = Vec::with_capacity(reg.dims.num_layers);
         let mut gdn_weights_gpu = Vec::with_capacity(reg.dims.num_layers);
         let mut qsa_weights_gpu = Vec::with_capacity(reg.dims.num_layers);
         let prefill_chunk = if let Ok(v) = std::env::var("PHONON_PREFILL_CHUNK") {
@@ -313,8 +390,6 @@ impl Engine {
                 LayerKind::Gdn => {
                     if use_gpu_attn {
                         let g = l.gdn.as_ref().unwrap();
-                        let st = GdnStateGpu::new(gdn_cfg, &gdn_ws.as_ref().unwrap().stream)?;
-                        attn_vram_bytes += (8192 * 3 + 32 * 128 * 128) * 4;
                         let gw_host = GdnWeights {
                             conv1d_weight: f32_weights.get(&g.conv1d_weight).unwrap(),
                             a_log: f32_weights.get(&g.a_log).unwrap(),
@@ -322,15 +397,9 @@ impl Engine {
                             norm_weight: f32_weights.get(&g.norm_weight).unwrap(),
                         };
                         let gw = GdnWeightsGpu::upload(&gw_host)?;
-                        gdn_states.push(None);
-                        kv_caches.push(None);
-                        gdn_states_gpu.push(Some(st));
                         gdn_weights_gpu.push(Some(gw));
                         qsa_weights_gpu.push(None);
                     } else {
-                        gdn_states.push(Some(GdnState::new(GdnConfig::qwen4_default())));
-                        kv_caches.push(None);
-                        gdn_states_gpu.push(None);
                         gdn_weights_gpu.push(None);
                         qsa_weights_gpu.push(None);
                     }
@@ -342,39 +411,15 @@ impl Engine {
                             f32_weights.get(&q.q_norm).unwrap(),
                             f32_weights.get(&q.k_norm).unwrap(),
                         )?;
-                        gdn_states.push(None);
-                        kv_caches.push(None);
-                        gdn_states_gpu.push(None);
                         gdn_weights_gpu.push(None);
                         qsa_weights_gpu.push(Some(qw));
                     } else {
-                        gdn_states.push(None);
-                        kv_caches.push(Some(KvCache::new(
-                            opts.kv_mode,
-                            qsa_cfg.num_kv_heads,
-                            qsa_cfg.head_dim,
-                            opts.max_seq_len,
-                            qsa_cfg.indexer_compress_ratio,
-                            qsa_cfg.indexer_head_dim,
-                        )));
-                        gdn_states_gpu.push(None);
                         gdn_weights_gpu.push(None);
                         qsa_weights_gpu.push(None);
                     }
                 }
             }
         }
-        if let Some(ref ws) = gdn_ws {
-            phonon_kernels::stream_sync(&ws.stream)
-                .map_err(|e| EngineError::Cuda(e.to_string()))?;
-        }
-
-        let ple_state = PleState::new(
-            reg.dims.hc_count * reg.dims.hidden_size,
-            reg.dims.ple_conv_kernel_size,
-            reg.dims.ngram_size,
-            reg.dims.eos_token_id,
-        );
 
         let moe_ws = if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
             Some(MoeWorkspace::new(
@@ -431,22 +476,134 @@ impl Engine {
             .iter()
             .find_map(|l| l.ple.as_ref())
             .ok_or_else(|| EngineError::Invalid("missing PLE layer in registry".into()))?;
-        let mut ple_state_gpu = if let Some(ref cws) = chain_ws {
-            let pg = PleStateGpu::new(
-                reg.dims.hc_count * reg.dims.hidden_size,
-                reg.dims.ple_conv_kernel_size,
-                reg.dims.ngram_size,
+        let ple_weights_gpu = if chain_ws.is_some() {
+            Some(PleWeightsGpu::new(
                 f32_weights.get(&ple_layer.norm_key).unwrap(),
                 f32_weights.get(&ple_layer.norm_query).unwrap(),
                 f32_weights.get(&ple_layer.norm_conv).unwrap(),
                 f32_weights.get(&ple_layer.conv1d_weight).unwrap(),
-                &cws.stream,
-            )?;
-            phonon_kernels::stream_sync(&cws.stream).map_err(|e| EngineError::Cuda(e.to_string()))?;
-            Some(pg)
+            )?)
         } else {
             None
         };
+
+        // Exact post-workspace VRAM floor check for --max-running > 1 before allocating slots.
+        if max_running > 1 && use_gpu_attn {
+            let (pre_free, pre_total) = phonon_kernels::mem_get_info()
+                .map_err(|e| EngineError::Cuda(format!("cudaMemGetInfo: {e}")))?;
+            let effective_total = opts
+                .tier
+                .max_vram_mib
+                .map(|m| m * MIB)
+                .unwrap_or(pre_total);
+            let reserve = opts.tier.vram_reserve_mib * MIB;
+            let ws_mib_pre = if prefill_chunk > 1024 { 720 } else { 290 };
+            let base_without_slots = dense_vram_bytes + (ws_mib_pre + 260) * MIB;
+            let avail = if opts.tier.max_vram_mib.is_some() {
+                effective_total.saturating_sub(base_without_slots + reserve)
+            } else {
+                pre_free.saturating_sub(reserve)
+            };
+            let min_experts = 1024usize;
+            let experts_for = |n: usize| -> usize {
+                avail.saturating_sub(n * per_slot_total_bytes) / layout.stride_bytes
+            };
+            if experts_for(max_running) < min_experts {
+                let max_fit = (1..max_running)
+                    .rev()
+                    .find(|&n| experts_for(n) >= min_experts)
+                    .unwrap_or(1);
+                return Err(EngineError::Invalid(format!(
+                    "--max-running {max_running} at --context {} needs {:.1} MiB/slot ({:.1} MiB total), leaving only {} VRAM experts (< {min_experts} floor with {} MiB reserve on {:.2} GiB VRAM); largest --max-running that fits is {max_fit} (or lower --context)",
+                    opts.max_seq_len,
+                    per_slot_total_bytes as f64 / MIB as f64,
+                    (max_running * per_slot_total_bytes) as f64 / MIB as f64,
+                    experts_for(max_running),
+                    opts.tier.vram_reserve_mib,
+                    effective_total as f64 / (1024.0 * 1024.0 * 1024.0),
+                )));
+            }
+        }
+
+        // Allocate per-sequence GDN and PLE states for all max_running slots BEFORE mem_get_info().
+        let mut slots: Vec<SeqSlot> = Vec::with_capacity(max_running);
+        for _ in 0..max_running {
+            let mut gdn_states = Vec::with_capacity(reg.dims.num_layers);
+            let mut kv_caches = Vec::with_capacity(reg.dims.num_layers);
+            let mut gdn_states_gpu = Vec::with_capacity(reg.dims.num_layers);
+            for l in &reg.layers {
+                match l.kind {
+                    LayerKind::Gdn => {
+                        if use_gpu_attn {
+                            let st = GdnStateGpu::new(gdn_cfg, &gdn_ws.as_ref().unwrap().stream)?;
+                            attn_vram_bytes += (8192 * 3 + 32 * 128 * 128) * 4;
+                            gdn_states.push(None);
+                            kv_caches.push(None);
+                            gdn_states_gpu.push(Some(st));
+                        } else {
+                            gdn_states.push(Some(GdnState::new(GdnConfig::qwen4_default())));
+                            kv_caches.push(None);
+                            gdn_states_gpu.push(None);
+                        }
+                    }
+                    LayerKind::Qsa => {
+                        if use_gpu_attn {
+                            gdn_states.push(None);
+                            kv_caches.push(None);
+                            gdn_states_gpu.push(None);
+                        } else {
+                            gdn_states.push(None);
+                            kv_caches.push(Some(KvCache::new(
+                                opts.kv_mode,
+                                qsa_cfg.num_kv_heads,
+                                qsa_cfg.head_dim,
+                                opts.max_seq_len,
+                                qsa_cfg.indexer_compress_ratio,
+                                qsa_cfg.indexer_head_dim,
+                            )));
+                            gdn_states_gpu.push(None);
+                        }
+                    }
+                }
+            }
+            let ple_state = PleState::new(
+                reg.dims.hc_count * reg.dims.hidden_size,
+                reg.dims.ple_conv_kernel_size,
+                reg.dims.ngram_size,
+                reg.dims.eos_token_id,
+            );
+            let ple_state_gpu = if let Some(ref cws) = chain_ws {
+                let pg = PleConvStateGpu::new(
+                    reg.dims.hc_count * reg.dims.hidden_size,
+                    reg.dims.ple_conv_kernel_size,
+                    reg.dims.ngram_size,
+                    &cws.stream,
+                )?;
+                attn_vram_bytes += pg.conv_state.len_bytes();
+                Some(pg)
+            } else {
+                None
+            };
+            slots.push(SeqSlot {
+                gdn_states,
+                kv_caches,
+                gdn_states_gpu,
+                kv_caches_gpu: Vec::with_capacity(reg.dims.num_layers),
+                ple_state,
+                ple_state_gpu,
+                pos_cursor: 0,
+                decode_gdn_pre_router: Vec::new(),
+            });
+        }
+        if let Some(ref ws) = gdn_ws {
+            phonon_kernels::stream_sync(&ws.stream)
+                .map_err(|e| EngineError::Cuda(e.to_string()))?;
+        }
+        if let Some(ref cws) = chain_ws {
+            phonon_kernels::stream_sync(&cws.stream)
+                .map_err(|e| EngineError::Cuda(e.to_string()))?;
+        }
+
         let ngram_info = weights
             .ngram_info()
             .ok_or_else(|| EngineError::Invalid("missing ngram header info".into()))?
@@ -458,15 +615,17 @@ impl Engine {
             num_layers: reg.dims.num_layers,
             experts_per_layer: reg.dims.num_experts,
             expert_stride_bytes: layout.stride_bytes,
-            kv_vram_budget_bytes: kv_budget,
+            kv_vram_budget_bytes: total_kv_budget,
             host_baseline_bytes: 1350 * MIB,
             ngram_section_bytes: weights.ngram_section_bytes(),
         };
 
-        // Optional MTP speculative decoding head + GDN/PLE rollback snapshot rings.
+        // Optional MTP speculative decoding head + 1 shared set of GDN/PLE rollback snapshot rings.
         // Allocated BEFORE mem_get_info() so plan_tiers automatically deducts MTP from the
         // expert cache while keeping the 1 GB VRAM reserve untouched.
         let mut mtp_runtime: Option<MtpRuntime> = None;
+        let mut mtp_gdn_snaps: Vec<Option<(Vec<DeviceBuf>, Vec<DeviceBuf>)>> = Vec::new();
+        let mut mtp_ple_snaps: Vec<DeviceBuf> = Vec::new();
         let mut mtp_snap_vram_bytes: usize = 0;
         let mut mtp_total_vram_bytes: usize = 0;
         if opts.mtp && weights.has_mtp() && use_gpu_attn && chain_ws.is_some() {
@@ -489,9 +648,9 @@ impl Engine {
             let ws_mib_pre = if prefill_chunk > 1024 { 720 } else { 290 };
             let base_used_pre = dense_vram_bytes + attn_vram_bytes + (ws_mib_pre + 260) * MIB;
             let avail_for_experts_with_mtp = if opts.tier.max_vram_mib.is_some() {
-                effective_total.saturating_sub(base_used_pre + kv_budget + reserve + mtp_est)
+                effective_total.saturating_sub(base_used_pre + total_kv_budget + reserve + mtp_est)
             } else {
-                pre_free.saturating_sub(kv_budget + reserve + mtp_est)
+                pre_free.saturating_sub(total_kv_budget + reserve + mtp_est)
             };
             let min_vram_experts_for_mtp = 1024usize;
             if avail_for_experts_with_mtp / layout.stride_bytes < min_vram_experts_for_mtp {
@@ -520,14 +679,24 @@ impl Engine {
                     draft_k,
                 )?;
                 if let Some(ref ws) = gdn_ws {
-                    for st in gdn_states_gpu.iter_mut().flatten() {
-                        mtp_snap_vram_bytes += st.alloc_mtp_snaps(snap_slots, &ws.stream)?;
+                    mtp_gdn_snaps.reserve(reg.dims.num_layers);
+                    for l in &reg.layers {
+                        if l.kind == LayerKind::Gdn {
+                            let (cs, ss, bytes) =
+                                GdnStateGpu::alloc_shared_mtp_snaps(gdn_cfg, snap_slots, &ws.stream)?;
+                            mtp_snap_vram_bytes += bytes;
+                            mtp_gdn_snaps.push(Some((cs, ss)));
+                        } else {
+                            mtp_gdn_snaps.push(None);
+                        }
                     }
                     phonon_kernels::stream_sync(&ws.stream)
                         .map_err(|e| EngineError::Cuda(e.to_string()))?;
                 }
-                if let (Some(cws), Some(pg)) = (&chain_ws, &mut ple_state_gpu) {
-                    mtp_snap_vram_bytes += pg.alloc_mtp_snaps(snap_slots, &cws.stream)?;
+                if let (Some(cws), Some(pg)) = (&chain_ws, &slots[0].ple_state_gpu) {
+                    let (ps, bytes) = pg.alloc_snaps(snap_slots, &cws.stream)?;
+                    mtp_snap_vram_bytes += bytes;
+                    mtp_ple_snaps = ps;
                     phonon_kernels::stream_sync(&cws.stream)
                         .map_err(|e| EngineError::Cuda(e.to_string()))?;
                 }
@@ -551,23 +720,24 @@ impl Engine {
         } else {
             (0, 0)
         };
-        // Phonon's own VRAM baseline: uploaded dense + GDN GPU state (~63 MiB) + workspaces (~290 MiB) + ~260 MiB CUDA ctx + optional MTP.
+        // Phonon's own VRAM baseline: uploaded dense + GDN/PLE GPU state (~63 MiB/slot) + workspaces + ~260 MiB CUDA ctx + optional MTP.
         let ws_mib = if prefill_chunk > 1024 { 720 } else { 290 };
         let phonon_vram_used = dense_vram_bytes + attn_vram_bytes + mtp_total_vram_bytes + (ws_mib + 260) * MIB;
         let probe = SystemMemoryProbe::probe_linux(vram_free, vram_total, phonon_vram_used);
 
-        // Allocate GPU KV caches AFTER mem_get_info() so plan_tiers reserves kv_vram_budget_bytes once.
-        let mut kv_caches_gpu = Vec::with_capacity(reg.dims.num_layers);
-        for l in &reg.layers {
-            if use_gpu_attn && l.kind == LayerKind::Qsa {
-                kv_caches_gpu.push(Some(KvCacheGpu::new(
-                    opts.kv_mode,
-                    qsa_cfg.num_kv_heads,
-                    qsa_cfg.head_dim,
-                    opts.max_seq_len,
-                )?));
-            } else {
-                kv_caches_gpu.push(None);
+        // Allocate GPU KV caches for all slots AFTER mem_get_info() so plan_tiers reserves total_kv_budget once.
+        for slot in &mut slots {
+            for l in &reg.layers {
+                if use_gpu_attn && l.kind == LayerKind::Qsa {
+                    slot.kv_caches_gpu.push(Some(KvCacheGpu::new(
+                        opts.kv_mode,
+                        qsa_cfg.num_kv_heads,
+                        qsa_cfg.head_dim,
+                        opts.max_seq_len,
+                    )?));
+                } else {
+                    slot.kv_caches_gpu.push(None);
+                }
             }
         }
 
@@ -589,7 +759,7 @@ impl Engine {
             n_ram_experts: 0,
             n_ssd_experts: dims.total_experts(),
             vram_reserve_bytes: opts.tier.vram_reserve_mib * MIB,
-            kv_vram_budget_bytes: kv_budget,
+            kv_vram_budget_bytes: total_kv_budget,
             ngram_mode: NgramMode::Ram,
             ngram_cache_mib: opts.tier.ngram_cache_mib,
             ram_capped: false,
@@ -613,16 +783,12 @@ impl Engine {
             opts,
             vram_mats,
             f32_weights,
-            gdn_states,
-            kv_caches,
-            gdn_states_gpu,
+            slots,
             gdn_weights_gpu,
             gdn_ws,
-            kv_caches_gpu,
             qsa_weights_gpu,
             qsa_ws,
-            ple_state,
-            ple_state_gpu,
+            ple_weights_gpu,
             chain_ws,
             moe_ws,
             hc_ws,
@@ -631,10 +797,12 @@ impl Engine {
             ngram_store: init_ngram,
             tier_plan: dummy_plan,
             observed_profile: ExpertProfile::new(dims.num_layers, dims.experts_per_layer),
-            pos_cursor: 0,
             prefill_chunk,
             prefill_progress: None,
+            cancel_flag: None,
             mtp: mtp_runtime,
+            mtp_gdn_snaps,
+            mtp_ple_snaps,
             mtp_snap_vram_bytes,
             last_chain_cur_is_a: true,
         };
@@ -800,32 +968,52 @@ impl Engine {
         self.opts.max_seq_len
     }
 
-    /// Reset all recurrent (GDN, PLE) and KV-cache states for a new prompt.
-    pub fn reset_state(&mut self) {
-        for s in self.gdn_states.iter_mut().flatten() {
+    pub fn max_running(&self) -> usize {
+        self.opts.max_running
+    }
+
+    pub fn prefill_chunk_size(&self) -> usize {
+        self.prefill_chunk
+    }
+
+    pub fn slot_pos(&self, slot_id: usize) -> usize {
+        self.slots[slot_id].pos_cursor
+    }
+
+    /// Zero recurrent GDN, KV, and PLE states for a single sequence slot.
+    pub fn reset_slot(&mut self, slot_id: usize) {
+        let slot = &mut self.slots[slot_id];
+        for s in slot.gdn_states.iter_mut().flatten() {
             s.reset();
         }
-        for kv in self.kv_caches.iter_mut().flatten() {
+        for kv in slot.kv_caches.iter_mut().flatten() {
             kv.reset();
         }
         if let Some(ref ws) = self.gdn_ws {
-            for s in self.gdn_states_gpu.iter_mut().flatten() {
+            for s in slot.gdn_states_gpu.iter_mut().flatten() {
                 let _ = s.reset(&ws.stream);
             }
             let _ = phonon_kernels::stream_sync(&ws.stream);
         }
-        for kv in self.kv_caches_gpu.iter_mut().flatten() {
+        for kv in slot.kv_caches_gpu.iter_mut().flatten() {
             kv.reset();
         }
-        if let (Some(cws), Some(pg)) = (&self.chain_ws, &mut self.ple_state_gpu) {
+        if let (Some(cws), Some(pg)) = (&self.chain_ws, &mut slot.ple_state_gpu) {
             let _ = pg.reset(&cws.stream);
             let _ = phonon_kernels::stream_sync(&cws.stream);
         }
-        self.ple_state.reset();
+        slot.ple_state.reset();
+        slot.pos_cursor = 0;
+    }
+
+    /// Reset all recurrent (GDN, PLE) and KV-cache states for all slots (and MTP).
+    pub fn reset_state(&mut self) {
+        for sid in 0..self.slots.len() {
+            self.reset_slot(sid);
+        }
         if let Some(ref mut m) = self.mtp {
             m.reset();
         }
-        self.pos_cursor = 0;
     }
 
     /// Run a BF16 linear projection `x [m, k] @ W[n, k]^T -> [m, n]` (VRAM if uploaded, else CPU).
@@ -946,12 +1134,14 @@ impl Engine {
     /// compute_stream from embedding upload through lm_head, reducing syncs from 635 -> 41/chunk.
     fn forward_chunk_chained(
         &mut self,
+        slot_id: usize,
         token_ids: &[u32],
         hooks: &mut HookBus,
         record_routed: bool,
         fast_greedy: bool,
     ) -> EngineResult<(ForwardOut, Vec<Vec<Vec<u32>>>)> {
         self.forward_chunk_chained_ex(
+            slot_id,
             token_ids,
             hooks,
             record_routed,
@@ -961,6 +1151,7 @@ impl Engine {
 
     fn forward_chunk_chained_ex(
         &mut self,
+        slot_id: usize,
         token_ids: &[u32],
         hooks: &mut HookBus,
         record_routed: bool,
@@ -1001,7 +1192,9 @@ impl Engine {
         let qsa_ws = self.qsa_ws.as_mut().expect("qsa_ws");
         let moe_ws = self.moe_ws.as_mut().expect("moe_ws");
         let pool = self.expert_pool.as_ref().expect("expert_pool");
-        let ple_gpu = self.ple_state_gpu.as_mut().expect("ple_state_gpu");
+        let slot = &mut self.slots[slot_id];
+        let ple_gpu = slot.ple_state_gpu.as_mut().expect("ple_state_gpu");
+        let ple_w = self.ple_weights_gpu.as_ref().expect("ple_weights_gpu");
         let vram_mats = &self.vram_mats;
 
         let get_vram = |name: &str| -> EngineResult<&DeviceBuf> {
@@ -1035,10 +1228,14 @@ impl Engine {
         let mut cur_is_a = true;
 
         let use_graphs = t == 1 && !hooks.is_enabled() && chain.cuda_graphs_enabled;
-        if use_graphs && chain.decode_gdn_pre_router.len() < num_layers {
-            chain.decode_gdn_pre_router.resize_with(num_layers, || None);
-            chain.decode_shared.resize_with(num_layers, || None);
-            chain.decode_post_moe.resize_with(num_layers, || None);
+        if use_graphs {
+            if slot.decode_gdn_pre_router.len() < num_layers {
+                slot.decode_gdn_pre_router.resize_with(num_layers, || None);
+            }
+            if chain.decode_shared.len() < num_layers {
+                chain.decode_shared.resize_with(num_layers, || None);
+                chain.decode_post_moe.resize_with(num_layers, || None);
+            }
         }
 
         // 2. 40 decoder layers — all activations stay resident on GPU
@@ -1054,7 +1251,7 @@ impl Engine {
                     .clone();
                 let ids = compute_ngram_ids(
                     token_ids,
-                    &self.ple_state.ngram_context,
+                    &slot.ple_state.ngram_context,
                     self.reg.dims.eos_token_id,
                     self.reg.dims.heads_per_ngram,
                     &ngram_info.layer_multipliers,
@@ -1130,9 +1327,9 @@ impl Engine {
                     &chain.ple_key_dev,
                     &chain.ple_val_dev,
                     h_cur,
-                    &ple_gpu.norm_key_w,
-                    &ple_gpu.norm_query_w,
-                    &ple_gpu.norm_conv_w,
+                    &ple_w.norm_key_w,
+                    &ple_w.norm_query_w,
+                    &ple_w.norm_conv_w,
                     &mut chain.ple_gated_dev,
                     &mut chain.ple_conv_in_dev,
                     t,
@@ -1147,9 +1344,9 @@ impl Engine {
                         if tok == 0 {
                             phonon_kernels::ple_dilated_conv_step_dev(
                                 &ple_gpu.conv_state,
-                                &mut ple_gpu.conv_snaps[0],
+                                &mut self.mtp_ple_snaps[0],
                                 &chain.ple_conv_in_dev,
-                                &ple_gpu.conv1d_weight,
+                                &ple_w.conv1d_weight,
                                 &chain.ple_gated_dev,
                                 h_cur,
                                 h_nxt,
@@ -1162,12 +1359,12 @@ impl Engine {
                             )
                             .map_err(map_err)?;
                         } else {
-                            let (left, right) = ple_gpu.conv_snaps.split_at_mut(tok);
+                            let (left, right) = self.mtp_ple_snaps.split_at_mut(tok);
                             phonon_kernels::ple_dilated_conv_step_dev(
                                 &left[tok - 1],
                                 &mut right[0],
                                 &chain.ple_conv_in_dev,
-                                &ple_gpu.conv1d_weight,
+                                &ple_w.conv1d_weight,
                                 &chain.ple_gated_dev,
                                 h_cur,
                                 h_nxt,
@@ -1186,7 +1383,7 @@ impl Engine {
                     phonon_kernels::ple_dilated_conv_dev(
                         &mut ple_gpu.conv_state,
                         &chain.ple_conv_in_dev,
-                        &ple_gpu.conv1d_weight,
+                        &ple_w.conv1d_weight,
                         &chain.ple_gated_dev,
                         h_cur,
                         h_nxt,
@@ -1199,7 +1396,7 @@ impl Engine {
                     )
                     .map_err(map_err)?;
                     cur_is_a = !cur_is_a;
-                    self.ple_state.advance_ngram_context(token_ids);
+                    slot.ple_state.advance_ngram_context(token_ids);
                 }
 
                 if hooks.is_enabled() {
@@ -1211,10 +1408,10 @@ impl Engine {
 
             let gdn_graph_hit = use_graphs
                 && layer.kind == LayerKind::Gdn
-                && chain.decode_gdn_pre_router[li].is_some();
+                && slot.decode_gdn_pre_router[li].is_some();
             if gdn_graph_hit {
                 phonon_kernels::graph_launch(
-                    chain.decode_gdn_pre_router[li].as_ref().unwrap(),
+                    slot.decode_gdn_pre_router[li].as_ref().unwrap(),
                     &chain.stream,
                 )
                 .map_err(map_err)?;
@@ -1250,8 +1447,11 @@ impl Engine {
                     phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_b)?, &mut chain.attn_b_dev, t, 32, h, &chain.stream).map_err(map_err)?;
                     phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_z)?, &mut chain.attn_z_dev, t, 4096, h, &chain.stream).map_err(map_err)?;
                     if is_mtp_verify {
-                        gdn_ws.forward_chunk_dev_snap(
-                            self.gdn_states_gpu[li].as_mut().unwrap(),
+                        let (cs, ss) = self.mtp_gdn_snaps[li].as_mut().unwrap();
+                        gdn_ws.forward_chunk_dev_snap_ext(
+                            slot.gdn_states_gpu[li].as_ref().unwrap(),
+                            cs,
+                            ss,
                             self.gdn_weights_gpu[li].as_ref().unwrap(),
                             &chain.attn_qkv_dev,
                             &chain.attn_a_dev,
@@ -1263,7 +1463,7 @@ impl Engine {
                         )?;
                     } else {
                         gdn_ws.forward_seq_dev(
-                            self.gdn_states_gpu[li].as_mut().unwrap(),
+                            slot.gdn_states_gpu[li].as_mut().unwrap(),
                             self.gdn_weights_gpu[li].as_ref().unwrap(),
                             &chain.attn_qkv_dev,
                             &chain.attn_a_dev,
@@ -1283,13 +1483,13 @@ impl Engine {
                     phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&q.v_proj)?, &mut chain.attn_b_dev, t, 512, h, &chain.stream).map_err(map_err)?;
                     qsa_ws.forward_chunk_dev(
                         &qsa_cfg,
-                        self.kv_caches_gpu[li].as_mut().unwrap(),
+                        slot.kv_caches_gpu[li].as_mut().unwrap(),
                         self.qsa_weights_gpu[li].as_ref().unwrap(),
                         &chain.attn_qkv_dev,
                         &chain.attn_a_dev,
                         &chain.attn_b_dev,
                         &mut chain.attn_core_dev,
-                        self.pos_cursor,
+                        slot.pos_cursor,
                         t,
                         &chain.stream,
                     )?;
@@ -1386,7 +1586,7 @@ impl Engine {
                 if capturing_gdn {
                     let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream).map_err(map_err)?;
                     phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
-                    chain.decode_gdn_pre_router[li] = Some(exec);
+                    slot.decode_gdn_pre_router[li] = Some(exec);
                 }
             }
             // The ONE host sync per layer: read top-8 expert IDs so ExpertPool can schedule tiered H2D.
@@ -1606,7 +1806,7 @@ impl Engine {
         )
         .map_err(map_err)?;
 
-        self.pos_cursor += t;
+        slot.pos_cursor += t;
 
         if fast_greedy {
             phonon_kernels::argmax_top5_dev(
@@ -1655,19 +1855,24 @@ impl Engine {
         }
     }
 
-    fn commit_verify_mtp(&mut self, start_pos: usize, accepted_idx: usize, ngram_ctx: &[u32]) {
-        for st in self.gdn_states_gpu.iter_mut().flatten() {
-            st.commit_mtp_snap(accepted_idx);
+    fn commit_verify_mtp(&mut self, slot_id: usize, start_pos: usize, accepted_idx: usize, ngram_ctx: &[u32]) {
+        let slot = &mut self.slots[slot_id];
+        for (li, st_opt) in slot.gdn_states_gpu.iter_mut().enumerate() {
+            if let (Some(st), Some((cs, ss))) = (st_opt.as_mut(), self.mtp_gdn_snaps[li].as_mut()) {
+                std::mem::swap(&mut st.conv_state, &mut cs[accepted_idx]);
+                std::mem::swap(&mut st.ssm_state, &mut ss[accepted_idx]);
+            }
         }
+        slot.decode_gdn_pre_router.clear();
         let new_len = start_pos + accepted_idx + 1;
-        for kv in self.kv_caches_gpu.iter_mut().flatten() {
+        for kv in slot.kv_caches_gpu.iter_mut().flatten() {
             kv.seq_len = new_len;
         }
-        if let Some(ref mut pg) = self.ple_state_gpu {
-            pg.commit_mtp_snap(accepted_idx);
+        if let Some(ref mut pg) = slot.ple_state_gpu {
+            std::mem::swap(&mut pg.conv_state, &mut self.mtp_ple_snaps[accepted_idx]);
         }
-        self.ple_state.ngram_context.copy_from_slice(ngram_ctx);
-        self.pos_cursor = new_len;
+        slot.ple_state.ngram_context.copy_from_slice(ngram_ctx);
+        slot.pos_cursor = new_len;
     }
 
     fn forward_mtp_dev(
@@ -1849,13 +2054,14 @@ impl Engine {
     ) -> EngineResult<(Vec<f32>, Vec<Vec<Vec<u32>>>)> {
         if std::env::var("PHONON_NO_CHAIN").is_err() && self.chain_ws.is_some()
             && self.expert_pool.is_some()
-            && self.ple_state_gpu.is_some()
+            && self.slots[0].ple_state_gpu.is_some()
+            && self.ple_weights_gpu.is_some()
             && self.gdn_ws.is_some()
             && self.qsa_ws.is_some()
             && self.moe_ws.is_some()
             && self.hc_ws.is_some()
         {
-            let (out, rc) = self.forward_chunk_chained(token_ids, hooks, record_routed, false)?;
+            let (out, rc) = self.forward_chunk_chained(0, token_ids, hooks, record_routed, false)?;
             let logits = match out {
                 ForwardOut::Logits(v) => v,
                 ForwardOut::GreedyTop5(..) | ForwardOut::VerifyGreedy(..) | ForwardOut::VerifyLogits(..) => unreachable!(),
@@ -1885,7 +2091,7 @@ impl Engine {
         // Positions for mRoPE (text-only: all 3 axes equal the 1D sequence position).
         let positions_3d: Vec<[u32; 3]> = (0..t)
             .map(|i| {
-                let p = (self.pos_cursor + i) as u32;
+                let p = (self.slots[0].pos_cursor + i) as u32;
                 [p, p, p]
             })
             .collect();
@@ -1912,7 +2118,7 @@ impl Engine {
                     .clone();
                 let ids = compute_ngram_ids(
                     token_ids,
-                    &self.ple_state.ngram_context,
+                    &self.slots[0].ple_state.ngram_context,
                     self.reg.dims.eos_token_id,
                     self.reg.dims.heads_per_ngram,
                     &ngram_info.layer_multipliers,
@@ -1958,14 +2164,14 @@ impl Engine {
                 );
                 let conv_w = self.f32_w(&ple.conv1d_weight).to_vec();
                 hidden = ple_dilated_conv_seq(
-                    &mut self.ple_state,
+                    &mut self.slots[0].ple_state,
                     &conv_in,
                     &conv_w,
                     &gated,
                     &hidden,
                     t,
                 );
-                self.ple_state.advance_ngram_context(token_ids);
+                self.slots[0].ple_state.advance_ngram_context(token_ids);
                 hooks.record("ple_ple", &[t, hdim], &hidden);
             }
 
@@ -1988,7 +2194,7 @@ impl Engine {
                     let z = self.linear(&g.in_proj_z, &attn_in, t, 4096, h)?;
                     let core = if let (Some(ws), Some(st), Some(gw)) = (
                         self.gdn_ws.as_mut(),
-                        self.gdn_states_gpu[li].as_mut(),
+                        self.slots[0].gdn_states_gpu[li].as_mut(),
                         self.gdn_weights_gpu[li].as_ref(),
                     ) {
                         ws.forward_seq(st, gw, &qkv, &a, &b, &z, t)?
@@ -2004,7 +2210,7 @@ impl Engine {
                             norm_weight: &norm_w,
                         };
                         gdn_core_seq(
-                            self.gdn_states[li].as_mut().unwrap(),
+                            self.slots[0].gdn_states[li].as_mut().unwrap(),
                             &qkv,
                             &a,
                             &b,
@@ -2020,18 +2226,19 @@ impl Engine {
                     let q_gate = self.linear(&q.q_proj, &attn_in, t, 8192, h)?;
                     let k = self.linear(&q.k_proj, &attn_in, t, 512, h)?;
                     let v = self.linear(&q.v_proj, &attn_in, t, 512, h)?;
+                    let slot0_pos = self.slots[0].pos_cursor;
                     let core = if let (Some(ws), Some(kv), Some(qw)) = (
                         self.qsa_ws.as_mut(),
-                        self.kv_caches_gpu[li].as_mut(),
+                        self.slots[0].kv_caches_gpu[li].as_mut(),
                         self.qsa_weights_gpu[li].as_ref(),
                     ) {
-                        ws.forward_chunk(&qsa_cfg, kv, qw, &q_gate, &k, &v, self.pos_cursor, t)?
+                        ws.forward_chunk(&qsa_cfg, kv, qw, &q_gate, &k, &v, slot0_pos, t)?
                     } else {
                         let q_norm_w = self.f32_weights.get(&q.q_norm).unwrap().to_vec();
                         let k_norm_w = self.f32_weights.get(&q.k_norm).unwrap().to_vec();
                         qsa_core_forward(
                             &qsa_cfg,
-                            self.kv_caches[li].as_mut().unwrap(),
+                            self.slots[0].kv_caches[li].as_mut().unwrap(),
                             &q_gate,
                             &k,
                             &v,
@@ -2197,7 +2404,7 @@ impl Engine {
 
         // 4. LM head -> vocab logits [248320].
         let logits = self.linear(&self.reg.lm_head, &final_h, 1, self.reg.dims.vocab_size, h)?;
-        self.pos_cursor += t;
+        self.slots[0].pos_cursor += t;
 
         Ok((logits, routed_chunk))
     }
@@ -2246,7 +2453,7 @@ impl Engine {
 
         let use_fast_greedy = std::env::var("PHONON_NO_CHAIN").is_err() && self.chain_ws.is_some()
             && self.expert_pool.is_some()
-            && self.ple_state_gpu.is_some()
+            && self.slots[0].ple_state_gpu.is_some() && self.ple_weights_gpu.is_some()
             && self.gdn_ws.is_some()
             && self.qsa_ws.is_some()
             && self.moe_ws.is_some()
@@ -2261,7 +2468,7 @@ impl Engine {
             && std::env::var("PHONON_NO_CHAIN").is_err()
             && self.chain_ws.is_some()
             && self.expert_pool.is_some()
-            && self.ple_state_gpu.is_some()
+            && self.slots[0].ple_state_gpu.is_some() && self.ple_weights_gpu.is_some()
             && self.gdn_ws.is_some()
             && self.qsa_ws.is_some()
             && self.moe_ws.is_some()
@@ -2276,9 +2483,23 @@ impl Engine {
         let mut last_out = ForwardOut::Logits(Vec::new());
         let chunks: Vec<&[u32]> = prompt_ids.chunks(self.prefill_chunk).collect();
         for (ci, chunk) in chunks.iter().enumerate() {
+            if let Some(ref cf) = self.cancel_flag {
+                if cf.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(Generation {
+                        token_ids: Vec::new(),
+                        logprobs: Vec::new(),
+                        top5: Vec::new(),
+                        routed_experts: Vec::new(),
+                        prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        decode_ms: 0.0,
+                        mtp_stats: None,
+                    });
+                }
+            }
             let is_last = ci + 1 == chunks.len();
             if use_fast_greedy {
                 let (out, mut rchunk) = self.forward_chunk_chained(
+                    0,
                     chunk,
                     hooks,
                     gen_opts.record_routed_experts,
@@ -2330,11 +2551,12 @@ impl Engine {
                 break;
             }
             if step + 1 < gen_opts.max_tokens {
-                if self.pos_cursor >= self.opts.max_seq_len {
+                if self.slots[0].pos_cursor >= self.opts.max_seq_len {
                     break;
                 }
                 if use_fast_greedy {
                     let (out, mut rc) = self.forward_chunk_chained(
+                        0,
                         &[next_id],
                         hooks,
                         gen_opts.record_routed_experts,
@@ -2394,8 +2616,21 @@ impl Engine {
         let chunks: Vec<&[u32]> = prompt_ids.chunks(self.prefill_chunk).collect();
         let mut chunk_start = 0usize;
         for (ci, chunk) in chunks.iter().enumerate() {
+            if let Some(ref cf) = self.cancel_flag {
+                if cf.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(Generation {
+                        token_ids: Vec::new(),
+                        logprobs: Vec::new(),
+                        top5: Vec::new(),
+                        routed_experts: Vec::new(),
+                        prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        decode_ms: 0.0,
+                        mtp_stats: None,
+                    });
+                }
+            }
             let is_last = ci + 1 == chunks.len();
-            let (out, _) = self.forward_chunk_chained(chunk, hooks, false, is_last && is_greedy)?;
+            let (out, _) = self.forward_chunk_chained(0, chunk, hooks, false, is_last && is_greedy)?;
             let hidden_src = if self.last_chain_cur_is_a { MtpHiddenSrc::ChainA } else { MtpHiddenSrc::ChainB };
 
             if is_last {
@@ -2461,13 +2696,13 @@ impl Engine {
         let t_dec = Instant::now();
 
         while token_ids.len() < gen_opts.max_tokens {
-            if self.pos_cursor >= self.opts.max_seq_len { break; }
+            if self.slots[0].pos_cursor >= self.opts.max_seq_len { break; }
             let remaining = gen_opts.max_tokens - token_ids.len();
-            let seq_room = self.opts.max_seq_len - self.pos_cursor;
+            let seq_room = self.opts.max_seq_len - self.slots[0].pos_cursor;
             let k = draft_k_cfg.min(remaining.saturating_sub(1)).min(seq_room.saturating_sub(1));
 
             if k == 0 {
-                let (out, _) = self.forward_chunk_chained(&[last_emitted], hooks, false, is_greedy)?;
+                let (out, _) = self.forward_chunk_chained(0, &[last_emitted], hooks, false, is_greedy)?;
                 let (nid, nlp, nt5) = match out {
                     ForwardOut::GreedyTop5(id, lp, gt5) => (id, lp, gt5),
                     ForwardOut::Logits(logits) => {
@@ -2488,7 +2723,7 @@ impl Engine {
             let mut draft_qs: Vec<Vec<f32>> = Vec::with_capacity(if is_greedy { 0 } else { k });
             drafts.push(cur_draft_tok);
             if !is_greedy { draft_qs.push(std::mem::take(&mut cur_draft_q)); }
-            let verify_start_pos = self.pos_cursor;
+            let verify_start_pos = self.slots[0].pos_cursor;
             if k > 1 {
                 let td = Instant::now();
                 for j in 1..k {
@@ -2514,7 +2749,7 @@ impl Engine {
 
             let mut ngram_snaps: Vec<Vec<u32>> = Vec::with_capacity(k + 1);
             {
-                let mut ctx = self.ple_state.ngram_context.clone();
+                let mut ctx = self.slots[0].ple_state.ngram_context.clone();
                 for &vt in &verify_toks {
                     if !ctx.is_empty() {
                         ctx.rotate_left(1);
@@ -2525,7 +2760,7 @@ impl Engine {
             }
 
             let tv = Instant::now();
-            let (vout, _) = self.forward_chunk_chained_ex(&verify_toks, hooks, false, ChainOutMode::MtpVerify { fast_greedy: is_greedy })?;
+            let (vout, _) = self.forward_chunk_chained_ex(0, &verify_toks, hooks, false, ChainOutMode::MtpVerify { fast_greedy: is_greedy })?;
             stats.verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
 
             let mut accepted = 0usize;
@@ -2580,9 +2815,9 @@ impl Engine {
             }
 
             let commit_idx = actually_emitted.saturating_sub(1).min(accepted);
-            self.commit_verify_mtp(verify_start_pos, commit_idx, &ngram_snaps[commit_idx]);
+            self.commit_verify_mtp(0, verify_start_pos, commit_idx, &ngram_snaps[commit_idx]);
 
-            if stopped || token_ids.len() >= gen_opts.max_tokens || self.pos_cursor >= self.opts.max_seq_len {
+            if stopped || token_ids.len() >= gen_opts.max_tokens || self.slots[0].pos_cursor >= self.opts.max_seq_len {
                 break;
             }
 
