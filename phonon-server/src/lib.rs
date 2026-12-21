@@ -2,15 +2,15 @@
 
 pub mod chat_template;
 pub mod cli;
-pub mod tier_flags;
 pub mod openai;
 pub mod parser;
 pub mod progress;
 pub mod scheduler;
+pub mod tier_flags;
 
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
@@ -23,10 +23,10 @@ use phonon_engine::engine::{Engine, GenerateOpts, SamplingOpts};
 use phonon_engine::tokenizer::Tok;
 use serde_json::Value;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::chat_template::{render_qwen4_prompt, resolve_effort, RenderOpts};
+use crate::chat_template::{RenderOpts, render_qwen4_prompt, resolve_effort};
 use crate::openai::{
     ChatChoice, ChatChunkChoice, ChatCompletionChunk, ChatCompletionRequest,
     ChatCompletionResponse, ChatDelta, ChatResponseMessage, ErrorBody, ErrorResponse,
@@ -354,7 +354,9 @@ async fn handle_chat_completions(
         {
             Ok(Ok(ids)) => ids,
             Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}")),
+            Err(e) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}"));
+            }
         };
         let prompt_len = prompt_ids.len();
 
@@ -505,17 +507,22 @@ async fn handle_chat_completions(
 
         tokio::spawn(async move {
             let tok_enc = tok_arc.clone();
-            let prompt_ids = match tokio::task::spawn_blocking(move || tok_enc.encode_ids(&prompt_text)).await {
-                Ok(Ok(ids)) => ids,
-                Ok(Err(e)) => {
-                    let _ = tx.send(Event::default().data(format!("{{\"error\":\"tokenize: {e}\"}}")));
-                    return;
-                }
-                Err(e) => {
-                    let _ = tx.send(Event::default().data(format!("{{\"error\":\"task join: {e}\"}}")));
-                    return;
-                }
-            };
+            let prompt_ids =
+                match tokio::task::spawn_blocking(move || tok_enc.encode_ids(&prompt_text)).await {
+                    Ok(Ok(ids)) => ids,
+                    Ok(Err(e)) => {
+                        let _ = tx.send(
+                            Event::default().data(format!("{{\"error\":\"tokenize: {e}\"}}")),
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(
+                            Event::default().data(format!("{{\"error\":\"task join: {e}\"}}")),
+                        );
+                        return;
+                    }
+                };
             let prompt_tokens = prompt_ids.len();
 
             let (token_tx, mut token_rx) = mpsc::unbounded_channel::<TokenEvent>();
@@ -583,7 +590,8 @@ async fn handle_chat_completions(
                         let Ok(full) = tok_arc.decode_ids_raw(&acc_ids) else {
                             continue;
                         };
-                        if full.len() <= prev_text.len() || !full.is_char_boundary(prev_text.len()) {
+                        if full.len() <= prev_text.len() || !full.is_char_boundary(prev_text.len())
+                        {
                             continue;
                         }
                         let mut delta = full[prev_text.len()..].to_string();

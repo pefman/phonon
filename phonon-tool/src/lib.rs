@@ -11,9 +11,9 @@ use std::path::Path;
 
 use phonon_codecs::{tile_scales, untile_scales};
 use phonon_convert::model::header_from;
-use phonon_convert::{build_plan, convert_plan, parse_quant_config, SafetensorsDir};
+use phonon_convert::{SafetensorsDir, build_plan, convert_plan, parse_quant_config};
 use phonon_core::header::Header;
-use phonon_core::{codec_name, PhError, TensorRecord};
+use phonon_core::{PhError, TensorRecord, codec_name};
 use phonon_mmap::Pack;
 
 mod card;
@@ -44,8 +44,11 @@ fn run(args: &[String]) -> phonon_core::Result<()> {
             Ok(())
         }
         "-h" | "--help" => {
-            println!("ph {}
-{USAGE}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "ph {}
+{USAGE}",
+                env!("CARGO_PKG_VERSION")
+            );
             Ok(())
         }
         "convert" => convert(rest),
@@ -147,7 +150,14 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
         header.tensors.len(),
         header.sections.len()
     );
-    write_card(&pack, out, card::Checks { hashes_verified: true, sampled_experts: 0 })?;
+    write_card(
+        &pack,
+        out,
+        card::Checks {
+            hashes_verified: true,
+            sampled_experts: 0,
+        },
+    )?;
     Ok(())
 }
 
@@ -176,9 +186,7 @@ fn inspect(args: &[String]) -> phonon_core::Result<()> {
     let json = f.flags.iter().any(|(name, _)| name == "json");
     for (name, _) in &f.flags {
         if name != "json" {
-            return Err(PhError::Config(format!(
-                "unknown flag --{name}\n{USAGE}"
-            )));
+            return Err(PhError::Config(format!("unknown flag --{name}\n{USAGE}")));
         }
     }
     if f.positional.len() != 1 {
@@ -236,9 +244,7 @@ fn verify(args: &[String]) -> phonon_core::Result<()> {
     };
     for (name, _) in &f.flags {
         if name != "sample" {
-            return Err(PhError::Config(format!(
-                "unknown flag --{name}\n{USAGE}"
-            )));
+            return Err(PhError::Config(format!("unknown flag --{name}\n{USAGE}")));
         }
     }
     if f.positional.len() != 1 {
@@ -294,19 +300,13 @@ fn sample_experts(pack: &Pack, h: &Header, n: usize) -> phonon_core::Result<()> 
             continue;
         }
         taken += 1;
-        for (which, p) in [
-            ("gate", &e.gate),
-            ("up", &e.up),
-            ("down", &e.down),
-        ] {
-            let codes = by_off
-                .get(&p.codes_off)
-                .ok_or_else(|| PhError::Bounds {
-                    what: format!(
-                        "expert {}/{} {which}: no tensor record at codes_off {}",
-                        e.layer, e.expert, p.codes_off
-                    ),
-                })?;
+        for (which, p) in [("gate", &e.gate), ("up", &e.up), ("down", &e.down)] {
+            let codes = by_off.get(&p.codes_off).ok_or_else(|| PhError::Bounds {
+                what: format!(
+                    "expert {}/{} {which}: no tensor record at codes_off {}",
+                    e.layer, e.expert, p.codes_off
+                ),
+            })?;
             let scales = by_off.get(&p.scales_off).ok_or_else(|| PhError::Bounds {
                 what: format!(
                     "expert {}/{} {which}: no tensor record at scales_off {}",
@@ -344,7 +344,10 @@ fn sample_experts(pack: &Pack, h: &Header, n: usize) -> phonon_core::Result<()> 
 // ------------------------------------------------------------------- card
 
 fn write_card(pack: &Pack, path: &Path, checks: card::Checks) -> phonon_core::Result<()> {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let bytes = std::fs::metadata(path)?.len();
     let v = card::card_json(pack, &name, bytes, &checks)?;
     let (md, js) = card::card_paths(path);
@@ -365,14 +368,20 @@ fn card_cmd(args: &[String]) -> phonon_core::Result<()> {
         match name.as_str() {
             "verify" if value.is_none() => hashes = true,
             "sample" => {
-                let v = value.as_deref().ok_or(PhError::Config("--sample requires a value".into()))?;
-                sample = v.parse().map_err(|_| PhError::Config(format!("--sample expects a usize, got {v:?}")))?;
+                let v = value
+                    .as_deref()
+                    .ok_or(PhError::Config("--sample requires a value".into()))?;
+                sample = v
+                    .parse()
+                    .map_err(|_| PhError::Config(format!("--sample expects a usize, got {v:?}")))?;
             }
             other => return Err(PhError::Config(format!("unknown flag --{other}\n{USAGE}"))),
         }
     }
     if f.positional.len() != 1 {
-        return Err(PhError::Config(format!("card takes <pack.phonon>\n{USAGE}")));
+        return Err(PhError::Config(format!(
+            "card takes <pack.phonon>\n{USAGE}"
+        )));
     }
     let path = Path::new(&f.positional[0]);
     let pack = Pack::open(path)?;
@@ -386,5 +395,12 @@ fn card_cmd(args: &[String]) -> phonon_core::Result<()> {
     } else {
         0
     };
-    write_card(&pack, path, card::Checks { hashes_verified: hashes, sampled_experts: sampled })
+    write_card(
+        &pack,
+        path,
+        card::Checks {
+            hashes_verified: hashes,
+            sampled_experts: sampled,
+        },
+    )
 }

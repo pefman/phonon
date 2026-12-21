@@ -10,7 +10,7 @@
 //!   codes `[0xA1, 0x04, 0x00 × 6]`.
 
 use phonon_codecs::e4m3::e4m3_to_f32;
-use phonon_codecs::nvfp4::{dequant, tile_scales, untile_scales, Nvfp4View};
+use phonon_codecs::nvfp4::{Nvfp4View, dequant, tile_scales, untile_scales};
 use phonon_codecs::{bf16_bytes_to_f32, bf16_to_f32, e2m1};
 
 /// Deterministic pseudo-random bytes: LCG (Knuth multiplier), high byte.
@@ -153,7 +153,9 @@ fn quantize_nvfp4_roundtrip() {
     let mut w = vec![0.0f32; n * k];
     let mut seed: u64 = 0x1234_5678_9abc_def0;
     for v in &mut w {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u = ((seed >> 33) as f32) / ((1u64 << 31) as f32) * 2.0 - 1.0;
         *v = u * 0.25;
     }

@@ -9,9 +9,9 @@
 //! - Shared expert (`gate/up [512, 2048]`, `down [2048, 512]`) is scaled by
 //!   `sigmoid(x @ shared_expert_gate.weight^T)` and added to the routed expert sum.
 
+use crate::EngineResult;
 use crate::dense::{gemm_f32_cpu, sigmoid, silu_and_mul_cpu};
 use crate::experts::{quantize_activation, w4a4_expert_gpu};
-use crate::EngineResult;
 
 /// Compute raw router gate logits `[T, num_experts]` from `x [T, hidden]` and `gate_w [num_experts, hidden]`.
 pub fn router_logits_cpu(
@@ -87,7 +87,14 @@ pub fn eval_w4a4_expert(
     let k16_in = hidden / 16;
     let k16_mid = inter / 16;
     let q_gate = quantize_activation(x, gate.input_scale);
-    let g = w4a4_expert_gpu(&q_gate, gate.codes, gate.scales_tiled, inter, k16_in, gate.scale2)?;
+    let g = w4a4_expert_gpu(
+        &q_gate,
+        gate.codes,
+        gate.scales_tiled,
+        inter,
+        k16_in,
+        gate.scale2,
+    )?;
     let q_up = if (up.input_scale - gate.input_scale).abs() == 0.0 {
         q_gate
     } else {
@@ -96,7 +103,14 @@ pub fn eval_w4a4_expert(
     let u = w4a4_expert_gpu(&q_up, up.codes, up.scales_tiled, inter, k16_in, up.scale2)?;
     let mid = silu_and_mul_cpu(&g, &u);
     let q_down = quantize_activation(&mid, down.input_scale);
-    w4a4_expert_gpu(&q_down, down.codes, down.scales_tiled, hidden, k16_mid, down.scale2)
+    w4a4_expert_gpu(
+        &q_down,
+        down.codes,
+        down.scales_tiled,
+        hidden,
+        k16_mid,
+        down.scale2,
+    )
 }
 
 /// Evaluate the dense shared expert on `x [t, hidden]` using f32 weights (oracle/small path)

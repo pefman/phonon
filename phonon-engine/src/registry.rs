@@ -355,9 +355,7 @@ impl Registry {
                 input_mix_weight_down: format!(
                     "{p}.mlp_hyper_connection.input_mix_weight_down.weight"
                 ),
-                input_mix_weight_up: format!(
-                    "{p}.mlp_hyper_connection.input_mix_weight_up.weight"
-                ),
+                input_mix_weight_up: format!("{p}.mlp_hyper_connection.input_mix_weight_up.weight"),
                 block_inject_weight: Some(format!(
                     "{p}.mlp_hyper_connection.block_inject_weight.weight"
                 )),

@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use phonon_convert::model::build_plan;
-use phonon_convert::{convert_plan, parse_quant_config, SafetensorsDir};
+use phonon_convert::{SafetensorsDir, convert_plan, parse_quant_config};
 use phonon_mmap::Pack;
 
 fn main() {
@@ -25,8 +25,7 @@ fn main() {
     };
 
     let qc_value: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("hf_quant_config.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(dir.join("hf_quant_config.json")).unwrap()).unwrap();
     let qc = parse_quant_config(&qc_value).unwrap();
     let st = SafetensorsDir::open(&dir).unwrap();
     let dense_subset = vec!["model.language_model.embed_tokens.weight".to_string()];

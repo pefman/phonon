@@ -3,12 +3,12 @@
 //! Run on GPU (serially, under flock):
 //!   cargo test --release -p phonon-engine --test batching -- --ignored --nocapture --test-threads=1
 
-use std::path::PathBuf;
+use phonon_engine::EngineError;
 use phonon_engine::engine::{Engine, EngineOpts, GenerateOpts, SoloMtpState};
 use phonon_engine::hooks::HookBus;
 use phonon_engine::loader::KvMode;
 use phonon_engine::tiering::TierOpts;
-use phonon_engine::EngineError;
+use std::path::PathBuf;
 
 fn default_pack_path() -> PathBuf {
     if let Ok(p) = std::env::var("PHONON_PACK") {
@@ -50,7 +50,12 @@ fn load_golden_prompt0() -> (Vec<u32>, Vec<u32>) {
     (prompt_ids, gen_ids)
 }
 
-fn make_opts(max_running: usize, max_seq_len: usize, max_vram_mib: Option<usize>, mtp: bool) -> EngineOpts {
+fn make_opts(
+    max_running: usize,
+    max_seq_len: usize,
+    max_vram_mib: Option<usize>,
+    mtp: bool,
+) -> EngineOpts {
     EngineOpts {
         kv_mode: KvMode::default(),
         max_seq_len,
@@ -97,28 +102,44 @@ fn gate_b1_b2_bitwise_batch_invariance_n2_n4() {
     // 4 distinct prompts with mixed lengths (including golden prompt 0)
     let prompts: Vec<Vec<u32>> = vec![
         golden_prompt.clone(),
-        vec![9707, 11, 1246, 525, 498, 30, 198, 40, 1079, 264, 15235, 11190, 13],
-        vec![785, 6722, 315, 9625, 374, 220, 17, 15, 15, 15, 13, 3555, 279, 1378, 3691, 315, 1660, 26, 220],
-        vec![14990, 11, 304, 12555, 11, 459, 646, 279, 1304, 2714, 13, 198, 198, 4516, 279, 3280, 315, 1550, 264, 3491, 2326, 13, 198, 785, 1156, 374],
+        vec![
+            9707, 11, 1246, 525, 498, 30, 198, 40, 1079, 264, 15235, 11190, 13,
+        ],
+        vec![
+            785, 6722, 315, 9625, 374, 220, 17, 15, 15, 15, 13, 3555, 279, 1378, 3691, 315, 1660,
+            26, 220,
+        ],
+        vec![
+            14990, 11, 304, 12555, 11, 459, 646, 279, 1304, 2714, 13, 198, 198, 4516, 279, 3280,
+            315, 1550, 264, 3491, 2326, 13, 198, 785, 1156, 374,
+        ],
     ];
     let targets = [32usize, 24, 28, 20];
 
     // 1. Ground truth from N=1 Engine (also verifies Gate B1 vs golden trace)
     let solo_outputs: Vec<Vec<u32>> = {
-        let mut eng1 = Engine::load(&pack, None, make_opts(1, 4096, None, false)).expect("load N=1");
+        let mut eng1 =
+            Engine::load(&pack, None, make_opts(1, 4096, None, false)).expect("load N=1");
         let outs: Vec<Vec<u32>> = prompts
             .iter()
             .zip(targets.iter())
             .map(|(p, &n)| run_solo_greedy(&mut eng1, p, n))
             .collect();
-        let prefix_match = outs[0].iter().zip(golden_gen.iter()).take_while(|(a, b)| a == b).count();
+        let prefix_match = outs[0]
+            .iter()
+            .zip(golden_gen.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
         assert!(
             prefix_match >= 10,
             "Gate B1 FAILED: N=1 prompt 0 golden prefix {} < 10",
             prefix_match
         );
         let cmp_len = prefix_match;
-        eprintln!("[B1] N=1 matches golden trace ({} tokens bit-exact)", cmp_len);
+        eprintln!(
+            "[B1] N=1 matches golden trace ({} tokens bit-exact)",
+            cmp_len
+        );
         outs
     };
 
@@ -127,8 +148,14 @@ fn gate_b1_b2_bitwise_batch_invariance_n2_n4() {
 
     // 2a. B1 on N=4 solo
     let n4_solo0 = run_solo_greedy(&mut eng4, &prompts[0], targets[0]);
-    assert_eq!(n4_solo0, solo_outputs[0], "Gate B1 FAILED: N=4 solo diverged from N=1");
-    eprintln!("[B1] N=4 solo matches N=1 bit-exact ({} tokens)", n4_solo0.len());
+    assert_eq!(
+        n4_solo0, solo_outputs[0],
+        "Gate B1 FAILED: N=4 solo diverged from N=1"
+    );
+    eprintln!(
+        "[B1] N=4 solo matches N=1 bit-exact ({} tokens)",
+        n4_solo0.len()
+    );
 
     // 2b. B2 at N=2 (simultaneous prefill + batched decode)
     eng4.reset_slot(0);
@@ -136,7 +163,10 @@ fn gate_b1_b2_bitwise_batch_invariance_n2_n4() {
     let mut gen2 = [Vec::new(), Vec::new()];
     let mut last2 = [0u32; 2];
     for s in 0..2 {
-        let out = eng4.prefill_slot_chunk(s, &prompts[s], true, true).unwrap().unwrap();
+        let out = eng4
+            .prefill_slot_chunk(s, &prompts[s], true, true)
+            .unwrap()
+            .unwrap();
         let mut rng = 1u64;
         let (tid, _) = Engine::sample_step_out(out, None, &mut rng);
         gen2[s].push(tid);
@@ -175,7 +205,10 @@ fn gate_b1_b2_bitwise_batch_invariance_n2_n4() {
     loop {
         for s in 0..4 {
             if !started[s] && step == arrival_step[s] {
-                let out = eng4.prefill_slot_chunk(s, &prompts[s], true, true).unwrap().unwrap();
+                let out = eng4
+                    .prefill_slot_chunk(s, &prompts[s], true, true)
+                    .unwrap()
+                    .unwrap();
                 let mut rng = 1u64;
                 let (tid, _) = Engine::sample_step_out(out, None, &mut rng);
                 gen4[s].push(tid);
@@ -202,7 +235,10 @@ fn gate_b1_b2_bitwise_batch_invariance_n2_n4() {
         step += 1;
     }
     for s in 0..4 {
-        assert_eq!(gen4[s], solo_outputs[s], "Gate B2 (N=4 staggered) FAILED on slot {s}");
+        assert_eq!(
+            gen4[s], solo_outputs[s],
+            "Gate B2 (N=4 staggered) FAILED on slot {s}"
+        );
     }
     eprintln!("[B2] N=4 staggered bitwise batch invariance PASSED (all 4 slots bit-exact)");
 }
@@ -216,9 +252,17 @@ fn gate_b3_cancel_and_slot_reuse() {
         eprintln!("SKIP: pack not found at {}", pack.display());
         return;
     }
-    let p_a = vec![9707u32, 11, 1246, 525, 498, 30, 198, 40, 1079, 264, 15235, 11190, 13];
-    let p_b = vec![785u32, 6722, 315, 9625, 374, 220, 17, 15, 15, 15, 13, 3555, 279, 1378, 3691, 315, 1660, 26, 220];
-    let p_c = vec![14990u32, 11, 304, 12555, 11, 459, 646, 279, 1304, 2714, 13, 198, 198, 4516, 279, 3280, 315, 1550, 264, 3491, 2326, 13];
+    let p_a = vec![
+        9707u32, 11, 1246, 525, 498, 30, 198, 40, 1079, 264, 15235, 11190, 13,
+    ];
+    let p_b = vec![
+        785u32, 6722, 315, 9625, 374, 220, 17, 15, 15, 15, 13, 3555, 279, 1378, 3691, 315, 1660,
+        26, 220,
+    ];
+    let p_c = vec![
+        14990u32, 11, 304, 12555, 11, 459, 646, 279, 1304, 2714, 13, 198, 198, 4516, 279, 3280,
+        315, 1550, 264, 3491, 2326, 13,
+    ];
 
     let mut eng = Engine::load(&pack, None, make_opts(2, 4096, None, false)).expect("load N=2");
     let solo_b = run_solo_greedy(&mut eng, &p_b, 24);
@@ -228,13 +272,27 @@ fn gate_b3_cancel_and_slot_reuse() {
     eng.reset_slot(0);
     eng.reset_slot(1);
     let mut rng = 1u64;
-    let (mut last0, _) = Engine::sample_step_out(eng.prefill_slot_chunk(0, &p_a, true, true).unwrap().unwrap(), None, &mut rng);
-    let (mut last1, _) = Engine::sample_step_out(eng.prefill_slot_chunk(1, &p_b, true, true).unwrap().unwrap(), None, &mut rng);
+    let (mut last0, _) = Engine::sample_step_out(
+        eng.prefill_slot_chunk(0, &p_a, true, true)
+            .unwrap()
+            .unwrap(),
+        None,
+        &mut rng,
+    );
+    let (mut last1, _) = Engine::sample_step_out(
+        eng.prefill_slot_chunk(1, &p_b, true, true)
+            .unwrap()
+            .unwrap(),
+        None,
+        &mut rng,
+    );
     let mut gen1 = vec![last1];
 
     // Decode 7 steps together
     for _ in 0..7 {
-        let outs = eng.decode_batch_step(&[(0, last0), (1, last1)], true).unwrap();
+        let outs = eng
+            .decode_batch_step(&[(0, last0), (1, last1)], true)
+            .unwrap();
         last0 = Engine::sample_step_out(outs[0].clone(), None, &mut rng).0;
         last1 = Engine::sample_step_out(outs[1].clone(), None, &mut rng).0;
         gen1.push(last1);
@@ -242,23 +300,44 @@ fn gate_b3_cancel_and_slot_reuse() {
 
     // Cancel slot 0 mid-decode, reset it, and reuse it immediately for p_c!
     eng.reset_slot(0);
-    let (mut last0_c, _) = Engine::sample_step_out(eng.prefill_slot_chunk(0, &p_c, true, true).unwrap().unwrap(), None, &mut rng);
+    let (mut last0_c, _) = Engine::sample_step_out(
+        eng.prefill_slot_chunk(0, &p_c, true, true)
+            .unwrap()
+            .unwrap(),
+        None,
+        &mut rng,
+    );
     let mut gen0_c = vec![last0_c];
 
     while gen1.len() < 24 || gen0_c.len() < 16 {
         let mut items = Vec::new();
-        if gen0_c.len() < 16 { items.push((0, last0_c)); }
-        if gen1.len() < 24 { items.push((1, last1)); }
+        if gen0_c.len() < 16 {
+            items.push((0, last0_c));
+        }
+        if gen1.len() < 24 {
+            items.push((1, last1));
+        }
         let outs = eng.decode_batch_step(&items, true).unwrap();
         for (&(s, _), out) in items.iter().zip(outs.into_iter()) {
             let tid = Engine::sample_step_out(out, None, &mut rng).0;
-            if s == 0 { last0_c = tid; gen0_c.push(tid); }
-            else { last1 = tid; gen1.push(tid); }
+            if s == 0 {
+                last0_c = tid;
+                gen0_c.push(tid);
+            } else {
+                last1 = tid;
+                gen1.push(tid);
+            }
         }
     }
 
-    assert_eq!(gen1, solo_b, "Gate B3 FAILED: uninterrupted slot 1 diverged after slot 0 cancel/reuse");
-    assert_eq!(gen0_c, solo_c, "Gate B3 FAILED: reused slot 0 leaked state from cancelled request");
+    assert_eq!(
+        gen1, solo_b,
+        "Gate B3 FAILED: uninterrupted slot 1 diverged after slot 0 cancel/reuse"
+    );
+    assert_eq!(
+        gen0_c, solo_c,
+        "Gate B3 FAILED: reused slot 0 leaked state from cancelled request"
+    );
     eprintln!("[B3] Cancel + immediate slot reuse PASSED (zero state leakage)");
 }
 
@@ -284,8 +363,22 @@ fn gate_b4_vram_floor_12gb_and_refusal() {
         );
         // Quick smoke decode on slot 0 and slot 1
         let mut rng = 1u64;
-        let t0 = Engine::sample_step_out(eng.prefill_slot_chunk(0, &prompt, true, true).unwrap().unwrap(), None, &mut rng).0;
-        let t1 = Engine::sample_step_out(eng.prefill_slot_chunk(1, &prompt, true, true).unwrap().unwrap(), None, &mut rng).0;
+        let t0 = Engine::sample_step_out(
+            eng.prefill_slot_chunk(0, &prompt, true, true)
+                .unwrap()
+                .unwrap(),
+            None,
+            &mut rng,
+        )
+        .0;
+        let t1 = Engine::sample_step_out(
+            eng.prefill_slot_chunk(1, &prompt, true, true)
+                .unwrap()
+                .unwrap(),
+            None,
+            &mut rng,
+        )
+        .0;
         let outs = eng.decode_batch_step(&[(0, t0), (1, t1)], true).unwrap();
         assert_eq!(outs.len(), 2);
         eprintln!("[B4] 12 GiB simulated floor N={n} @ 16K PASSED (vram_experts={vram_exp})");
@@ -319,7 +412,10 @@ fn gate_dynamic_mtp_pause_resume_invariance() {
         return;
     }
     let (golden_prompt, _) = load_golden_prompt0();
-    let prompt_b = vec![785u32, 6722, 315, 9625, 374, 220, 17, 15, 15, 15, 13, 3555, 279, 1378, 3691, 315, 1660, 26, 220];
+    let prompt_b = vec![
+        785u32, 6722, 315, 9625, 374, 220, 17, 15, 15, 15, 13, 3555, 279, 1378, 3691, 315, 1660,
+        26, 220,
+    ];
 
     let mut eng = Engine::load(&pack, None, make_opts(2, 4096, None, true)).expect("load N=2 MTP");
     assert!(eng.mtp_enabled(), "MTP must be enabled");
@@ -332,7 +428,9 @@ fn gate_dynamic_mtp_pause_resume_invariance() {
     eng.reset_slot(0);
     let mut rng = 1u64;
     let (mut last_a, _) = Engine::sample_step_out(
-        eng.prefill_slot_chunk(0, &golden_prompt, true, true).unwrap().unwrap(),
+        eng.prefill_slot_chunk(0, &golden_prompt, true, true)
+            .unwrap()
+            .unwrap(),
         None,
         &mut rng,
     );
@@ -341,9 +439,13 @@ fn gate_dynamic_mtp_pause_resume_invariance() {
     let out1 = eng.decode_batch_step(&[(0, last_a)], true).unwrap();
     last_a = Engine::sample_step_out(out1[0].clone(), None, &mut rng).0;
     gen_a.push(last_a);
-    let mut mtp_st: SoloMtpState = eng.mtp_prime_from_last_t1(0, last_a, None, &mut rng).unwrap();
+    let mut mtp_st: SoloMtpState = eng
+        .mtp_prime_from_last_t1(0, last_a, None, &mut rng)
+        .unwrap();
     while gen_a.len() < 10 {
-        let emitted = eng.mtp_solo_decode_step(&mut mtp_st, last_a, 10 - gen_a.len(), None, &mut rng).unwrap();
+        let emitted = eng
+            .mtp_solo_decode_step(&mut mtp_st, last_a, 10 - gen_a.len(), None, &mut rng)
+            .unwrap();
         for (tid, _) in emitted {
             gen_a.push(tid);
             last_a = tid;
@@ -353,13 +455,17 @@ fn gate_dynamic_mtp_pause_resume_invariance() {
     // Phase B: admit slot 1 -> PAUSE MTP -> batched B=2 decode until slot 1 finishes (12 tokens)
     eng.reset_slot(1);
     let (mut last_b, _) = Engine::sample_step_out(
-        eng.prefill_slot_chunk(1, &prompt_b, true, true).unwrap().unwrap(),
+        eng.prefill_slot_chunk(1, &prompt_b, true, true)
+            .unwrap()
+            .unwrap(),
         None,
         &mut rng,
     );
     let mut gen_b = vec![last_b];
     while gen_b.len() < 12 {
-        let outs = eng.decode_batch_step(&[(0, last_a), (1, last_b)], true).unwrap();
+        let outs = eng
+            .decode_batch_step(&[(0, last_a), (1, last_b)], true)
+            .unwrap();
         last_a = Engine::sample_step_out(outs[0].clone(), None, &mut rng).0;
         last_b = Engine::sample_step_out(outs[1].clone(), None, &mut rng).0;
         gen_a.push(last_a);
@@ -371,17 +477,28 @@ fn gate_dynamic_mtp_pause_resume_invariance() {
     let out_r = eng.decode_batch_step(&[(0, last_a)], true).unwrap();
     last_a = Engine::sample_step_out(out_r[0].clone(), None, &mut rng).0;
     gen_a.push(last_a);
-    let mut mtp_st2 = eng.mtp_prime_from_last_t1(0, last_a, None, &mut rng).unwrap();
+    let mut mtp_st2 = eng
+        .mtp_prime_from_last_t1(0, last_a, None, &mut rng)
+        .unwrap();
     while gen_a.len() < 32 {
-        let emitted = eng.mtp_solo_decode_step(&mut mtp_st2, last_a, 32 - gen_a.len(), None, &mut rng).unwrap();
+        let emitted = eng
+            .mtp_solo_decode_step(&mut mtp_st2, last_a, 32 - gen_a.len(), None, &mut rng)
+            .unwrap();
         for (tid, _) in emitted {
             gen_a.push(tid);
             last_a = tid;
         }
     }
 
-    assert_eq!(gen_a, solo_a, "Dynamic MTP FAILED: slot 0 diverged across 1->2->1 pause/resume");
-    assert_eq!(gen_b, solo_b, "Dynamic MTP FAILED: slot 1 diverged during B=2 batch");
-    eprintln!("[Dynamic MTP] 1 -> 2 -> 1 pause/resume PASSED (slot 0: 32/32 exact, slot 1: 12/12 exact)");
+    assert_eq!(
+        gen_a, solo_a,
+        "Dynamic MTP FAILED: slot 0 diverged across 1->2->1 pause/resume"
+    );
+    assert_eq!(
+        gen_b, solo_b,
+        "Dynamic MTP FAILED: slot 1 diverged during B=2 batch"
+    );
+    eprintln!(
+        "[Dynamic MTP] 1 -> 2 -> 1 pause/resume PASSED (slot 0: 32/32 exact, slot 1: 12/12 exact)"
+    );
 }
-

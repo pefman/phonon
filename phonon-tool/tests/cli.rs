@@ -40,11 +40,7 @@ fn convert_inspect_verify_synthetic() {
     build_synthetic_model(&model).unwrap();
     let out = dir.path().join("synthetic.phonon");
 
-    let c = run(&[
-        "convert",
-        model.to_str().unwrap(),
-        out.to_str().unwrap(),
-    ]);
+    let c = run(&["convert", model.to_str().unwrap(), out.to_str().unwrap()]);
     assert!(c.ok, "convert failed: {}", c.stderr);
     assert!(out.exists(), "pack file must exist");
     assert!(c.stdout.starts_with("wrote "), "got: {}", c.stdout);
@@ -71,11 +67,7 @@ fn verify_detects_corruption() {
     build_synthetic_model(&model).unwrap();
     let out = dir.path().join("corrupt.phonon");
 
-    let c = run(&[
-        "convert",
-        model.to_str().unwrap(),
-        out.to_str().unwrap(),
-    ]);
+    let c = run(&["convert", model.to_str().unwrap(), out.to_str().unwrap()]);
     assert!(c.ok, "convert failed: {}", c.stderr);
 
     // Flip one byte inside the dense section.
@@ -156,11 +148,25 @@ fn other_extension_loads_with_warning() {
 
     let i = run(&["inspect", out.to_str().unwrap()]);
     assert!(i.ok, "inspect on .pp1 must succeed: {}", i.stderr);
-    assert_eq!(i.stderr.matches("does not use the .phonon extension").count(), 1, "one extension warning expected: {}", i.stderr);
+    assert_eq!(
+        i.stderr
+            .matches("does not use the .phonon extension")
+            .count(),
+        1,
+        "one extension warning expected: {}",
+        i.stderr
+    );
 
     let v = run(&["verify", out.to_str().unwrap()]);
     assert!(v.ok, "verify on .pp1 must succeed: {}", v.stderr);
-    assert_eq!(v.stderr.matches("does not use the .phonon extension").count(), 1, "one extension warning expected: {}", v.stderr);
+    assert_eq!(
+        v.stderr
+            .matches("does not use the .phonon extension")
+            .count(),
+        1,
+        "one extension warning expected: {}",
+        v.stderr
+    );
 }
 
 #[test]
@@ -173,7 +179,10 @@ fn convert_writes_card_and_card_command() {
     assert!(c.ok, "convert failed: {}", c.stderr);
     let md = dir.path().join("synthetic.phonon.card.md");
     let js = dir.path().join("synthetic.phonon.card.json");
-    assert!(md.exists() && js.exists(), "convert must ship a quality card");
+    assert!(
+        md.exists() && js.exists(),
+        "convert must ship a quality card"
+    );
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&js).unwrap()).unwrap();
     assert_eq!(v["format_version"], 1);
     assert_eq!(v["verification"]["section_hashes"], "pass");
@@ -186,7 +195,10 @@ fn convert_writes_card_and_card_command() {
     let r = run(&["card", out.to_str().unwrap()]);
     assert!(r.ok, "card failed: {}", r.stderr);
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&js).unwrap()).unwrap();
-    assert_eq!(v["verification"]["section_hashes"], "not recomputed (recorded values listed)");
+    assert_eq!(
+        v["verification"]["section_hashes"],
+        "not recomputed (recorded values listed)"
+    );
     let text = std::fs::read_to_string(&md).unwrap();
     assert!(text.contains(v["pack_id"].as_str().unwrap()));
     assert!(text.contains("## Sections"));
@@ -202,11 +214,17 @@ fn convert_writes_card_and_card_command() {
 
 #[test]
 fn ph_is_cuda_free_and_prints_hint() {
-    let out = Command::new(PH).arg("--version").output().expect("spawn ph");
+    let out = Command::new(PH)
+        .arg("--version")
+        .output()
+        .expect("spawn ph");
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("phonon <command>"));
     if let Ok(ldd) = Command::new("ldd").arg(PH).output() {
         let libs = String::from_utf8_lossy(&ldd.stdout);
-        assert!(!libs.contains("cudart") && !libs.contains("cublas"), "ph links CUDA: {libs}");
+        assert!(
+            !libs.contains("cudart") && !libs.contains("cublas"),
+            "ph links CUDA: {libs}"
+        );
     }
 }

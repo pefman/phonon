@@ -32,11 +32,9 @@ pub fn lcg_bytes(n: usize, seed: u64) -> Vec<u8> {
 
 /// FNV-1a name → seed (deterministic per tensor name).
 pub fn name_seed(name: &str) -> u64 {
-    name.as_bytes()
-        .iter()
-        .fold(0xcbf29ce484222325, |a, b| {
-            (a ^ *b as u64).wrapping_mul(0x100000001b3)
-        })
+    name.as_bytes().iter().fold(0xcbf29ce484222325, |a, b| {
+        (a ^ *b as u64).wrapping_mul(0x100000001b3)
+    })
 }
 
 /// One tensor entry in the fixture shard.
@@ -67,9 +65,7 @@ pub fn build_synthetic_model(dir: &Path) -> Result<()> {
     // --- expert quartets: layer 0, experts 0 and 1 ---------------------------
     for expert in [0u32, 1] {
         for proj in ["gate", "up", "down"] {
-            let base = format!(
-                "model.language_model.layers.0.mlp.experts.{expert}.{proj}_proj"
-            );
+            let base = format!("model.language_model.layers.0.mlp.experts.{expert}.{proj}_proj");
             // Codes [4, 8] U8: n=4 rows, k=16 → k2=8 bytes/row.
             let codes_name = format!("{base}.weight");
             entries.push(Entry::new(
@@ -108,10 +104,7 @@ pub fn build_synthetic_model(dir: &Path) -> Result<()> {
     }
 
     // --- dense BF16 -----------------------------------------------------------
-    for name in [
-        "model.language_model.embed_tokens.weight",
-        "lm_head.weight",
-    ] {
+    for name in ["model.language_model.embed_tokens.weight", "lm_head.weight"] {
         entries.push(Entry::new(
             name,
             "BF16",

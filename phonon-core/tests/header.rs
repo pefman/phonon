@@ -54,13 +54,19 @@ fn sample_header() -> Header {
 fn canonical_json_sorted_and_stable() {
     let j1 = sample_header().canonical_json().unwrap();
     let j2 = sample_header().canonical_json().unwrap();
-    assert_eq!(j1, j2, "two separately built headers must serialize byte-identically");
+    assert_eq!(
+        j1, j2,
+        "two separately built headers must serialize byte-identically"
+    );
 
     let s = std::str::from_utf8(&j1).unwrap();
     let pos_a = s.find("\"a_first.weight\"").expect("a_first key present");
     let pos_z = s.find("\"z_last.weight\"").expect("z_last key present");
     let pos_m = s.find("\"m_middle.weight\"").expect("m_middle key present");
-    assert!(pos_a < pos_m && pos_m < pos_z, "BTreeMap keys must serialize in sorted order: a({pos_a}) < m({pos_m}) < z({pos_z})");
+    assert!(
+        pos_a < pos_m && pos_m < pos_z,
+        "BTreeMap keys must serialize in sorted order: a({pos_a}) < m({pos_m}) < z({pos_z})"
+    );
 }
 
 #[test]
@@ -69,7 +75,10 @@ fn pack_id_stable_and_sensitive() {
     h.finalize_pack_id().unwrap();
     let id1 = h.pack_id.clone();
     assert_eq!(id1.len(), 32, "pack_id is BLAKE3-128 = 32 hex chars");
-    assert!(id1.chars().all(|c| c.is_ascii_hexdigit()), "pack_id is hex: {id1}");
+    assert!(
+        id1.chars().all(|c| c.is_ascii_hexdigit()),
+        "pack_id is hex: {id1}"
+    );
 
     // finalize again → same id (idempotent: zero → canonicalize → hash → assign)
     h.finalize_pack_id().unwrap();
@@ -80,7 +89,10 @@ fn pack_id_stable_and_sensitive() {
     h2.finalize_pack_id().unwrap();
     h2.sections[0].tier = "warm".to_string();
     h2.finalize_pack_id().unwrap();
-    assert_ne!(h2.pack_id, id1, "pack_id must change when header content changes");
+    assert_ne!(
+        h2.pack_id, id1,
+        "pack_id must change when header content changes"
+    );
 }
 
 #[test]
@@ -102,14 +114,12 @@ fn blake3_golden() {
     // BLAKE3("") hash, cross-confirming the prefix relationship.
     let (b3, _sha) = phonon_core::dual_hash(b"");
     assert_eq!(
-        b3,
-        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        b3, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
         "BLAKE3 of empty input"
     );
     let (b3b, _sha) = phonon_core::dual_hash(&[0x00, 0x01, 0x02]);
     assert_eq!(
-        b3b,
-        "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f",
+        b3b, "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f",
         "BLAKE3 of input_len=3 vector"
     );
     // BLAKE3-128 (pack_id primitive) = first 16 bytes of the same digest.

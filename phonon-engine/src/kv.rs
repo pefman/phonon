@@ -7,7 +7,7 @@
 //!   - `codes[i] = f32_to_e2m1(clamp(x[i] / e4m3_to_f32(scale), -6.0, 6.0))`
 //! - Total NVFP4 storage per (token, kv_head): `head_dim / 2 + head_dim / 16` (= 144 bytes).
 
-use phonon_codecs::{e2m1, e4m3_to_f32, GROUP};
+use phonon_codecs::{GROUP, e2m1, e4m3_to_f32};
 
 use crate::dense::round_bf16;
 use crate::experts::{f32_to_e2m1, f32_to_e4m3};
@@ -159,8 +159,10 @@ impl KvCache {
                 let s_stride = self.head_dim / GROUP;
                 for h in 0..self.num_kv_heads {
                     let slot = pos * self.num_kv_heads + h;
-                    let (kc, ks) = kv_nvfp4_quantize_head(&k[h * self.head_dim..(h + 1) * self.head_dim]);
-                    let (vc, vs) = kv_nvfp4_quantize_head(&v[h * self.head_dim..(h + 1) * self.head_dim]);
+                    let (kc, ks) =
+                        kv_nvfp4_quantize_head(&k[h * self.head_dim..(h + 1) * self.head_dim]);
+                    let (vc, vs) =
+                        kv_nvfp4_quantize_head(&v[h * self.head_dim..(h + 1) * self.head_dim]);
                     self.k_codes[slot * c_stride..(slot + 1) * c_stride].copy_from_slice(&kc);
                     self.k_scales[slot * s_stride..(slot + 1) * s_stride].copy_from_slice(&ks);
                     self.v_codes[slot * c_stride..(slot + 1) * c_stride].copy_from_slice(&vc);
@@ -262,7 +264,7 @@ impl KvCache {
 // Resident VRAM KV cache for QSA (v0.5.0: 47.5 MiB @ 8K, 760 MiB @ 128K NVFP4)
 // ---------------------------------------------------------------------------
 
-use phonon_kernels::{alloc_bytes, DeviceBuf};
+use phonon_kernels::{DeviceBuf, alloc_bytes};
 
 use crate::{EngineError, EngineResult};
 
@@ -283,7 +285,12 @@ pub struct KvCacheGpu {
 }
 
 impl KvCacheGpu {
-    pub fn new(mode: KvMode, num_kv_heads: usize, head_dim: usize, max_seq_len: usize) -> EngineResult<Self> {
+    pub fn new(
+        mode: KvMode,
+        num_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+    ) -> EngineResult<Self> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let slots = max_seq_len * num_kv_heads;
         match mode {

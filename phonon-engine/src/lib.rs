@@ -1,10 +1,9 @@
 //! phonon-engine — Qwen4-35B-A3B-NVFP4 inference engine over Phonon format v1 packs.
 
-pub mod registry;
 pub mod dense;
+pub mod engine;
 pub mod expert_pool;
 pub mod experts;
-pub mod engine;
 pub mod gdn;
 pub mod hooks;
 pub mod kv;
@@ -14,6 +13,7 @@ pub mod moe_gpu;
 pub mod mtp;
 pub mod ple;
 pub mod qsa;
+pub mod registry;
 pub mod tiering;
 pub mod tokenizer;
 

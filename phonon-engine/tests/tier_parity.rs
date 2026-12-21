@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use phonon_engine::expert_pool::ExpertPool;
 use phonon_engine::loader::{EngineWeights, KvMode, PlacementOpts};
 use phonon_engine::moe_gpu::{ExpertSlotLayout, MoeWorkspace};
-use phonon_engine::tiering::{ExpertTier, NgramMode, TierPlan, MIB};
+use phonon_engine::tiering::{ExpertTier, MIB, NgramMode, TierPlan};
 
 static REAL_PACK_LOCK: Mutex<()> = Mutex::new(());
 
@@ -92,7 +92,9 @@ fn moe_layer0_tier_invariance_is_bit_identical() {
         0, 1, 2, 3, 4, 5, 6, 7, // token 0
         2, 3, 6, 7, 8, 9, 10, 11, // token 1
     ];
-    let routed_weights: Vec<f32> = (0..t * top_k).map(|i| 0.08 + (i % 8) as f32 * 0.015).collect();
+    let routed_weights: Vec<f32> = (0..t * top_k)
+        .map(|i| 0.08 + (i % 8) as f32 * 0.015)
+        .collect();
 
     // Baseline: legacy mmap path
     let out_legacy = ws
@@ -101,29 +103,71 @@ fn moe_layer0_tier_invariance_is_bit_identical() {
 
     // (a) 100% VRAM for all 12 active experts
     let all12: Vec<usize> = (0..12).collect();
-    let pool_vram = ExpertPool::build(&weights, &make_l0_plan(&all12, &[]), layout).expect("pool_vram");
+    let pool_vram =
+        ExpertPool::build(&weights, &make_l0_plan(&all12, &[]), layout).expect("pool_vram");
     let out_vram = ws
-        .forward_layer_tiered(&weights, Some(&pool_vram), 0, &mlp_in, &routed_ids, &routed_weights, t)
+        .forward_layer_tiered(
+            &weights,
+            Some(&pool_vram),
+            0,
+            &mlp_in,
+            &routed_ids,
+            &routed_weights,
+            t,
+        )
         .expect("vram forward");
 
     // (b) 50/50 mixed VRAM (0..6) + PinnedRam (6..12)
-    let pool_mix = ExpertPool::build(&weights, &make_l0_plan(&[0, 1, 2, 3, 4, 5], &[6, 7, 8, 9, 10, 11]), layout)
-        .expect("pool_mix");
+    let pool_mix = ExpertPool::build(
+        &weights,
+        &make_l0_plan(&[0, 1, 2, 3, 4, 5], &[6, 7, 8, 9, 10, 11]),
+        layout,
+    )
+    .expect("pool_mix");
     let out_mix = ws
-        .forward_layer_tiered(&weights, Some(&pool_mix), 0, &mlp_in, &routed_ids, &routed_weights, t)
+        .forward_layer_tiered(
+            &weights,
+            Some(&pool_mix),
+            0,
+            &mlp_in,
+            &routed_ids,
+            &routed_weights,
+            t,
+        )
         .expect("mix forward");
 
     // (c) 100% PinnedRam
-    let pool_ram = ExpertPool::build(&weights, &make_l0_plan(&[], &all12), layout).expect("pool_ram");
+    let pool_ram =
+        ExpertPool::build(&weights, &make_l0_plan(&[], &all12), layout).expect("pool_ram");
     let out_ram = ws
-        .forward_layer_tiered(&weights, Some(&pool_ram), 0, &mlp_in, &routed_ids, &routed_weights, t)
+        .forward_layer_tiered(
+            &weights,
+            Some(&pool_ram),
+            0,
+            &mlp_in,
+            &routed_ids,
+            &routed_weights,
+            t,
+        )
         .expect("ram forward");
 
     // (d) 3-tier mixed: VRAM (0..4) + PinnedRam (4..8) + SSD (8..12)
-    let pool_3tier = ExpertPool::build(&weights, &make_l0_plan(&[0, 1, 2, 3], &[4, 5, 6, 7]), layout)
-        .expect("pool_3tier");
+    let pool_3tier = ExpertPool::build(
+        &weights,
+        &make_l0_plan(&[0, 1, 2, 3], &[4, 5, 6, 7]),
+        layout,
+    )
+    .expect("pool_3tier");
     let out_3tier = ws
-        .forward_layer_tiered(&weights, Some(&pool_3tier), 0, &mlp_in, &routed_ids, &routed_weights, t)
+        .forward_layer_tiered(
+            &weights,
+            Some(&pool_3tier),
+            0,
+            &mlp_in,
+            &routed_ids,
+            &routed_weights,
+            t,
+        )
         .expect("3tier forward");
 
     for (name, cand) in [

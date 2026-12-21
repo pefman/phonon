@@ -76,7 +76,9 @@ pub fn parse_routed_experts_repr(repr: &str) -> Result<ParsedRoutedPreview, Stri
     }
     let (total_tokens, num_layers, top_k) = (dims[0], dims[1], dims[2]);
     if total_tokens < 6 || num_layers < 6 || top_k != 8 {
-        return Err(format!("unexpected shape ({total_tokens}, {num_layers}, {top_k})"));
+        return Err(format!(
+            "unexpected shape ({total_tokens}, {num_layers}, {top_k})"
+        ));
     }
 
     let mut rows: Vec<[u32; 6]> = Vec::new();
@@ -85,7 +87,9 @@ pub fn parse_routed_experts_repr(repr: &str) -> Result<ParsedRoutedPreview, Stri
         if !trimmed.contains("...") || !trimmed.contains('[') || !trimmed.contains(']') {
             continue;
         }
-        let Some(open) = trimmed.rfind('[') else { continue };
+        let Some(open) = trimmed.rfind('[') else {
+            continue;
+        };
         let Some(close_b) = trimmed[open..].find(']') else {
             return Err(format!("malformed row (missing ']'): {trimmed}"));
         };
@@ -102,13 +106,19 @@ pub fn parse_routed_experts_repr(repr: &str) -> Result<ParsedRoutedPreview, Stri
             nums.push(val);
         }
         if nums.len() != 6 {
-            return Err(format!("expected 6 visible expert IDs, got {} in '{trimmed}'", nums.len()));
+            return Err(format!(
+                "expected 6 visible expert IDs, got {} in '{trimmed}'",
+                nums.len()
+            ));
         }
         rows.push([nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]]);
     }
 
     if rows.len() != 36 {
-        return Err(format!("expected 36 visible (token, layer) rows, got {}", rows.len()));
+        return Err(format!(
+            "expected 36 visible (token, layer) rows, got {}",
+            rows.len()
+        ));
     }
 
     let token_indices = [
@@ -178,13 +188,7 @@ pub fn bf16_ulp_distance(a: f32, b: f32) -> u32 {
     if (ba & 0x7fff) == 0 && (bb & 0x7fff) == 0 {
         return 0;
     }
-    let ord = |u: u16| -> u16 {
-        if (u & 0x8000) != 0 {
-            !u
-        } else {
-            u ^ 0x8000
-        }
-    };
+    let ord = |u: u16| -> u16 { if (u & 0x8000) != 0 { !u } else { u ^ 0x8000 } };
     ord(ba).abs_diff(ord(bb)) as u32
 }
 
@@ -319,8 +323,7 @@ pub fn ensure_sidecars(
 }
 
 fn read_f32_sidecar(path: &Path) -> Result<Vec<f32>, String> {
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("read sidecar {}: {e}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("read sidecar {}: {e}", path.display()))?;
     if !bytes.len().is_multiple_of(4) {
         return Err(format!(
             "sidecar {} length {} not multiple of 4",
@@ -616,7 +619,11 @@ pub fn run_golden_with_mtp(
             .collect();
 
         let mut disabled = HookBus::disabled();
-        let hooks = if pi == 0 { &mut p0_hooks } else { &mut disabled };
+        let hooks = if pi == 0 {
+            &mut p0_hooks
+        } else {
+            &mut disabled
+        };
 
         let out = engine
             .generate(
@@ -643,7 +650,11 @@ pub fn run_golden_with_mtp(
         if let Some(s) = g2_res.first_mismatch_step {
             eprintln!(
                 "G2 prompt {pi} first mismatch at step {s}: got {} vs want {} | mutual_top5={} | prefix={}/{}",
-                out.token_ids[s], want_ids[s], g2_res.mutual_top5_ok, g2_res.exact_prefix, g2_res.total_steps
+                out.token_ids[s],
+                want_ids[s],
+                g2_res.mutual_top5_ok,
+                g2_res.exact_prefix,
+                g2_res.total_steps
             );
         }
         g2_prompts.push(g2_res);
@@ -657,8 +668,18 @@ pub fn run_golden_with_mtp(
         }
         for s in 0..want_top5.len() {
             diag_total_steps += 1;
-            let want_r25: HashSet<u32> = want_top5[s].iter().skip(1).take(4).map(|(id, _)| *id).collect();
-            let got_r25: HashSet<u32> = out.top5[s].iter().skip(1).take(4).map(|(id, _)| *id).collect();
+            let want_r25: HashSet<u32> = want_top5[s]
+                .iter()
+                .skip(1)
+                .take(4)
+                .map(|(id, _)| *id)
+                .collect();
+            let got_r25: HashSet<u32> = out.top5[s]
+                .iter()
+                .skip(1)
+                .take(4)
+                .map(|(id, _)| *id)
+                .collect();
             if want_r25 == got_r25 {
                 diag_rank2_5_exact_steps += 1;
             }
@@ -918,7 +939,13 @@ mod tests {
             }
             let m: serde_json::Value = serde_json::from_str(line).expect("manifest line");
             let tag = m["tag"].as_str().unwrap();
-            let w = m["shape"].as_array().unwrap().last().unwrap().as_u64().unwrap();
+            let w = m["shape"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_u64()
+                .unwrap();
             if tag == "embed" {
                 assert_eq!(w, 2048);
                 embed += 1;

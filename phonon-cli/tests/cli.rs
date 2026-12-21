@@ -2,7 +2,10 @@
 use std::process::{Command, Output};
 
 fn phonon(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_phonon")).args(args).output().unwrap()
+    Command::new(env!("CARGO_BIN_EXE_phonon"))
+        .args(args)
+        .output()
+        .unwrap()
 }
 fn err(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
@@ -12,25 +15,58 @@ fn out(o: &Output) -> String {
 }
 
 const ENGINE_FLAGS: &[&str] = &[
-    "--model", "--tokenizer", "--max-tokens", "--context", "--kv-cache", "--vram-reserve",
-    "--max-vram", "--ram-reserve", "--max-ram", "--vram-experts", "--ram-experts",
-    "--ngram-location", "--ngram-cache", "--expert-profile", "--save-expert-profile", "--calibrate",
+    "--model",
+    "--tokenizer",
+    "--max-tokens",
+    "--context",
+    "--kv-cache",
+    "--vram-reserve",
+    "--max-vram",
+    "--ram-reserve",
+    "--max-ram",
+    "--vram-experts",
+    "--ram-experts",
+    "--ngram-location",
+    "--ngram-cache",
+    "--expert-profile",
+    "--save-expert-profile",
+    "--calibrate",
 ];
 const SERVE_FLAGS: &[&str] = &[
-    "--model", "--host", "--port", "--tokenizer", "--served-name", "--kv-cache", "--context",
-    "--thinking", "--vram-reserve", "--max-vram", "--ram-reserve", "--max-ram", "--vram-experts",
-    "--ram-experts", "--ngram-location", "--ngram-cache", "--expert-profile", "--calibrate",
+    "--model",
+    "--host",
+    "--port",
+    "--tokenizer",
+    "--served-name",
+    "--kv-cache",
+    "--context",
+    "--thinking",
+    "--vram-reserve",
+    "--max-vram",
+    "--ram-reserve",
+    "--max-ram",
+    "--vram-experts",
+    "--ram-experts",
+    "--ngram-location",
+    "--ngram-cache",
+    "--expert-profile",
+    "--calibrate",
 ];
 
 #[test]
 fn top_level_help_version_and_dispatch() {
     let o = phonon(&["--version"]);
     assert!(o.status.success());
-    assert_eq!(out(&o).trim(), format!("phonon {}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        out(&o).trim(),
+        format!("phonon {}", env!("CARGO_PKG_VERSION"))
+    );
 
     let o = phonon(&["--help"]);
     assert!(o.status.success());
-    for cmd in ["serve", "chat", "run", "convert", "inspect", "verify", "card"] {
+    for cmd in [
+        "serve", "chat", "run", "convert", "inspect", "verify", "card",
+    ] {
         assert!(out(&o).contains(cmd), "help lacks {cmd}");
     }
 
@@ -45,10 +81,16 @@ fn top_level_help_version_and_dispatch() {
 
 #[test]
 fn every_subcommand_has_help() {
-    for cmd in ["serve", "chat", "run", "convert", "inspect", "verify", "card"] {
+    for cmd in [
+        "serve", "chat", "run", "convert", "inspect", "verify", "card",
+    ] {
         let o = phonon(&[cmd, "--help"]);
         assert!(o.status.success(), "{cmd} --help failed: {}", err(&o));
-        assert!(out(&o).contains(&format!("phonon {cmd}")) || cmd == "run", "{cmd}: {}", out(&o));
+        assert!(
+            out(&o).contains(&format!("phonon {cmd}")) || cmd == "run",
+            "{cmd}: {}",
+            out(&o)
+        );
     }
 }
 
@@ -63,10 +105,29 @@ fn flag_parity_with_v1_0() {
         assert!(serve.contains(f), "serve help lacks {f}");
     }
     // Every flag is accepted (the failure is the missing model file, not the flag).
-    let o = phonon(&["serve", "--model", "/nonexistent/m.phonon", "--max-vram", "12G", "--ram-experts", "8", "--calibrate", "--thinking", "off"]);
+    let o = phonon(&[
+        "serve",
+        "--model",
+        "/nonexistent/m.phonon",
+        "--max-vram",
+        "12G",
+        "--ram-experts",
+        "8",
+        "--calibrate",
+        "--thinking",
+        "off",
+    ]);
     assert!(!o.status.success());
     assert!(err(&o).contains("not found"), "{}", err(&o));
-    let o = phonon(&["run", "--model", "/nonexistent/m.phonon", "--max-vram", "12G", "--calibrate", "hello there"]);
+    let o = phonon(&[
+        "run",
+        "--model",
+        "/nonexistent/m.phonon",
+        "--max-vram",
+        "12G",
+        "--calibrate",
+        "hello there",
+    ]);
     assert!(err(&o).contains("not found"), "{}", err(&o));
 }
 
@@ -83,12 +144,30 @@ fn engine_command_errors() {
     assert!(err(&o).contains("unexpected extra argument"));
     let o = phonon(&["chat", "--pack", "/nonexistent/m.phonon"]);
     assert!(err(&o).contains("--pack"));
-    let o = phonon(&["chat", "--model", "/nonexistent/m.phonon", "--kv-cache", "bogus"]);
+    let o = phonon(&[
+        "chat",
+        "--model",
+        "/nonexistent/m.phonon",
+        "--kv-cache",
+        "bogus",
+    ]);
     assert!(err(&o).contains("bogus"));
-    let o = phonon(&["serve", "--model", "/nonexistent/m.phonon", "--max-vram", "zz"]);
+    let o = phonon(&[
+        "serve",
+        "--model",
+        "/nonexistent/m.phonon",
+        "--max-vram",
+        "zz",
+    ]);
     assert!(err(&o).contains("--max-vram"));
     // Written after a CLI run only; not a server flag.
-    let o = phonon(&["serve", "--model", "/nonexistent/m.phonon", "--save-expert-profile", "/tmp/x"]);
+    let o = phonon(&[
+        "serve",
+        "--model",
+        "/nonexistent/m.phonon",
+        "--save-expert-profile",
+        "/tmp/x",
+    ]);
     assert!(err(&o).contains("unknown argument"));
 }
 
@@ -96,7 +175,13 @@ fn engine_command_errors() {
 fn serve_flag_overrides_env() {
     // Bad env value fails, but a valid flag does not rescue it (env is read first, like v1.0).
     let o = Command::new(env!("CARGO_BIN_EXE_phonon"))
-        .args(["serve", "--model", "/nonexistent/m.phonon", "--max-vram", "12G"])
+        .args([
+            "serve",
+            "--model",
+            "/nonexistent/m.phonon",
+            "--max-vram",
+            "12G",
+        ])
         .env("PHONON_MAX_VRAM", "8G")
         .output()
         .unwrap();

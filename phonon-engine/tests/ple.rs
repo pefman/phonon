@@ -2,7 +2,7 @@ use std::path::Path;
 
 use phonon_engine::experts::f32_to_e4m3;
 use phonon_engine::ple::{
-    compute_ngram_ids, lookup_ngram_embeddings, ple_dilated_conv_seq, ple_gate_cpu, PleState,
+    PleState, compute_ngram_ids, lookup_ngram_embeddings, ple_dilated_conv_seq, ple_gate_cpu,
 };
 
 #[test]
@@ -75,11 +75,15 @@ fn ple_shapes_match_manifest() {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
         let tag = v["tag"].as_str().unwrap();
         if tag.starts_with("ple_") {
-            let w = v["shape"].as_array().unwrap().last().unwrap().as_u64().unwrap() as usize;
-            *seen.entry(tag.to_string()).or_insert((0usize, w)) = (
-                seen.get(tag).map(|x| x.0 + 1).unwrap_or(1),
-                w,
-            );
+            let w = v["shape"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_u64()
+                .unwrap() as usize;
+            *seen.entry(tag.to_string()).or_insert((0usize, w)) =
+                (seen.get(tag).map(|x| x.0 + 1).unwrap_or(1), w);
         }
     }
     assert_eq!(seen["ple_ple"], (4, 8192));
@@ -128,7 +132,8 @@ fn ngram_ssd_lru_matches_ram_bit_for_bit() {
     let recent: Vec<u64> = ids[64..80].to_vec();
     ids.extend_from_slice(&recent);
 
-    let ram_out = lookup_ngram_embeddings(&ids, 16, shard_rows, head_dim, weight_scale, |s| &shards[s]);
+    let ram_out =
+        lookup_ngram_embeddings(&ids, 16, shard_rows, head_dim, weight_scale, |s| &shards[s]);
     let ssd_out = store
         .lookup_ssd_from_file(&ids, 16, weight_scale, &file)
         .expect("ssd lookup");
@@ -136,7 +141,11 @@ fn ngram_ssd_lru_matches_ram_bit_for_bit() {
     let _ = std::fs::remove_file(&tmp);
     assert_eq!(ram_out.len(), ssd_out.len());
     for (i, (&a, &b)) in ram_out.iter().zip(ssd_out.iter()).enumerate() {
-        assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at index {i}: {a} vs {b}");
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "bit mismatch at index {i}: {a} vs {b}"
+        );
     }
     let (hits, misses) = store.cache_stats();
     assert!(misses > 32, "expected evictions/misses > 32, got {misses}");
@@ -148,7 +157,7 @@ fn ple_gpu_matches_cpu_oracle() {
     if !phonon_kernels::has_cuda() {
         return;
     }
-    use phonon_engine::ple::{ple_dilated_conv_seq, ple_gate_cpu, PleState, PleStateGpu};
+    use phonon_engine::ple::{PleState, PleStateGpu, ple_dilated_conv_seq, ple_gate_cpu};
     let hc = 4usize;
     let h = 2048usize;
     let hdim = hc * h;
@@ -157,13 +166,27 @@ fn ple_gpu_matches_cpu_oracle() {
     let klen = 4usize;
     let ngram_size = 3usize;
 
-    let key: Vec<f32> = (0..t * hdim).map(|i| ((i * 37 % 100) as f32 - 50.0) * 0.02).collect();
-    let val: Vec<f32> = (0..t * h).map(|i| ((i * 19 % 100) as f32 - 50.0) * 0.02).collect();
-    let hid: Vec<f32> = (0..t * hdim).map(|i| ((i * 13 % 100) as f32 - 50.0) * 0.02).collect();
-    let nk: Vec<f32> = (0..hdim).map(|i| ((i * 7 % 50) as f32 - 25.0) * 0.01).collect();
-    let nq: Vec<f32> = (0..hdim).map(|i| ((i * 11 % 50) as f32 - 25.0) * 0.01).collect();
-    let nc: Vec<f32> = (0..hdim).map(|i| ((i * 23 % 50) as f32 - 25.0) * 0.01).collect();
-    let cw: Vec<f32> = (0..hdim * klen).map(|i| ((i * 29 % 50) as f32 - 25.0) * 0.01).collect();
+    let key: Vec<f32> = (0..t * hdim)
+        .map(|i| ((i * 37 % 100) as f32 - 50.0) * 0.02)
+        .collect();
+    let val: Vec<f32> = (0..t * h)
+        .map(|i| ((i * 19 % 100) as f32 - 50.0) * 0.02)
+        .collect();
+    let hid: Vec<f32> = (0..t * hdim)
+        .map(|i| ((i * 13 % 100) as f32 - 50.0) * 0.02)
+        .collect();
+    let nk: Vec<f32> = (0..hdim)
+        .map(|i| ((i * 7 % 50) as f32 - 25.0) * 0.01)
+        .collect();
+    let nq: Vec<f32> = (0..hdim)
+        .map(|i| ((i * 11 % 50) as f32 - 25.0) * 0.01)
+        .collect();
+    let nc: Vec<f32> = (0..hdim)
+        .map(|i| ((i * 23 % 50) as f32 - 25.0) * 0.01)
+        .collect();
+    let cw: Vec<f32> = (0..hdim * klen)
+        .map(|i| ((i * 29 % 50) as f32 - 25.0) * 0.01)
+        .collect();
 
     let (g_cpu, c_cpu) = ple_gate_cpu(&key, &val, &hid, &nk, &nq, &nc, t, hc, h, eps);
     let mut st_cpu = PleState::new(hdim, klen, ngram_size, 0);
@@ -179,14 +202,36 @@ fn ple_gpu_matches_cpu_oracle() {
     let mut o_dev = phonon_kernels::alloc_bytes(t * hdim * 4).unwrap();
 
     phonon_kernels::ple_gate_dev(
-        &k_dev, &v_dev, &h_dev,
-        &st_gpu.norm_key_w, &st_gpu.norm_query_w, &st_gpu.norm_conv_w,
-        &mut g_dev, &mut c_dev, t, hc, h, eps, &stream
-    ).unwrap();
+        &k_dev,
+        &v_dev,
+        &h_dev,
+        &st_gpu.norm_key_w,
+        &st_gpu.norm_query_w,
+        &st_gpu.norm_conv_w,
+        &mut g_dev,
+        &mut c_dev,
+        t,
+        hc,
+        h,
+        eps,
+        &stream,
+    )
+    .unwrap();
     phonon_kernels::ple_dilated_conv_dev(
-        &mut st_gpu.conv_state, &c_dev, &st_gpu.conv1d_weight,
-        &g_dev, &h_dev, &mut o_dev, t, hdim, klen, st_gpu.dilation, st_gpu.conv_state_len, &stream
-    ).unwrap();
+        &mut st_gpu.conv_state,
+        &c_dev,
+        &st_gpu.conv1d_weight,
+        &g_dev,
+        &h_dev,
+        &mut o_dev,
+        t,
+        hdim,
+        klen,
+        st_gpu.dilation,
+        st_gpu.conv_state_len,
+        &stream,
+    )
+    .unwrap();
     phonon_kernels::stream_sync(&stream).unwrap();
 
     let mut out_gpu = vec![0.0f32; t * hdim];

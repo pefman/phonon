@@ -8,10 +8,10 @@ pub mod quant_config;
 pub mod safetensors;
 
 pub use model::{
-    build_plan, classify, convert_plan, header_from, ExpertChunks, Plan, Proj, ScalePart,
-    SectionKind, TensorKind,
+    ExpertChunks, Plan, Proj, ScalePart, SectionKind, TensorKind, build_plan, classify,
+    convert_plan, header_from,
 };
-pub use quant_config::{parse_quant_config, QuantAlgo, QuantConfig};
+pub use quant_config::{QuantAlgo, QuantConfig, parse_quant_config};
 pub use safetensors::{
-    dtype_bytes, dtype_from_name, dtype_name, Dtype, SafetensorsDir, TensorInfo,
+    Dtype, SafetensorsDir, TensorInfo, dtype_bytes, dtype_from_name, dtype_name,
 };

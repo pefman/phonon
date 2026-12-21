@@ -224,7 +224,13 @@ pub fn gdn_core_step(
     }
 
     // 4. Gated RMSNorm: RMSNorm(o_raw, norm_weight, eps) * sigmoid(z) per value head.
-    let mut normed = rmsnorm_cpu(&out_raw, w.norm_weight, cfg.num_v_heads, dv, cfg.rms_norm_eps);
+    let mut normed = rmsnorm_cpu(
+        &out_raw,
+        w.norm_weight,
+        cfg.num_v_heads,
+        dv,
+        cfg.rms_norm_eps,
+    );
     for i in 0..normed.len() {
         normed[i] *= sigmoid(z[i]);
     }
@@ -265,9 +271,9 @@ pub fn gdn_core_seq(
 // ---------------------------------------------------------------------------
 
 use phonon_kernels::{
-    alloc_bytes, alloc_pinned_bytes, copy_d2h_async, copy_h2d_async, create_stream,
-    gdn_conv1d_silu_dev, gdn_recurrence_gated_norm_dev, memset_zero_async, stream_sync,
-    upload_f32, CudaStream, DeviceBuf, PinnedBuf,
+    CudaStream, DeviceBuf, PinnedBuf, alloc_bytes, alloc_pinned_bytes, copy_d2h_async,
+    copy_h2d_async, create_stream, gdn_conv1d_silu_dev, gdn_recurrence_gated_norm_dev,
+    memset_zero_async, stream_sync, upload_f32,
 };
 
 use crate::{EngineError, EngineResult};
@@ -425,7 +431,11 @@ impl GdnGpuWorkspace {
     ) -> EngineResult<Vec<f32>> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let cfg = state.cfg;
-        assert!(t <= self.max_chunk_tokens, "GDN chunk {t} > max {}", self.max_chunk_tokens);
+        assert!(
+            t <= self.max_chunk_tokens,
+            "GDN chunk {t} > max {}",
+            self.max_chunk_tokens
+        );
         let as_bytes = |s: &[f32]| unsafe {
             std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
         };
@@ -548,7 +558,11 @@ impl GdnGpuWorkspace {
     ) -> EngineResult<()> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let cfg = state.cfg;
-        assert!(t <= self.max_chunk_tokens, "GDN chunk {t} > max {}", self.max_chunk_tokens);
+        assert!(
+            t <= self.max_chunk_tokens,
+            "GDN chunk {t} > max {}",
+            self.max_chunk_tokens
+        );
         gdn_conv1d_silu_dev(
             qkv_dev,
             &mut state.conv_state,

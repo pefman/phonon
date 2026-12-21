@@ -1,6 +1,6 @@
 use phonon_codecs::{e2m1, e4m3_to_f32, tile_scales};
 use phonon_engine::experts::{
-    f32_to_e2m1, f32_to_e4m3, quantize_activation, w4a4_expert_cpu, w4a4_expert_gpu, ActQuant,
+    ActQuant, f32_to_e2m1, f32_to_e4m3, quantize_activation, w4a4_expert_cpu, w4a4_expert_gpu,
 };
 
 #[test]
@@ -42,11 +42,22 @@ fn w4a4_quantize_activation_groups() {
     let sa = e4m3_to_f32(q.scales[0]) * input_scale;
     for i in 0..16 {
         let byte = q.codes[i / 2];
-        let nib = if i % 2 == 0 { byte & 0x0F } else { (byte >> 4) & 0x0F };
+        let nib = if i % 2 == 0 {
+            byte & 0x0F
+        } else {
+            (byte >> 4) & 0x0F
+        };
         let dq = e2m1(nib) * sa;
         let err = (dq - x[i]).abs();
         // Max E2M1 step is 2.0 (between 4 and 6), half-step = 1.0 * sa.
-        assert!(err <= 1.05 * sa, "idx {i}: x={} dq={} err={} sa={}", x[i], dq, err, sa);
+        assert!(
+            err <= 1.05 * sa,
+            "idx {i}: x={} dq={} err={} sa={}",
+            x[i],
+            dq,
+            err,
+            sa
+        );
     }
 
     // Spot-check f32_to_e4m3 and f32_to_e2m1 exactness.

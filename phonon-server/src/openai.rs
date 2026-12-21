@@ -194,10 +194,8 @@ mod tests {
 
     #[test]
     fn deserializes_minimal_and_full_requests() {
-        let minimal: ChatCompletionRequest = serde_json::from_str(
-            r#"{"messages":[{"role":"user","content":"Hi"}]}"#,
-        )
-        .unwrap();
+        let minimal: ChatCompletionRequest =
+            serde_json::from_str(r#"{"messages":[{"role":"user","content":"Hi"}]}"#).unwrap();
         assert_eq!(minimal.messages.len(), 1);
         assert!(minimal.stream.is_none());
         assert!(minimal.max_tokens.is_none());
@@ -211,7 +209,10 @@ mod tests {
         assert_eq!(full.stream, Some(true));
         assert_eq!(full.stream_options.unwrap().include_usage, Some(true));
         assert_eq!(full.stop.unwrap().into_vec(), vec!["\n\n".to_string()]);
-        assert_eq!(full.chat_template_kwargs.unwrap().enable_thinking, Some(false));
+        assert_eq!(
+            full.chat_template_kwargs.unwrap().enable_thinking,
+            Some(false)
+        );
     }
 
     #[test]

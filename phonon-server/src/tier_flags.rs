@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use phonon_engine::tiering::{parse_size_mib, NgramModeOpt, TierOpts};
+use phonon_engine::tiering::{NgramModeOpt, TierOpts, parse_size_mib};
 
 /// Help lines for the tiering flags (same text in every command).
 pub const TIER_FLAGS_HELP: &str = "  --vram-reserve <SIZE>          Free VRAM headroom kept untouched, e.g. 1G, 512M (default: 1G; env PHONON_VRAM_RESERVE)
@@ -32,7 +32,11 @@ const VALUED: &[(&str, &str)] = &[
 
 /// If `args[*i]` is a tiering flag, apply it to `tier`, advance `*i` and return `Ok(true)`.
 /// Returns `Ok(false)` for any other argument.
-pub fn parse_tier_flag(args: &[String], i: &mut usize, tier: &mut TierOpts) -> Result<bool, String> {
+pub fn parse_tier_flag(
+    args: &[String],
+    i: &mut usize,
+    tier: &mut TierOpts,
+) -> Result<bool, String> {
     let flag = args[*i].as_str();
     if flag == "--calibrate" {
         tier.calibrate = true;
@@ -42,9 +46,14 @@ pub fn parse_tier_flag(args: &[String], i: &mut usize, tier: &mut TierOpts) -> R
     let Some(&(_, what)) = VALUED.iter().find(|(f, _)| *f == flag) else {
         return Ok(false);
     };
-    let val = args.get(*i + 1).ok_or_else(|| format!("{flag} requires {what}"))?;
+    let val = args
+        .get(*i + 1)
+        .ok_or_else(|| format!("{flag} requires {what}"))?;
     let size = |v: &str| parse_size_mib(v).map_err(|e| format!("invalid {flag} '{v}': {e}"));
-    let int = |v: &str| v.parse::<usize>().map_err(|_| format!("invalid {flag}: {v}"));
+    let int = |v: &str| {
+        v.parse::<usize>()
+            .map_err(|_| format!("invalid {flag}: {v}"))
+    };
     match flag {
         "--vram-reserve" => tier.vram_reserve_mib = size(val)?,
         "--max-vram" => tier.max_vram_mib = Some(size(val)?),
@@ -52,7 +61,9 @@ pub fn parse_tier_flag(args: &[String], i: &mut usize, tier: &mut TierOpts) -> R
         "--max-ram" => tier.max_ram_mib = Some(size(val)?),
         "--vram-experts" => tier.vram_experts = Some(int(val)?),
         "--ram-experts" => tier.ram_experts = Some(int(val)?),
-        "--ngram-location" => tier.ngram_mode = NgramModeOpt::parse(val).map_err(|e| e.to_string())?,
+        "--ngram-location" => {
+            tier.ngram_mode = NgramModeOpt::parse(val).map_err(|e| e.to_string())?
+        }
         "--ngram-cache" => tier.ngram_cache_mib = size(val)?,
         "--expert-profile" => tier.expert_profile = Some(PathBuf::from(val)),
         "--save-expert-profile" => tier.dump_expert_profile = Some(PathBuf::from(val)),

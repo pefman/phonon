@@ -19,10 +19,7 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn loader_placement_synthetic() {
-    let dir = std::env::temp_dir().join(format!(
-        "phonon-loader-synth-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("phonon-loader-synth-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let pack_path = dir.join("synth.phonon");
 
@@ -187,11 +184,17 @@ fn loader_placement_synthetic() {
     );
     assert!(matches!(
         weights.placements()["model.language_model.layers.0.mlp.experts.0.gate_proj.weight"],
-        Placement::LockedRam { offset: 0, size: 32 }
+        Placement::LockedRam {
+            offset: 0,
+            size: 32
+        }
     ));
     assert!(matches!(
         weights.placements()["model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"],
-        Placement::LockedRam { offset: 0, size: 64 }
+        Placement::LockedRam {
+            offset: 0,
+            size: 64
+        }
     ));
     assert_eq!(weights.mlocked_experts_bytes(), expert_sec.len());
     assert_eq!(weights.mlocked_ngram_bytes(), ngram_bytes.len());

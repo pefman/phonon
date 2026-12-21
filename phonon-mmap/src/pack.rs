@@ -3,13 +3,13 @@
 use std::fs::File;
 use std::path::Path;
 
-use phonon_core::header::Header;
+use memmap2::Mmap;
 use phonon_core::SectionRecord;
 use phonon_core::TensorRecord;
+use phonon_core::header::Header;
 use phonon_core::{
-    align_up, PhError, Result, FLAGS_V1, FORMAT_VERSION, HEADER_ALIGN, MAGIC, SECTION_ALIGN,
+    FLAGS_V1, FORMAT_VERSION, HEADER_ALIGN, MAGIC, PhError, Result, SECTION_ALIGN, align_up,
 };
-use memmap2::Mmap;
 
 const MAX_HEADER_LEN: usize = 64 * 1024 * 1024; // generous; 60 MiB for 1.2k tensors
 
@@ -216,11 +216,7 @@ impl Pack {
                 })?;
             let span = (exp.offset, exp.offset + exp.size);
             for e in &self.header.experts_layout {
-                for (which, p) in [
-                    ("gate", &e.gate),
-                    ("up", &e.up),
-                    ("down", &e.down),
-                ] {
+                for (which, p) in [("gate", &e.gate), ("up", &e.up), ("down", &e.down)] {
                     for (kind, off, len) in [
                         ("codes", p.codes_off, p.codes_len),
                         ("scales", p.scales_off, p.scales_len),

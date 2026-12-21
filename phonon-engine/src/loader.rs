@@ -101,12 +101,10 @@ impl EngineWeights {
                 .unwrap_or("unknown");
             let placement = match (rec.section.as_str(), tier) {
                 ("dense", _) | (_, "hot") => Placement::Vram,
-                ("experts", _) | ("ngram", _) | (_, "warm") | (_, "cold") => {
-                    Placement::LockedRam {
-                        offset: rec.offset,
-                        size: rec.size,
-                    }
-                }
+                ("experts", _) | ("ngram", _) | (_, "warm") | (_, "cold") => Placement::LockedRam {
+                    offset: rec.offset,
+                    size: rec.size,
+                },
                 _ => Placement::Unmapped,
             };
             placements.insert(name.clone(), placement);
@@ -193,7 +191,10 @@ impl EngineWeights {
     }
 
     pub fn has_mtp(&self) -> bool {
-        self.pack.header().tensors.contains_key("mtp.fc_embedding.weight")
+        self.pack
+            .header()
+            .tensors
+            .contains_key("mtp.fc_embedding.weight")
     }
 
     pub fn mtp_section_bytes(&self) -> usize {
@@ -295,15 +296,13 @@ impl EngineWeights {
     ) -> EngineResult<(&'a [u8], &'a [u8])> {
         let sec = self.pack.section("experts")?;
         let base = self.experts_section_pack_offset;
-        let c_start = proj
-            .codes_off
-            .checked_sub(base)
-            .ok_or_else(|| EngineError::Invalid("expert codes_off before experts section".into()))?;
+        let c_start = proj.codes_off.checked_sub(base).ok_or_else(|| {
+            EngineError::Invalid("expert codes_off before experts section".into())
+        })?;
         let c_end = c_start + proj.codes_len;
-        let s_start = proj
-            .scales_off
-            .checked_sub(base)
-            .ok_or_else(|| EngineError::Invalid("expert scales_off before experts section".into()))?;
+        let s_start = proj.scales_off.checked_sub(base).ok_or_else(|| {
+            EngineError::Invalid("expert scales_off before experts section".into())
+        })?;
         let s_end = s_start + proj.scales_len;
         if c_end > sec.len() || s_end > sec.len() {
             return Err(EngineError::Invalid(

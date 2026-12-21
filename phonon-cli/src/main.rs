@@ -10,7 +10,7 @@ use phonon_engine::engine::{Engine, EngineOpts, GenerateOpts};
 use phonon_engine::hooks::HookBus;
 use phonon_engine::loader::KvMode;
 use phonon_engine::tiering::TierOpts;
-use phonon_server::tier_flags::{parse_tier_flag, TIER_FLAGS_HELP};
+use phonon_server::tier_flags::{TIER_FLAGS_HELP, parse_tier_flag};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -125,7 +125,9 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
             }
             "--mtp-draft" => {
                 let v = args.get(i + 1).ok_or("--mtp-draft requires 1..=3")?;
-                let n: usize = v.parse().map_err(|_| format!("invalid --mtp-draft '{v}' (expected 1..=3)"))?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --mtp-draft '{v}' (expected 1..=3)"))?;
                 if !(1..=3).contains(&n) {
                     return Err(format!("invalid --mtp-draft '{v}' (expected 1..=3)"));
                 }
@@ -137,7 +139,11 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                 kv_mode = match val.as_str() {
                     "nvfp4" => KvMode::Nvfp4,
                     "bf16" => KvMode::Bf16,
-                    other => return Err(format!("invalid --kv-cache mode: {other} (expected nvfp4|bf16)")),
+                    other => {
+                        return Err(format!(
+                            "invalid --kv-cache mode: {other} (expected nvfp4|bf16)"
+                        ));
+                    }
                 };
                 i += 2;
             }
@@ -215,7 +221,8 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
     if !cli.model.is_file() {
         return Err(format!("model file not found: {}", cli.model.display()));
     }
-    let tokenizer_dir = phonon_engine::tokenizer::resolve_tokenizer_dir(cli.tokenizer.as_deref(), &cli.model)?;
+    let tokenizer_dir =
+        phonon_engine::tokenizer::resolve_tokenizer_dir(cli.tokenizer.as_deref(), &cli.model)?;
     if !tokenizer_dir.is_dir() {
         return Err(format!(
             "tokenizer directory not found: {}",
@@ -232,7 +239,7 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
         tier: cli.tier,
         mtp: cli.mtp,
         mtp_draft: cli.mtp_draft,
-            max_running: 1,
+        max_running: 1,
     };
     let mut engine = Engine::load(&cli.model, Some(&tokenizer_dir), opts)
         .map_err(|e| format!("failed to load engine: {e}"))?;
@@ -351,9 +358,23 @@ Run `phonon <command> --help` for its flags.
 
 /// Flags of `chat`/`run` that take a value (used to find the `run` prompt).
 const VALUE_FLAGS: &[&str] = &[
-    "--model", "--tokenizer", "--max-tokens", "--context", "--kv-cache", "--mtp", "--mtp-draft", "--vram-reserve",
-    "--max-vram", "--ram-reserve", "--max-ram", "--vram-experts", "--ram-experts",
-    "--ngram-location", "--ngram-cache", "--expert-profile", "--save-expert-profile",
+    "--model",
+    "--tokenizer",
+    "--max-tokens",
+    "--context",
+    "--kv-cache",
+    "--mtp",
+    "--mtp-draft",
+    "--vram-reserve",
+    "--max-vram",
+    "--ram-reserve",
+    "--max-ram",
+    "--vram-experts",
+    "--ram-experts",
+    "--ngram-location",
+    "--ngram-cache",
+    "--expert-profile",
+    "--save-expert-profile",
 ];
 
 /// `phonon run [FLAGS] <prompt>` -> v1.0 argument form `[FLAGS] run <prompt>`.
@@ -377,7 +398,10 @@ pub fn run_args(rest: &[String]) -> Result<Vec<String>, String> {
             i += 1;
         }
     }
-    if out.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version")) {
+    if out
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"))
+    {
         return Ok(out);
     }
     let p = prompt.ok_or("missing prompt: phonon run --model <PATH> [FLAGS] <prompt>")?;
@@ -389,7 +413,9 @@ pub fn run_args(rest: &[String]) -> Result<Vec<String>, String> {
 /// `phonon chat [FLAGS]` takes no positional arguments.
 pub fn chat_args(rest: &[String]) -> Result<Vec<String>, String> {
     if rest.iter().any(|a| a == "run") {
-        return Err("`phonon chat` takes no prompt; use `phonon run --model <PATH> <prompt>`".into());
+        return Err(
+            "`phonon chat` takes no prompt; use `phonon run --model <PATH> <prompt>`".into(),
+        );
     }
     Ok(rest.to_vec())
 }
@@ -415,7 +441,9 @@ fn main() -> ExitCode {
         "chat" => chat_args(&rest),
         "run" => run_args(&rest),
         f if f.starts_with('-') => {
-            eprintln!("hint: `phonon --model <PATH> [run <prompt>]` is now `phonon chat` / `phonon run`; the old form will be removed in v2.0.0");
+            eprintln!(
+                "hint: `phonon --model <PATH> [run <prompt>]` is now `phonon chat` / `phonon run`; the old form will be removed in v2.0.0"
+            );
             Ok(raw)
         }
         other => {
@@ -461,17 +489,25 @@ mod tests {
     fn cli_args_unit() {
         // Missing --model must error (except --help / --version).
         assert!(parse_args_with_base_tier(&s(&[]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--pack", "/tmp/a.phonon"]), TierOpts::default()).is_err());
+        assert!(
+            parse_args_with_base_tier(&s(&["--pack", "/tmp/a.phonon"]), TierOpts::default())
+                .is_err()
+        );
         assert_eq!(
-            parse_args_with_base_tier(&s(&["--help"]), TierOpts::default()).unwrap().mode,
+            parse_args_with_base_tier(&s(&["--help"]), TierOpts::default())
+                .unwrap()
+                .mode,
             Mode::Help
         );
         assert_eq!(
-            parse_args_with_base_tier(&s(&["--version"]), TierOpts::default()).unwrap().mode,
+            parse_args_with_base_tier(&s(&["--version"]), TierOpts::default())
+                .unwrap()
+                .mode,
             Mode::Version
         );
 
-        let a = parse_args_with_base_tier(&s(&["--model", "/tmp/m.phonon"]), TierOpts::default()).unwrap();
+        let a = parse_args_with_base_tier(&s(&["--model", "/tmp/m.phonon"]), TierOpts::default())
+            .unwrap();
         assert_eq!(a.mode, Mode::Repl);
         assert_eq!(a.model, PathBuf::from("/tmp/m.phonon"));
         assert_eq!(a.tokenizer, None);
@@ -482,23 +518,39 @@ mod tests {
 
         let b = parse_args_with_base_tier(
             &s(&[
-                "--model", "/tmp/a.phonon",
-                "--tokenizer", "/tmp/tok",
-                "--max-tokens", "16",
-                "--context", "131072",
-                "--kv-cache", "bf16",
-                "--vram-reserve", "1.5G",
-                "--max-vram", "12G",
-                "--ram-reserve", "3G",
-                "--max-ram", "16G",
-                "--vram-experts", "2048",
-                "--ram-experts", "4096",
-                "--ngram-location", "ssd",
-                "--ngram-cache", "128M",
-                "--expert-profile", "/tmp/prof.json",
-                "--save-expert-profile", "/tmp/out.json",
+                "--model",
+                "/tmp/a.phonon",
+                "--tokenizer",
+                "/tmp/tok",
+                "--max-tokens",
+                "16",
+                "--context",
+                "131072",
+                "--kv-cache",
+                "bf16",
+                "--vram-reserve",
+                "1.5G",
+                "--max-vram",
+                "12G",
+                "--ram-reserve",
+                "3G",
+                "--max-ram",
+                "16G",
+                "--vram-experts",
+                "2048",
+                "--ram-experts",
+                "4096",
+                "--ngram-location",
+                "ssd",
+                "--ngram-cache",
+                "128M",
+                "--expert-profile",
+                "/tmp/prof.json",
+                "--save-expert-profile",
+                "/tmp/out.json",
                 "--calibrate",
-                "run", "hello world",
+                "run",
+                "hello world",
             ]),
             TierOpts::default(),
         )
@@ -518,30 +570,123 @@ mod tests {
         assert_eq!(b.tier.ngram_mode, NgramModeOpt::Ssd);
         assert_eq!(b.tier.ngram_cache_mib, 128);
         assert_eq!(b.tier.expert_profile, Some(PathBuf::from("/tmp/prof.json")));
-        assert_eq!(b.tier.dump_expert_profile, Some(PathBuf::from("/tmp/out.json")));
+        assert_eq!(
+            b.tier.dump_expert_profile,
+            Some(PathBuf::from("/tmp/out.json"))
+        );
         assert!(b.tier.calibrate);
 
         assert!(parse_args_with_base_tier(&s(&["--bogus"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--kv-cache", "int4"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--ngram-location", "tape"]), TierOpts::default()).is_err());
+        assert!(
+            parse_args_with_base_tier(
+                &s(&["--model", "/tmp/a.phonon", "--kv-cache", "int4"]),
+                TierOpts::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_base_tier(
+                &s(&["--model", "/tmp/a.phonon", "--ngram-location", "tape"]),
+                TierOpts::default()
+            )
+            .is_err()
+        );
         // Old flag names must be rejected (no aliases).
-        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--kv", "nvfp4"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--max-vram-mib", "12288"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--ngram", "ssd"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--dump-expert-profile", "/tmp/x"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--max-tokens", "0"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--context", "0"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--max-seq-len", "8192"]), TierOpts::default()).is_err());
+        assert!(
+            parse_args_with_base_tier(
+                &s(&["--model", "/tmp/a.phonon", "--kv", "nvfp4"]),
+                TierOpts::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_base_tier(
+                &s(&["--model", "/tmp/a.phonon", "--max-vram-mib", "12288"]),
+                TierOpts::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_base_tier(
+                &s(&["--model", "/tmp/a.phonon", "--ngram", "ssd"]),
+                TierOpts::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_base_tier(
+                &s(&[
+                    "--model",
+                    "/tmp/a.phonon",
+                    "--dump-expert-profile",
+                    "/tmp/x"
+                ]),
+                TierOpts::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_base_tier(&s(&["--max-tokens", "0"]), TierOpts::default()).is_err()
+        );
+        assert!(
+            parse_args_with_base_tier(
+                &s(&["--model", "/tmp/a.phonon", "--context", "0"]),
+                TierOpts::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_base_tier(
+                &s(&["--model", "/tmp/a.phonon", "--max-seq-len", "8192"]),
+                TierOpts::default()
+            )
+            .is_err()
+        );
         assert!(parse_args_with_base_tier(&s(&["run"]), TierOpts::default()).is_err());
         // MTP flags
-        let a = parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--mtp", "on", "--mtp-draft", "2", "run", "hi"]), TierOpts::default()).unwrap();
+        let a = parse_args_with_base_tier(
+            &s(&[
+                "--model",
+                "/tmp/a.phonon",
+                "--mtp",
+                "on",
+                "--mtp-draft",
+                "2",
+                "run",
+                "hi",
+            ]),
+            TierOpts::default(),
+        )
+        .unwrap();
         assert!(a.mtp);
         assert_eq!(a.mtp_draft, 2);
-        let b = parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--mtp", "off", "run", "hi"]), TierOpts::default()).unwrap();
+        let b = parse_args_with_base_tier(
+            &s(&["--model", "/tmp/a.phonon", "--mtp", "off", "run", "hi"]),
+            TierOpts::default(),
+        )
+        .unwrap();
         assert!(!b.mtp);
         assert_eq!(b.mtp_draft, 1);
-        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--mtp", "maybe"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--mtp-draft", "0"]), TierOpts::default()).is_err());
-        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--mtp-draft", "4"]), TierOpts::default()).is_err());
+        assert!(
+            parse_args_with_base_tier(
+                &s(&["--model", "/tmp/a.phonon", "--mtp", "maybe"]),
+                TierOpts::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_base_tier(
+                &s(&["--model", "/tmp/a.phonon", "--mtp-draft", "0"]),
+                TierOpts::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_base_tier(
+                &s(&["--model", "/tmp/a.phonon", "--mtp-draft", "4"]),
+                TierOpts::default()
+            )
+            .is_err()
+        );
     }
 }

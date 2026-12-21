@@ -5,14 +5,16 @@
 
 pub mod codec;
 pub mod error;
-pub mod header;
 pub mod hash;
+pub mod header;
 pub mod writer;
 
 pub use codec::*;
 pub use error::{PhError, Result};
-pub use hash::{blake3_128_hex, dual_hash, DualHasher};
-pub use header::{ExpertRecord, Header, ModelInfo, NgramInfo, ProjectionRecord, SectionRecord, TensorRecord};
+pub use hash::{DualHasher, blake3_128_hex, dual_hash};
+pub use header::{
+    ExpertRecord, Header, ModelInfo, NgramInfo, ProjectionRecord, SectionRecord, TensorRecord,
+};
 pub use writer::PackWriter;
 
 /// Round `x` up to the next multiple of `a` (`a` must be a power of two).

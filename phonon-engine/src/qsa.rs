@@ -85,7 +85,11 @@ pub fn indexer_select_blocks(
         scores.push((b, total));
     }
     scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut selected: Vec<usize> = scores.into_iter().take(block_topk).map(|(b, _)| b).collect();
+    let mut selected: Vec<usize> = scores
+        .into_iter()
+        .take(block_topk)
+        .map(|(b, _)| b)
+        .collect();
     selected.sort_unstable();
     selected
 }
@@ -230,8 +234,9 @@ pub fn qsa_core_forward(
 // ---------------------------------------------------------------------------
 
 use phonon_kernels::{
-    alloc_bytes, alloc_pinned_bytes, copy_d2h_async, copy_h2d_async, create_stream, qsa_gqa_dev,
-    qsa_prep_and_kv_append_dev, stream_sync, upload_f32, CudaStream, DeviceBuf, PinnedBuf,
+    CudaStream, DeviceBuf, PinnedBuf, alloc_bytes, alloc_pinned_bytes, copy_d2h_async,
+    copy_h2d_async, create_stream, qsa_gqa_dev, qsa_prep_and_kv_append_dev, stream_sync,
+    upload_f32,
 };
 
 use crate::kv::KvCacheGpu;
@@ -286,7 +291,8 @@ impl QsaGpuWorkspace {
             q_rot_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
             gate_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
             out_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
-            partial_acc_dev: alloc_bytes(cfg.num_heads * max_splits * cfg.head_dim * 4).map_err(map_err)?,
+            partial_acc_dev: alloc_bytes(cfg.num_heads * max_splits * cfg.head_dim * 4)
+                .map_err(map_err)?,
             partial_m_dev: alloc_bytes(cfg.num_heads * max_splits * 4).map_err(map_err)?,
             partial_l_dev: alloc_bytes(cfg.num_heads * max_splits * 4).map_err(map_err)?,
             pinned_out: alloc_pinned_bytes(q_elems * 4).map_err(map_err)?,
@@ -306,7 +312,11 @@ impl QsaGpuWorkspace {
         t: usize,
     ) -> EngineResult<Vec<f32>> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        assert!(t <= self.max_chunk_tokens, "QSA chunk {t} > max {}", self.max_chunk_tokens);
+        assert!(
+            t <= self.max_chunk_tokens,
+            "QSA chunk {t} > max {}",
+            self.max_chunk_tokens
+        );
         if start_pos + t > kv.max_seq_len {
             return Err(EngineError::Invalid(format!(
                 "QSA KV cache overflow: pos {} + {} > max_seq_len {}",
@@ -490,7 +500,11 @@ impl QsaGpuWorkspace {
         stream: &CudaStream,
     ) -> EngineResult<()> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        assert!(t <= self.max_chunk_tokens, "QSA chunk {t} > max {}", self.max_chunk_tokens);
+        assert!(
+            t <= self.max_chunk_tokens,
+            "QSA chunk {t} > max {}",
+            self.max_chunk_tokens
+        );
         if start_pos + t > kv.max_seq_len {
             return Err(EngineError::Invalid(format!(
                 "QSA KV cache overflow: pos {} + {} > max_seq_len {}",
@@ -553,5 +567,4 @@ impl QsaGpuWorkspace {
         )
         .map_err(map_err)
     }
-
 }

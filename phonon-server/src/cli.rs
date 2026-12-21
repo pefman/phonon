@@ -4,13 +4,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crate::tier_flags::{TIER_FLAGS_HELP, parse_tier_flag};
+use crate::{AppState, build_router};
 use phonon_engine::engine::{Engine, EngineOpts};
 use phonon_engine::loader::KvMode;
 use phonon_engine::tiering::TierOpts;
 use phonon_engine::tokenizer::Tok;
-use crate::tier_flags::{parse_tier_flag, TIER_FLAGS_HELP};
-use crate::{build_router, AppState};
-
 
 fn usage(prog: &str) -> String {
     format!(
@@ -52,7 +51,10 @@ fn parse_thinking_flag(raw: &str) -> Option<bool> {
 /// Entry point for `phonon serve` and the `phonon-server` compat binary.
 /// `prog` is the name shown in help and version output.
 pub fn cli_main(args: Vec<String>, prog: &str) -> ExitCode {
-    match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt.block_on(serve_main(args, prog)),
         Err(e) => {
             eprintln!("phonon-server: failed to start async runtime: {e}");
@@ -81,7 +83,9 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         Ok(val) => match crate::progress::parse_mode(&val) {
             Some(b) => Some(b),
             None => {
-                eprintln!("phonon-server: invalid PHONON_PROGRESS value: {val:?} (expected on|off)");
+                eprintln!(
+                    "phonon-server: invalid PHONON_PROGRESS value: {val:?} (expected on|off)"
+                );
                 return ExitCode::FAILURE;
             }
         },
@@ -93,7 +97,9 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
             Ok(n) if (1..=16).contains(&n) => n,
             _ => {
-                eprintln!("phonon-server: invalid PHONON_MAX_RUNNING={v:?} (expected integer 1..=16)");
+                eprintln!(
+                    "phonon-server: invalid PHONON_MAX_RUNNING={v:?} (expected integer 1..=16)"
+                );
                 return ExitCode::FAILURE;
             }
         },
@@ -103,7 +109,9 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         Ok(val) if !val.trim().is_empty() => match parse_thinking_flag(&val) {
             Some(b) => b,
             None => {
-                eprintln!("phonon-server: invalid PHONON_THINKING value: {val:?} (expected on|off)");
+                eprintln!(
+                    "phonon-server: invalid PHONON_THINKING value: {val:?} (expected on|off)"
+                );
                 return ExitCode::FAILURE;
             }
         },
@@ -129,7 +137,11 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "-V" | "--version" => {
-                println!("{} {}", prog.split_whitespace().next().unwrap_or(prog), env!("CARGO_PKG_VERSION"));
+                println!(
+                    "{} {}",
+                    prog.split_whitespace().next().unwrap_or(prog),
+                    env!("CARGO_PKG_VERSION")
+                );
                 return ExitCode::SUCCESS;
             }
             "--host" => {
@@ -187,17 +199,25 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                     Some("bf16") => KvMode::Bf16,
                     Some("nvfp4") => KvMode::Nvfp4,
                     other => {
-                        eprintln!("phonon-server: invalid --kv-cache value: {other:?} (expected nvfp4|bf16)\n\n{usage}");
+                        eprintln!(
+                            "phonon-server: invalid --kv-cache value: {other:?} (expected nvfp4|bf16)\n\n{usage}"
+                        );
                         return ExitCode::FAILURE;
                     }
                 };
                 i += 2;
             }
             "--context" => {
-                match args.get(i + 1).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0) {
+                match args
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                {
                     Some(n) => context = n,
                     None => {
-                        eprintln!("phonon-server: --context requires a positive integer\n\n{usage}");
+                        eprintln!(
+                            "phonon-server: --context requires a positive integer\n\n{usage}"
+                        );
                         return ExitCode::FAILURE;
                     }
                 }
@@ -208,7 +228,9 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                     Some(b) => progress_mode = Some(b),
                     None => {
                         let other = args.get(i + 1);
-                        eprintln!("phonon-server: invalid --progress value: {other:?} (expected on|off)\n\n{usage}");
+                        eprintln!(
+                            "phonon-server: invalid --progress value: {other:?} (expected on|off)\n\n{usage}"
+                        );
                         return ExitCode::FAILURE;
                     }
                 }
@@ -251,7 +273,9 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                 match val.parse::<usize>() {
                     Ok(n) if (1..=16).contains(&n) => max_running = n,
                     _ => {
-                        eprintln!("phonon-server: invalid --max-running '{val}' (expected integer 1..=16)\n\n{usage}");
+                        eprintln!(
+                            "phonon-server: invalid --max-running '{val}' (expected integer 1..=16)\n\n{usage}"
+                        );
                         return ExitCode::FAILURE;
                     }
                 }
@@ -262,7 +286,9 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                     Some(b) => default_thinking = b,
                     None => {
                         let other = args.get(i + 1);
-                        eprintln!("phonon-server: invalid --thinking value: {other:?} (expected on|off)\n\n{usage}");
+                        eprintln!(
+                            "phonon-server: invalid --thinking value: {other:?} (expected on|off)\n\n{usage}"
+                        );
                         return ExitCode::FAILURE;
                     }
                 }
@@ -288,13 +314,14 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let tokenizer = match phonon_engine::tokenizer::resolve_tokenizer_dir(tokenizer.as_deref(), &model) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("phonon-server: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let tokenizer =
+        match phonon_engine::tokenizer::resolve_tokenizer_dir(tokenizer.as_deref(), &model) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("phonon-server: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
     let tok = match Tok::load(&tokenizer) {
         Ok(t) => t,
         Err(e) => {
@@ -331,7 +358,8 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         }
     };
 
-    let progress = crate::progress::Progress::new(progress_mode.unwrap_or_else(crate::progress::auto_enabled));
+    let progress =
+        crate::progress::Progress::new(progress_mode.unwrap_or_else(crate::progress::auto_enabled));
     let addr: SocketAddr = format!("{host}:{port}").parse().expect("valid host:port");
     let state = AppState::with_options(engine, tok, model_id, default_thinking, progress);
     let app = build_router(state);

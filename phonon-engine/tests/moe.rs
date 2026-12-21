@@ -2,7 +2,7 @@ use phonon_codecs::tile_scales;
 use phonon_engine::dense::{gemm_f32_cpu, sigmoid};
 use phonon_engine::experts::{quantize_activation, w4a4_expert_cpu};
 use phonon_engine::moe::{
-    add_shared_expert_f32, eval_w4a4_expert, router_logits_cpu, topk_softmax, ExpertProjView,
+    ExpertProjView, add_shared_expert_f32, eval_w4a4_expert, router_logits_cpu, topk_softmax,
 };
 
 #[test]
@@ -17,7 +17,10 @@ fn router_top8_hand_computed() {
     assert_eq!(ids, vec![7, 2, 5, 10, 3, 4, 9, 1]);
     let wsum: f32 = weights.iter().sum();
     assert!((wsum - 1.0).abs() < 1e-6, "renormalized sum = {wsum}");
-    assert!((weights[1] - weights[2]).abs() < 1e-6, "tied logits must have equal weights");
+    assert!(
+        (weights[1] - weights[2]).abs() < 1e-6,
+        "tied logits must have equal weights"
+    );
     assert!(weights[0] > weights[1]);
 }
 
@@ -28,7 +31,9 @@ fn moe_blend_matches_oracle() {
     let inter = 16usize;
     let x: Vec<f32> = (0..hidden).map(|i| ((i as f32) - 7.5) * 0.1).collect();
 
-    let gate_router_w: Vec<f32> = (0..2 * hidden).map(|i| ((i % 5) as f32 - 2.0) * 0.1).collect();
+    let gate_router_w: Vec<f32> = (0..2 * hidden)
+        .map(|i| ((i % 5) as f32 - 2.0) * 0.1)
+        .collect();
     let rlogits = router_logits_cpu(&x, &gate_router_w, 1, 2, hidden);
     assert_eq!(rlogits.len(), 2);
     let (ids, weights) = topk_softmax(&rlogits, 2, true);
@@ -62,7 +67,17 @@ fn moe_blend_matches_oracle() {
     }
     let zero_w = vec![0.0f32; inter * hidden];
     let zero_sg = vec![0.0f32; hidden];
-    add_shared_expert_f32(&x, &zero_w, &zero_w, &zero_w, &zero_sg, 1, hidden, inter, &mut blended);
+    add_shared_expert_f32(
+        &x,
+        &zero_w,
+        &zero_w,
+        &zero_w,
+        &zero_sg,
+        1,
+        hidden,
+        inter,
+        &mut blended,
+    );
     let _ = gemm_f32_cpu(&x, &zero_sg, 1, 1, hidden);
     for i in 0..hidden {
         assert!((blended[i] - oracle_e[i]).abs() < 1e-4);

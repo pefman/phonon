@@ -17,7 +17,10 @@ pub struct Tok {
 
 /// Resolve the tokenizer directory: an explicit `--tokenizer` wins; otherwise
 /// look next to the model pack (where `hf download` puts `tokenizer.json`).
-pub fn resolve_tokenizer_dir(explicit: Option<&Path>, model: &Path) -> Result<std::path::PathBuf, String> {
+pub fn resolve_tokenizer_dir(
+    explicit: Option<&Path>,
+    model: &Path,
+) -> Result<std::path::PathBuf, String> {
     if let Some(dir) = explicit {
         return Ok(dir.to_path_buf());
     }
@@ -125,7 +128,10 @@ mod resolve_tests {
     fn missing_tokenizer_is_a_clear_error() {
         let d = tmp("missing");
         let e = resolve_tokenizer_dir(None, &d.join("m.phonon")).unwrap_err();
-        assert!(e.contains("--tokenizer") && e.contains("tokenizer.json"), "{e}");
+        assert!(
+            e.contains("--tokenizer") && e.contains("tokenizer.json"),
+            "{e}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

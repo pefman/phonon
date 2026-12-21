@@ -20,13 +20,16 @@ fn kv_cache_128k_full_span_split_kv_decode() {
     let cfg = QsaConfig::qwen4_default();
     let max_seq_len = 131_072usize;
     let mut kvs: Vec<KvCacheGpu> = (0..10)
-        .map(|_| KvCacheGpu::new(KvMode::Nvfp4, cfg.num_kv_heads, cfg.head_dim, max_seq_len).unwrap())
+        .map(|_| {
+            KvCacheGpu::new(KvMode::Nvfp4, cfg.num_kv_heads, cfg.head_dim, max_seq_len).unwrap()
+        })
         .collect();
     let kv_mib = (10usize * max_seq_len * cfg.num_kv_heads * 2 * 144) as f64 / (1024.0 * 1024.0);
     println!("Allocated 10x 128K NVFP4 KvCacheGpu = {:.1} MiB", kv_mib);
     assert!(kv_mib < 1024.0);
 
-    let qw = QsaWeightsGpu::upload(&vec![0.0f32; cfg.head_dim], &vec![0.0f32; cfg.head_dim]).unwrap();
+    let qw =
+        QsaWeightsGpu::upload(&vec![0.0f32; cfg.head_dim], &vec![0.0f32; cfg.head_dim]).unwrap();
     let mut ws = QsaGpuWorkspace::new(cfg, 512).unwrap();
 
     // Populate layer 0 across all 131,072 positions using 512-token chunks (256 chunks -> pos 0..131071)
@@ -35,16 +38,30 @@ fn kv_cache_128k_full_span_split_kv_decode() {
     let v_1 = vec![0.02f32; cfg.num_kv_heads * cfg.head_dim];
 
     // Write token at pos=0 and pos=131,071 (full 128K span!) and set seq_len = 131_071 before final decode.
-    let _ = ws.forward_chunk(&cfg, &mut kvs[0], &qw, &q_gate_1, &k_1, &v_1, 0, 1).unwrap();
+    let _ = ws
+        .forward_chunk(&cfg, &mut kvs[0], &qw, &q_gate_1, &k_1, &v_1, 0, 1)
+        .unwrap();
     kvs[0].seq_len = max_seq_len - 1;
 
     let t0 = Instant::now();
     let out = ws
-        .forward_chunk(&cfg, &mut kvs[0], &qw, &q_gate_1, &k_1, &v_1, max_seq_len - 1, 1)
+        .forward_chunk(
+            &cfg,
+            &mut kvs[0],
+            &qw,
+            &q_gate_1,
+            &k_1,
+            &v_1,
+            max_seq_len - 1,
+            1,
+        )
         .unwrap();
     let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(out.len(), cfg.num_heads * cfg.head_dim);
-    assert!(out.iter().all(|v| v.is_finite()), "128K split-KV decode output must be finite");
+    assert!(
+        out.iter().all(|v| v.is_finite()),
+        "128K split-KV decode output must be finite"
+    );
     println!(
         "128K full-span split-KV decode (causal_len=131072): 1 QSA layer = {:.2} ms (10 layers ~ {:.2} ms)",
         decode_ms,
@@ -85,7 +102,10 @@ fn context_128k_nvfp4_prefill_and_decode_without_oom() {
         vram_used_mib,
         vram_total as f64 / (1024.0 * 1024.0),
     );
-    assert!(expected_kv_mib < 1024.0, "NVFP4 KV cache must stay under 1 GB §9.3 budget");
+    assert!(
+        expected_kv_mib < 1024.0,
+        "NVFP4 KV cache must stay under 1 GB §9.3 budget"
+    );
 
     let base: [u32; 11] = [814, 20139, 303, 799, 11316, 1092, 264, 49113, 263, 369, 13];
     let prompt_ids: Vec<u32> = (0..prompt_len).map(|i| base[i % base.len()]).collect();
@@ -104,7 +124,8 @@ fn context_128k_nvfp4_prefill_and_decode_without_oom() {
         .expect("128K prefill + decode must succeed without OOM");
 
     let (vram_free_after, vram_total_after) = phonon_kernels::mem_get_info().unwrap_or((0, 0));
-    let vram_peak_mib = (vram_total_after.saturating_sub(vram_free_after)) as f64 / (1024.0 * 1024.0);
+    let vram_peak_mib =
+        (vram_total_after.saturating_sub(vram_free_after)) as f64 / (1024.0 * 1024.0);
     let prefill_tok_s = (prompt_len as f64) / (out.prefill_ms / 1000.0);
     let decode_tok_s = ((out.token_ids.len().saturating_sub(1)) as f64) / (out.decode_ms / 1000.0);
     println!(

@@ -100,7 +100,6 @@ impl Default for TierOpts {
     }
 }
 
-
 /// Parse a memory size string into MiB.
 ///
 /// Accepts plain integers (interpreted as MiB for backward compatibility) or
@@ -225,9 +224,9 @@ impl TierOpts {
 }
 
 fn parse_usize_env(name: &str, val: &str) -> EngineResult<usize> {
-    val.trim().parse::<usize>().map_err(|e| {
-        EngineError::Invalid(format!("invalid {name}='{val}': {e}"))
-    })
+    val.trim()
+        .parse::<usize>()
+        .map_err(|e| EngineError::Invalid(format!("invalid {name}='{val}': {e}")))
 }
 
 /// Snapshot of system GPU + host memory capacities used as pure input to plan_tiers.
@@ -254,8 +253,8 @@ impl SystemMemoryProbe {
         vram_total_bytes: usize,
         phonon_vram_used_bytes: usize,
     ) -> Self {
-        let (ram_total_bytes, ram_available_bytes) = read_proc_meminfo()
-            .unwrap_or((16 * 1024 * MIB, 12 * 1024 * MIB));
+        let (ram_total_bytes, ram_available_bytes) =
+            read_proc_meminfo().unwrap_or((16 * 1024 * MIB, 12 * 1024 * MIB));
         let memlock_limit_bytes = read_rlimit_memlock();
         Self {
             vram_free_bytes,
@@ -309,7 +308,13 @@ pub fn read_rlimit_memlock() -> Option<usize> {
 }
 
 /// Compute KV cache VRAM budget in bytes for Qwen4-35B-A3B (10 QSA layers, 2 KV heads, d=256).
-pub fn kv_vram_budget_bytes(num_qsa_layers: usize, num_kv_heads: usize, head_dim: usize, max_seq_len: usize, kv_mode: KvMode) -> usize {
+pub fn kv_vram_budget_bytes(
+    num_qsa_layers: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    max_seq_len: usize,
+    kv_mode: KvMode,
+) -> usize {
     let per_tok_per_layer = match kv_mode {
         // K + V: codes (head_dim/2 bytes) + scales (head_dim/16 bytes) + 4-byte tensor scale
         KvMode::Nvfp4 => {
@@ -387,7 +392,10 @@ impl ExpertProfile {
         let data = std::fs::read_to_string(path)?;
         let prof: Self = serde_json::from_str(&data)?;
         if prof.counts.len() != prof.layers
-            || prof.counts.iter().any(|r| r.len() != prof.experts_per_layer)
+            || prof
+                .counts
+                .iter()
+                .any(|r| r.len() != prof.experts_per_layer)
         {
             return Err(EngineError::Invalid(format!(
                 "expert profile '{}' has mismatched dimensions ({}x{})",
@@ -532,9 +540,7 @@ pub fn plan_tiers(
         probe.vram_free_bytes
     };
 
-    let min_vram_after_dense = dims
-        .kv_vram_budget_bytes
-        .saturating_add(vram_reserve_bytes);
+    let min_vram_after_dense = dims.kv_vram_budget_bytes.saturating_add(vram_reserve_bytes);
     if effective_free_vram < min_vram_after_dense {
         return Err(EngineError::InsufficientVram(format!(
             "insufficient VRAM after dense weights: effective free {} MiB < KV+reserve {} MiB (try lowering --vram-reserve)",
@@ -612,7 +618,8 @@ pub fn plan_tiers(
     let n_ssd_experts = remaining_after_vram.saturating_sub(n_ram_experts);
 
     // 3. Decide n-gram mode.
-    let rem_ram_after_experts = ram_after_reserve.saturating_sub(n_ram_experts * dims.expert_stride_bytes);
+    let rem_ram_after_experts =
+        ram_after_reserve.saturating_sub(n_ram_experts * dims.expert_stride_bytes);
     let ngram_mode = match opts.ngram_mode {
         NgramModeOpt::Ram => NgramMode::Ram,
         NgramModeOpt::Ssd => NgramMode::Ssd,

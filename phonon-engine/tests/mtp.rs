@@ -3,21 +3,31 @@
 //! Run on GPU (serially, under flock):
 //!   cargo test --release -p phonon-engine --test mtp -- --ignored --nocapture --test-threads=1
 
-use std::path::PathBuf;
 use phonon_engine::engine::{Engine, EngineOpts, GenerateOpts};
 use phonon_engine::hooks::HookBus;
 use phonon_engine::loader::KvMode;
 use phonon_engine::tiering::TierOpts;
+use std::path::PathBuf;
 
 fn default_pack_path() -> PathBuf {
     if let Ok(p) = std::env::var("PHONON_PACK") {
         return PathBuf::from(p);
     }
-    let p = PathBuf::from("../models/packs/qwen4-35b-a3b-nvfp4.phonon"); if p.exists() { p } else { PathBuf::from("./models/packs/qwen4-35b-a3b-nvfp4.phonon") }
+    let p = PathBuf::from("../models/packs/qwen4-35b-a3b-nvfp4.phonon");
+    if p.exists() {
+        p
+    } else {
+        PathBuf::from("./models/packs/qwen4-35b-a3b-nvfp4.phonon")
+    }
 }
 
 fn default_golden_path() -> PathBuf {
-    let p = PathBuf::from("../tests/golden/vllm-0.36.0rc1.dev461-qwen4-nvfp4/trace.json"); if p.exists() { p } else { PathBuf::from("./tests/golden/vllm-0.36.0rc1.dev461-qwen4-nvfp4/trace.json") }
+    let p = PathBuf::from("../tests/golden/vllm-0.36.0rc1.dev461-qwen4-nvfp4/trace.json");
+    if p.exists() {
+        p
+    } else {
+        PathBuf::from("./tests/golden/vllm-0.36.0rc1.dev461-qwen4-nvfp4/trace.json")
+    }
 }
 
 /// Gate M1: Bit-identity of linear_bf16_w for m=2,3,4 vs repeated m=1.
@@ -170,7 +180,10 @@ fn gate_m3_greedy_identity_real_pack() {
             },
         )
         .expect("load mtp");
-        assert!(eng.mtp_active(), "expected MTP active for draft_k={draft_k}");
+        assert!(
+            eng.mtp_active(),
+            "expected MTP active for draft_k={draft_k}"
+        );
         let mut hooks = HookBus::disabled();
         let mut total_tok = 0usize;
         let mut total_dec_ms = 0.0f64;
@@ -214,7 +227,11 @@ fn gate_m3_greedy_identity_real_pack() {
                     "pos{j}={}/{}({:.1}%)",
                     agg_acc[j],
                     agg_prop[j],
-                    if agg_prop[j] > 0 { 100.0 * agg_acc[j] as f64 / agg_prop[j] as f64 } else { 0.0 }
+                    if agg_prop[j] > 0 {
+                        100.0 * agg_acc[j] as f64 / agg_prop[j] as f64
+                    } else {
+                        0.0
+                    }
                 )
             })
             .collect();

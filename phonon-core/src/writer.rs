@@ -15,7 +15,7 @@ use std::path::Path;
 use crate::error::{PhError, Result};
 use crate::hash::DualHasher;
 use crate::header::Header;
-use crate::{align_up, FLAGS_V1, FORMAT_VERSION, HEADER_ALIGN, MAGIC, SECTION_ALIGN};
+use crate::{FLAGS_V1, FORMAT_VERSION, HEADER_ALIGN, MAGIC, SECTION_ALIGN, align_up};
 
 const ZERO64: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const MAX_CONVERGE_ITERS: usize = 8;
@@ -97,9 +97,7 @@ impl PackWriter {
             prev_len = json.len();
         }
         if !converged {
-            return Err(PhError::Config(
-                "header length did not converge".into(),
-            ));
+            return Err(PhError::Config("header length did not converge".into()));
         }
 
         let n = plans.len();
@@ -154,9 +152,7 @@ impl PackWriter {
         let total: usize = chunks.iter().map(|c| c.len()).sum();
         if total != size {
             return Err(PhError::Bounds {
-                what: format!(
-                    "section '{name}': chunks total {total} bytes, planned {size}"
-                ),
+                what: format!("section '{name}': chunks total {total} bytes, planned {size}"),
             });
         }
         self.file.seek(SeekFrom::Start(offset as u64))?;
@@ -165,9 +161,9 @@ impl PackWriter {
             self.plans[idx].hasher.update(c);
         }
         if padded_end > offset + size {
+            self.file.seek(SeekFrom::Start((offset + size) as u64))?;
             self.file
-                .seek(SeekFrom::Start((offset + size) as u64))?;
-            self.file.write_all(&vec![0u8; padded_end - offset - size])?;
+                .write_all(&vec![0u8; padded_end - offset - size])?;
         }
         self.next_section += 1;
         Ok(())
@@ -199,7 +195,8 @@ impl PackWriter {
         }
         self.file.seek(SeekFrom::Start(22))?;
         self.file.write_all(&json)?;
-        self.file.write_all(&vec![0u8; self.header_padded_len - json.len()])?;
+        self.file
+            .write_all(&vec![0u8; self.header_padded_len - json.len()])?;
         Ok(())
     }
 }

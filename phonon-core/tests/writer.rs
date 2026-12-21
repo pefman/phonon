@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use phonon_core::header::Header;
-use phonon_core::{align_up, PhError, PackWriter, SectionRecord, ModelInfo};
 use phonon_core::{HEADER_ALIGN, SECTION_ALIGN};
+use phonon_core::{ModelInfo, PackWriter, PhError, SectionRecord, align_up};
 
 /// Deterministic pseudo-random bytes: LCG (Knuth multiplier), high byte.
 fn lcg_bytes(n: usize, seed: u64) -> Vec<u8> {
@@ -82,7 +82,8 @@ fn write_pack(path: &PathBuf, dense: &[u8], experts: &[u8], ngram: &[u8]) {
     let mut w = PackWriter::create(path, header_3_sections()).unwrap();
     // dense in two chunks — exercises multi-chunk hashing order.
     let split = dense.len() / 2;
-    w.write_section("dense", &[&dense[..split], &dense[split..]]).unwrap();
+    w.write_section("dense", &[&dense[..split], &dense[split..]])
+        .unwrap();
     w.write_section("experts", &[experts]).unwrap();
     w.write_section("ngram", &[ngram]).unwrap();
     w.finish().unwrap();
@@ -90,9 +91,17 @@ fn write_pack(path: &PathBuf, dense: &[u8], experts: &[u8], ngram: &[u8]) {
 
 fn read_header(bytes: &[u8]) -> Header {
     assert_eq!(&bytes[0..10], b"PHONONPKG1", "magic");
-    assert_eq!(u32::from_le_bytes(bytes[10..14].try_into().unwrap()), 1, "version");
+    assert_eq!(
+        u32::from_le_bytes(bytes[10..14].try_into().unwrap()),
+        1,
+        "version"
+    );
     let header_len = u32::from_le_bytes(bytes[14..18].try_into().unwrap()) as usize;
-    assert_eq!(u32::from_le_bytes(bytes[18..22].try_into().unwrap()), 0, "flags");
+    assert_eq!(
+        u32::from_le_bytes(bytes[18..22].try_into().unwrap()),
+        0,
+        "flags"
+    );
     serde_json::from_slice(&bytes[22..22 + header_len]).expect("header JSON parses")
 }
 
@@ -118,11 +127,20 @@ fn two_writes_identical_bytes() {
 #[test]
 fn sections_2mib_aligned_and_header_padded() {
     let p = tmp_path("align");
-    write_pack(&p, &lcg_bytes(100_000, 1), &lcg_bytes(3_000_000, 2), &lcg_bytes(7, 3));
+    write_pack(
+        &p,
+        &lcg_bytes(100_000, 1),
+        &lcg_bytes(3_000_000, 2),
+        &lcg_bytes(7, 3),
+    );
     let bytes = fs::read(&p).unwrap();
     let h = read_header(&bytes);
     let header_len = u32::from_le_bytes(bytes[14..18].try_into().unwrap()) as usize;
-    assert_eq!(h.canonical_json().unwrap().len(), header_len, "header_len is the exact JSON extent");
+    assert_eq!(
+        h.canonical_json().unwrap().len(),
+        header_len,
+        "header_len is the exact JSON extent"
+    );
 
     // Header is zero-padded to HEADER_ALIGN; first section starts at the next
     // SECTION_ALIGN boundary after 22 + padded header.
@@ -165,19 +183,40 @@ fn finish_rewrites_header_in_place() {
     let h_mid = read_header(&bytes_mid);
     let offsets_before: Vec<usize> = h_mid.sections.iter().map(|s| s.offset).collect();
     for s in &h_mid.sections {
-        assert_eq!(s.blake3, "0".repeat(64), "pre-finish hashes are placeholders");
+        assert_eq!(
+            s.blake3,
+            "0".repeat(64),
+            "pre-finish hashes are placeholders"
+        );
     }
 
     w.finish().unwrap();
 
-    assert_eq!(fs::metadata(&p).unwrap().len(), len_before, "finish never changes file length");
+    assert_eq!(
+        fs::metadata(&p).unwrap().len(),
+        len_before,
+        "finish never changes file length"
+    );
     let bytes = fs::read(&p).unwrap();
     let h = read_header(&bytes);
     let offsets_after: Vec<usize> = h.sections.iter().map(|s| s.offset).collect();
-    assert_eq!(offsets_before, offsets_after, "section offsets identical before/after finish");
+    assert_eq!(
+        offsets_before, offsets_after,
+        "section offsets identical before/after finish"
+    );
     for (s, data) in h.sections.iter().zip([&d, &e, &g]) {
-        assert_ne!(s.blake3, "0".repeat(64), "section '{}' has a real blake3", s.name);
-        assert_ne!(s.sha256, "0".repeat(64), "section '{}' has a real sha256", s.name);
+        assert_ne!(
+            s.blake3,
+            "0".repeat(64),
+            "section '{}' has a real blake3",
+            s.name
+        );
+        assert_ne!(
+            s.sha256,
+            "0".repeat(64),
+            "section '{}' has a real sha256",
+            s.name
+        );
         let (b3, sha) = phonon_core::dual_hash(data);
         assert_eq!(s.blake3, b3, "section '{}' blake3 matches content", s.name);
         assert_eq!(s.sha256, sha, "section '{}' sha256 matches content", s.name);
@@ -190,13 +229,20 @@ fn wrong_section_order_errors() {
     let p = tmp_path("order");
     let mut w = PackWriter::create(&p, header_3_sections()).unwrap();
     let err = w.write_section("experts", &[&[0u8; 16]]).unwrap_err();
-    assert!(matches!(err, PhError::Config(_)), "out-of-order write → Config, got {err:?}");
+    assert!(
+        matches!(err, PhError::Config(_)),
+        "out-of-order write → Config, got {err:?}"
+    );
 
     // Re-writing an already-written section is also out of order.
     let mut w2 = PackWriter::create(&p, header_3_sections()).unwrap();
-    w2.write_section("dense", &[&lcg_bytes(100_000, 7)]).unwrap();
+    w2.write_section("dense", &[&lcg_bytes(100_000, 7)])
+        .unwrap();
     let err = w2.write_section("dense", &[&[0u8; 16]]).unwrap_err();
-    assert!(matches!(err, PhError::Config(_)), "duplicate write → Config, got {err:?}");
+    assert!(
+        matches!(err, PhError::Config(_)),
+        "duplicate write → Config, got {err:?}"
+    );
     fs::remove_file(&p).ok();
 }
 
@@ -204,8 +250,13 @@ fn wrong_section_order_errors() {
 fn section_size_mismatch_errors() {
     let p = tmp_path("size");
     let mut w = PackWriter::create(&p, header_3_sections()).unwrap();
-    let err = w.write_section("dense", &[&lcg_bytes(99_999, 8)]).unwrap_err();
-    assert!(matches!(err, PhError::Bounds { .. }), "size mismatch → Bounds, got {err:?}");
+    let err = w
+        .write_section("dense", &[&lcg_bytes(99_999, 8)])
+        .unwrap_err();
+    assert!(
+        matches!(err, PhError::Bounds { .. }),
+        "size mismatch → Bounds, got {err:?}"
+    );
     fs::remove_file(&p).ok();
 }
 
@@ -215,6 +266,9 @@ fn create_rejects_nonzeroed_sections() {
     let mut h = header_3_sections();
     h.sections[0].offset = 42;
     let err = PackWriter::create(&p, h).unwrap_err();
-    assert!(matches!(err, PhError::Config(_)), "non-zeroed section → Config, got {err:?}");
+    assert!(
+        matches!(err, PhError::Config(_)),
+        "non-zeroed section → Config, got {err:?}"
+    );
     fs::remove_file(&p).ok();
 }

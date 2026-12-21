@@ -7,7 +7,10 @@ fn bin() -> &'static str {
 #[test]
 fn server_cli_requires_model() {
     // Missing --model -> exit non-zero + clear error + Usage.
-    let out = Command::new(bin()).args(["--port", "8080"]).output().unwrap();
+    let out = Command::new(bin())
+        .args(["--port", "8080"])
+        .output()
+        .unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--model"), "stderr: {err}");
@@ -33,7 +36,12 @@ fn server_cli_requires_model() {
 
     // Removed --max-seq-len flag -> exit non-zero + unknown argument.
     let out = Command::new(bin())
-        .args(["--model", "/nonexistent/model.phonon", "--max-seq-len", "8192"])
+        .args([
+            "--model",
+            "/nonexistent/model.phonon",
+            "--max-seq-len",
+            "8192",
+        ])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -53,7 +61,12 @@ fn server_cli_requires_model() {
 
     // Invalid --thinking value -> exit non-zero.
     let out = Command::new(bin())
-        .args(["--model", "/nonexistent/model.phonon", "--thinking", "maybe"])
+        .args([
+            "--model",
+            "/nonexistent/model.phonon",
+            "--thinking",
+            "maybe",
+        ])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -100,11 +113,20 @@ fn compat_binary_prints_hint() {
 
 #[test]
 fn help_lists_max_running_flag() {
-    let out = std::process::Command::new(bin()).arg("--help").output().unwrap();
+    let out = std::process::Command::new(bin())
+        .arg("--help")
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.contains("--max-running"), "missing --max-running in --help: {s}");
-    assert!(s.contains("PHONON_MAX_RUNNING"), "missing PHONON_MAX_RUNNING in --help: {s}");
+    assert!(
+        s.contains("--max-running"),
+        "missing --max-running in --help: {s}"
+    );
+    assert!(
+        s.contains("PHONON_MAX_RUNNING"),
+        "missing PHONON_MAX_RUNNING in --help: {s}"
+    );
 }
 
 #[test]
@@ -114,9 +136,15 @@ fn invalid_max_running_is_rejected() {
             .args(["--max-running", bad, "--model", "/nonexistent.phonon"])
             .output()
             .unwrap();
-        assert!(!out.status.success(), "expected failure for --max-running {bad}");
+        assert!(
+            !out.status.success(),
+            "expected failure for --max-running {bad}"
+        );
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("--max-running"), "unexpected stderr for {bad}: {err}");
+        assert!(
+            err.contains("--max-running"),
+            "unexpected stderr for {bad}: {err}"
+        );
     }
 }
 
@@ -129,5 +157,8 @@ fn invalid_max_running_env_is_rejected() {
         .unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("PHONON_MAX_RUNNING"), "unexpected stderr: {err}");
+    assert!(
+        err.contains("PHONON_MAX_RUNNING"),
+        "unexpected stderr: {err}"
+    );
 }

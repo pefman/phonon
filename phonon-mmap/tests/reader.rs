@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use phonon_core::header::Header;
-use phonon_core::{PackWriter, SectionRecord, TensorRecord, ModelInfo};
+use phonon_core::{ModelInfo, PackWriter, SectionRecord, TensorRecord};
 use phonon_mmap::Pack;
 
 fn lcg_bytes(n: usize, seed: u64) -> Vec<u8> {
@@ -69,7 +69,12 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn tmp_path(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    std::env::temp_dir().join(format!("ph-reader-{}-{}-{}.phonon", std::process::id(), tag, n))
+    std::env::temp_dir().join(format!(
+        "ph-reader-{}-{}-{}.phonon",
+        std::process::id(),
+        tag,
+        n
+    ))
 }
 
 fn build_pack(path: &PathBuf) -> (Vec<u8>, Vec<u8>) {
@@ -180,7 +185,10 @@ fn truncated_pack_errors() {
 
     let err = Pack::open(&p).unwrap_err();
     assert!(
-        matches!(err, phonon_core::PhError::Bounds { .. } | phonon_core::PhError::Io(_)),
+        matches!(
+            err,
+            phonon_core::PhError::Bounds { .. } | phonon_core::PhError::Io(_)
+        ),
         "truncated pack → Bounds/Io, got {err:?}"
     );
     fs::remove_file(&p).ok();

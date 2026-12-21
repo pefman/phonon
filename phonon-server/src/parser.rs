@@ -90,7 +90,10 @@ impl OutputParser {
                 State::InThinking => {
                     // Strip an optional redundant leading `<think>` if emitted
                     // when the prompt already pre-opened it.
-                    if self.buf.starts_with(THINK_OPEN) && out.reasoning.is_empty() && !self.saw_any_normal {
+                    if self.buf.starts_with(THINK_OPEN)
+                        && out.reasoning.is_empty()
+                        && !self.saw_any_normal
+                    {
                         self.buf.drain(..THINK_OPEN.len());
                     }
                     if let Some(pos) = self.buf.find(THINK_CLOSE) {

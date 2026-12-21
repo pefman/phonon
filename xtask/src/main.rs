@@ -42,7 +42,9 @@ fn parse_kv_mode(v: &str) -> Result<KvMode, String> {
     match v {
         "nvfp4" => Ok(KvMode::Nvfp4),
         "bf16" => Ok(KvMode::Bf16),
-        other => Err(format!("invalid --kv-cache '{other}' (expected nvfp4|bf16)")),
+        other => Err(format!(
+            "invalid --kv-cache '{other}' (expected nvfp4|bf16)"
+        )),
     }
 }
 
@@ -151,15 +153,7 @@ fn bench_cmd(args: &[String]) -> ExitCode {
     let out = out.unwrap_or_else(|| root.join("docs/benchmarks"));
     let res = if engine_mode {
         bench::write_engine_entry(
-            &root,
-            &out,
-            &label,
-            &trace_dir,
-            &pack_path,
-            &tok_dir,
-            kv_mode,
-            warmups,
-            runs,
+            &root, &out, &label, &trace_dir, &pack_path, &tok_dir, kv_mode, warmups, runs,
             &full_opts,
         )
     } else {
@@ -193,14 +187,20 @@ fn golden_cmd(args: &[String]) -> ExitCode {
                 mtp = match v.as_str() {
                     "on" => true,
                     "off" => false,
-                    _ => { eprintln!("xtask golden: invalid --mtp '{v}' (expected on|off)"); return ExitCode::FAILURE; }
+                    _ => {
+                        eprintln!("xtask golden: invalid --mtp '{v}' (expected on|off)");
+                        return ExitCode::FAILURE;
+                    }
                 };
                 i += 2;
             }
             ("--mtp-draft", Some(v)) => {
                 match v.parse::<usize>() {
                     Ok(n) if (1..=3).contains(&n) => mtp_draft = n,
-                    _ => { eprintln!("xtask golden: invalid --mtp-draft '{v}' (expected 1..=3)"); return ExitCode::FAILURE; }
+                    _ => {
+                        eprintln!("xtask golden: invalid --mtp-draft '{v}' (expected 1..=3)");
+                        return ExitCode::FAILURE;
+                    }
                 }
                 i += 2;
             }
@@ -234,7 +234,9 @@ fn golden_cmd(args: &[String]) -> ExitCode {
         }
     }
 
-    match golden::run_golden_with_mtp(&root, &trace_dir, &pack_path, &tok_dir, kv_mode, mtp, mtp_draft) {
+    match golden::run_golden_with_mtp(
+        &root, &trace_dir, &pack_path, &tok_dir, kv_mode, mtp, mtp_draft,
+    ) {
         Ok(report) => {
             report.print_summary();
             if report.hard_pass() {

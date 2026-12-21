@@ -3,7 +3,7 @@
 //! Matches `models/source/nvfp4-official/tokenizer-compat/chat_template.jinja`.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// OpenAI chat message content: plain string or array of structured content parts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,18 +246,17 @@ fn reorder_tool_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     let mut pending: Vec<(Option<usize>, ChatMessage)> = Vec::new();
     let mut unresolved = false;
 
-    let flush_pending =
-        |pending: &mut Vec<(Option<usize>, ChatMessage)>,
-         unresolved: &mut bool,
-         out: &mut Vec<ChatMessage>| {
-            if !*unresolved {
-                pending.sort_by_key(|(pos, _)| pos.unwrap_or(usize::MAX));
-            }
-            for (_, msg) in pending.drain(..) {
-                out.push(msg);
-            }
-            *unresolved = false;
-        };
+    let flush_pending = |pending: &mut Vec<(Option<usize>, ChatMessage)>,
+                         unresolved: &mut bool,
+                         out: &mut Vec<ChatMessage>| {
+        if !*unresolved {
+            pending.sort_by_key(|(pos, _)| pos.unwrap_or(usize::MAX));
+        }
+        for (_, msg) in pending.drain(..) {
+            out.push(msg);
+        }
+        *unresolved = false;
+    };
 
     for msg in messages {
         if msg.role.trim() != "tool" {
@@ -381,13 +380,34 @@ mod tests {
 
     #[test]
     fn resolves_effort_and_conflicts() {
-        assert_eq!(resolve_effort(None, None, true).unwrap(), ReasoningEffort::High);
-        assert_eq!(resolve_effort(None, None, false).unwrap(), ReasoningEffort::Off);
-        assert_eq!(resolve_effort(Some(false), None, true).unwrap(), ReasoningEffort::Off);
-        assert_eq!(resolve_effort(Some(true), None, false).unwrap(), ReasoningEffort::High);
-        assert_eq!(resolve_effort(Some(true), Some("low"), false).unwrap(), ReasoningEffort::Low);
-        assert_eq!(resolve_effort(None, Some("medium"), false).unwrap(), ReasoningEffort::High);
-        assert_eq!(resolve_effort(None, Some("none"), true).unwrap(), ReasoningEffort::Off);
+        assert_eq!(
+            resolve_effort(None, None, true).unwrap(),
+            ReasoningEffort::High
+        );
+        assert_eq!(
+            resolve_effort(None, None, false).unwrap(),
+            ReasoningEffort::Off
+        );
+        assert_eq!(
+            resolve_effort(Some(false), None, true).unwrap(),
+            ReasoningEffort::Off
+        );
+        assert_eq!(
+            resolve_effort(Some(true), None, false).unwrap(),
+            ReasoningEffort::High
+        );
+        assert_eq!(
+            resolve_effort(Some(true), Some("low"), false).unwrap(),
+            ReasoningEffort::Low
+        );
+        assert_eq!(
+            resolve_effort(None, Some("medium"), false).unwrap(),
+            ReasoningEffort::High
+        );
+        assert_eq!(
+            resolve_effort(None, Some("none"), true).unwrap(),
+            ReasoningEffort::Off
+        );
         assert!(resolve_effort(Some(true), Some("off"), true).is_err());
         assert!(resolve_effort(Some(false), Some("high"), true).is_err());
     }
@@ -497,9 +517,16 @@ mod tests {
         assert!(rendered.contains("# Tools\n\nYou may call one or more functions"));
         assert!(rendered.contains("<|im_start|>system\nBe concise.<|im_end|>\n"));
         assert!(rendered.contains("<think>Need both files.</think><tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>"));
-        let pos_a = rendered.find("<|im_start|>tool\nA-BODY\n<|im_end|>\n").unwrap();
-        let pos_b = rendered.find("<|im_start|>tool\nB-BODY\n<|im_end|>\n").unwrap();
-        assert!(pos_a < pos_b, "tool results should be reordered to match tool_calls order");
+        let pos_a = rendered
+            .find("<|im_start|>tool\nA-BODY\n<|im_end|>\n")
+            .unwrap();
+        let pos_b = rendered
+            .find("<|im_start|>tool\nB-BODY\n<|im_end|>\n")
+            .unwrap();
+        assert!(
+            pos_a < pos_b,
+            "tool results should be reordered to match tool_calls order"
+        );
     }
 
     #[test]

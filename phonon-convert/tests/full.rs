@@ -22,7 +22,7 @@
 
 use std::sync::Mutex;
 
-use phonon_codecs::nvfp4::{dequant, untile_scales, Nvfp4View};
+use phonon_codecs::nvfp4::{Nvfp4View, dequant, untile_scales};
 use phonon_convert::SafetensorsDir;
 use phonon_mmap::Pack;
 
@@ -58,7 +58,15 @@ fn f32_scalar(st: &SafetensorsDir, name: &str) -> f32 {
 /// `dequant` on the pack view matches the independent source reference
 /// within tolerance; every output value is E2M1 × E4M3 × scale2
 /// representable.
-fn check_expert_proj(pack: &Pack, st: &SafetensorsDir, layer: u32, expert: u32, proj: &str, n: usize, k16: usize) {
+fn check_expert_proj(
+    pack: &Pack,
+    st: &SafetensorsDir,
+    layer: u32,
+    expert: u32,
+    proj: &str,
+    n: usize,
+    k16: usize,
+) {
     let h = pack.header();
     let sec_rec = h.sections.iter().find(|s| s.name == "experts").unwrap();
     let sec = pack.section("experts").unwrap();
@@ -85,7 +93,8 @@ fn check_expert_proj(pack: &Pack, st: &SafetensorsDir, layer: u32, expert: u32, 
         assert!(
             off >= span.0 && end <= span.1,
             "expert {layer}/{expert} {proj} {kind} [{off}, {end}) outside experts section [{}, {})",
-            span.0, span.1
+            span.0,
+            span.1
         );
     }
 
@@ -97,7 +106,11 @@ fn check_expert_proj(pack: &Pack, st: &SafetensorsDir, layer: u32, expert: u32, 
     let base = sec_rec.offset;
     let codes = &sec[p.codes_off - base..p.codes_off - base + p.codes_len];
     let tiled = &sec[p.scales_off - base..p.scales_off - base + p.scales_len];
-    assert_eq!(codes.len(), n * k2, "expert {layer}/{expert} {proj} codes length");
+    assert_eq!(
+        codes.len(),
+        n * k2,
+        "expert {layer}/{expert} {proj} codes length"
+    );
     // E4M3 scales are 1 byte each: tiled length = rows × padded cols.
     assert_eq!(
         tiled.len(),
@@ -121,13 +134,19 @@ fn check_expert_proj(pack: &Pack, st: &SafetensorsDir, layer: u32, expert: u32, 
 
     // Importer fidelity: codes passthrough, scales re-tile round-trip,
     // scale2 lifted from `weight_scale_2`.
-    assert_eq!(codes, src_codes, "expert {layer}/{expert} {proj}: codes not passthrough");
+    assert_eq!(
+        codes, src_codes,
+        "expert {layer}/{expert} {proj}: codes not passthrough"
+    );
     assert_eq!(
         untile_scales(tiled, n, k16),
         src_scales,
         "expert {layer}/{expert} {proj}: untiled scales != source"
     );
-    assert_eq!(p.scale2, scale2_src, "expert {layer}/{expert} {proj}: scale2 != source");
+    assert_eq!(
+        p.scale2, scale2_src,
+        "expert {layer}/{expert} {proj}: scale2 != source"
+    );
 
     // Dequant: pack view vs the independent source reference.
     let mut got = vec![0.0f32; n * k];
@@ -193,12 +212,16 @@ fn full_pack_real() {
     );
     assert_eq!(report.sections, 4, "sections: dense/experts/mtp/ngram");
     assert_eq!(report.experts, 10_240, "40 layers × 256 experts");
-    assert_eq!(report.tensors, 62_490, "61,440 expert + 891 dense + 31 mtp + 128 ngram");
+    assert_eq!(
+        report.tensors, 62_490,
+        "61,440 expert + 891 dense + 31 mtp + 128 ngram"
+    );
     assert_eq!(h.experts_layout.len(), 10_240, "experts_layout length");
 
     // Per-section record counts via TensorRecord.section; zero visual
     // leakage (333 visual tensors skipped at classify time).
-    let mut per_section: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut per_section: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
     let mut visual = 0usize;
     for (name, rec) in &h.tensors {
         *per_section.entry(rec.section.as_str()).or_default() += 1;
@@ -207,10 +230,26 @@ fn full_pack_real() {
         }
     }
     assert_eq!(visual, 0, "visual leakage into the pack");
-    assert_eq!(per_section.get("experts").copied().unwrap_or(0), 61_440, "expert records (scale2/input_scale are header-only): {per_section:?}");
-    assert_eq!(per_section.get("dense").copied().unwrap_or(0), 891, "dense records: {per_section:?}");
-    assert_eq!(per_section.get("mtp").copied().unwrap_or(0), 37, "mtp records: {per_section:?}");
-    assert_eq!(per_section.get("ngram").copied().unwrap_or(0), 128, "ngram records: {per_section:?}");
+    assert_eq!(
+        per_section.get("experts").copied().unwrap_or(0),
+        61_440,
+        "expert records (scale2/input_scale are header-only): {per_section:?}"
+    );
+    assert_eq!(
+        per_section.get("dense").copied().unwrap_or(0),
+        891,
+        "dense records: {per_section:?}"
+    );
+    assert_eq!(
+        per_section.get("mtp").copied().unwrap_or(0),
+        37,
+        "mtp records: {per_section:?}"
+    );
+    assert_eq!(
+        per_section.get("ngram").copied().unwrap_or(0),
+        128,
+        "ngram records: {per_section:?}"
+    );
 
     // Section tiers: dense=hot, experts=warm, mtp=hot, ngram=cold.
     let tiers: std::collections::BTreeMap<&str, &str> = h
@@ -228,23 +267,39 @@ fn full_pack_real() {
     let ng = h.ngram.as_ref().expect("PLE present: ngram object");
     assert_eq!(ng.shards, 128);
     let shard0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
-    assert_eq!(ng.shard_shape, st.tensor_info(shard0).unwrap().shape, "shard shape");
+    assert_eq!(
+        ng.shard_shape,
+        st.tensor_info(shard0).unwrap().shape,
+        "shard shape"
+    );
     // PLE aux names (frozen = PLE_AUX_NAMES in model.rs):
     assert_eq!(
         ng.heads_offsets,
-        i64_vec(&st, "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets")
+        i64_vec(
+            &st,
+            "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets"
+        )
     );
     assert_eq!(
         ng.heads_vocab_sizes,
-        i64_vec(&st, "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes")
+        i64_vec(
+            &st,
+            "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes"
+        )
     );
     assert_eq!(
         ng.layer_multipliers,
-        i64_vec(&st, "model.language_model.layers.1.ple.ple_embedding.layer_multipliers")
+        i64_vec(
+            &st,
+            "model.language_model.layers.1.ple.ple_embedding.layer_multipliers"
+        )
     );
     assert_eq!(
         ng.embedding_weight_scale,
-        f32_scalar(&st, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale")
+        f32_scalar(
+            &st,
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
+        )
     );
 
     // --- sampled dequant vs the source reference ----------------------------

@@ -8,7 +8,7 @@ use std::path::Path;
 use phonon_engine::engine::{Engine, EngineOpts};
 use phonon_engine::loader::KvMode;
 use phonon_engine::tokenizer::Tok;
-use phonon_server::{build_router, AppState};
+use phonon_server::{AppState, build_router};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -53,7 +53,10 @@ async fn live_server_health_models_json_and_sse() {
         &format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
     )
     .await;
-    assert!(r_health.starts_with("HTTP/1.1 200 OK"), "health failed: {r_health}");
+    assert!(
+        r_health.starts_with("HTTP/1.1 200 OK"),
+        "health failed: {r_health}"
+    );
     assert!(r_health.contains("\"status\":\"ok\""));
     assert!(r_health.contains("\"context\":8192"));
     println!("GET /health -> OK");
@@ -64,7 +67,10 @@ async fn live_server_health_models_json_and_sse() {
         &format!("GET /v1/models HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
     )
     .await;
-    assert!(r_models.starts_with("HTTP/1.1 200 OK"), "models failed: {r_models}");
+    assert!(
+        r_models.starts_with("HTTP/1.1 200 OK"),
+        "models failed: {r_models}"
+    );
     assert!(r_models.contains("\"id\":\"qwen4-35b-a3b-nvfp4\""));
     println!("GET /v1/models -> OK");
 
@@ -79,7 +85,10 @@ async fn live_server_health_models_json_and_sse() {
         ),
     )
     .await;
-    assert!(r_json.starts_with("HTTP/1.1 200 OK"), "json completion failed: {r_json}");
+    assert!(
+        r_json.starts_with("HTTP/1.1 200 OK"),
+        "json completion failed: {r_json}"
+    );
     let json_body = r_json.split("\r\n\r\n").nth(1).unwrap();
     let v: serde_json::Value = serde_json::from_str(json_body).expect("valid json");
     let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
@@ -99,7 +108,10 @@ async fn live_server_health_models_json_and_sse() {
     )
     .await;
     assert!(r_sse.starts_with("HTTP/1.1 200 OK"), "sse failed: {r_sse}");
-    assert!(r_sse.to_lowercase().contains("text/event-stream"), "missing SSE header: {r_sse}");
+    assert!(
+        r_sse.to_lowercase().contains("text/event-stream"),
+        "missing SSE header: {r_sse}"
+    );
     assert!(r_sse.contains("data: [DONE]"), "missing [DONE] sentinel");
     let mut assembled = String::new();
     let mut chunk_count = 0usize;
@@ -116,9 +128,15 @@ async fn live_server_health_models_json_and_sse() {
             }
         }
     }
-    assert!(chunk_count >= 3, "expected multiple streamed chunks, got {chunk_count}");
+    assert!(
+        chunk_count >= 3,
+        "expected multiple streamed chunks, got {chunk_count}"
+    );
     assert!(!assembled.trim().is_empty(), "empty streamed content");
-    println!("POST /v1/chat/completions (SSE, {chunk_count} chunks) -> OK: {:?}", assembled);
+    println!(
+        "POST /v1/chat/completions (SSE, {chunk_count} chunks) -> OK: {:?}",
+        assembled
+    );
 
     server_handle.abort();
 }

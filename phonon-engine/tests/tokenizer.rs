@@ -29,7 +29,9 @@ fn tokenizer_parity_prompt_ids() {
         return;
     };
     let results = trace["results"].as_array().expect("results array");
-    let tokenizations = trace["tokenizations"].as_array().expect("tokenizations array");
+    let tokenizations = trace["tokenizations"]
+        .as_array()
+        .expect("tokenizations array");
     assert_eq!(results.len(), 3);
     assert_eq!(tokenizations.len(), 3);
 
@@ -54,8 +56,14 @@ fn tokenizer_parity_prompt_ids() {
             .map(|v| v.as_u64().unwrap() as u32)
             .collect();
 
-        assert_eq!(want, ids_default, "prompt {i}: trace prompt_token_ids != ids_default");
-        assert_eq!(want, ids_no_special, "prompt {i}: trace prompt_token_ids != ids_no_special");
+        assert_eq!(
+            want, ids_default,
+            "prompt {i}: trace prompt_token_ids != ids_default"
+        );
+        assert_eq!(
+            want, ids_no_special,
+            "prompt {i}: trace prompt_token_ids != ids_no_special"
+        );
 
         let got = tok.encode_ids(prompt).expect("encode_ids");
         assert_eq!(got, want, "prompt {i}: encode_ids mismatch for {prompt:?}");

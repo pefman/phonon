@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use phonon_engine::engine::{sample_greedy_top5, Engine, EngineOpts, GenerateOpts};
+use phonon_engine::engine::{Engine, EngineOpts, GenerateOpts, sample_greedy_top5};
 use phonon_engine::hooks::HookBus;
 use phonon_engine::loader::KvMode;
 
@@ -87,7 +87,7 @@ fn engine_real_pack_smoke() {
                 max_tokens: 4,
                 stop_on_eos: false,
                 record_routed_experts: true,
-                    sampling: None,
+                sampling: None,
             },
             &mut hooks,
         )
@@ -108,7 +108,10 @@ fn engine_real_pack_smoke() {
         );
     }
 
-    assert_eq!(out.token_ids, want_ids, "T1 smoke mismatch on first 4 tokens");
+    assert_eq!(
+        out.token_ids, want_ids,
+        "T1 smoke mismatch on first 4 tokens"
+    );
     for i in 0..4 {
         let delta = (out.logprobs[i] - want_lps[i]).abs();
         assert!(delta <= 0.25, "T2 smoke step {i}: |delta| = {delta} > 0.25");

@@ -21,7 +21,7 @@ use phonon_core::header::{
     ExpertRecord, Header, ModelInfo, NgramInfo, ProjectionRecord, SectionRecord, TensorRecord,
 };
 use phonon_core::{
-    align_up, PhError, Result, PackWriter, FORMAT_VERSION, HEADER_ALIGN, SECTION_ALIGN,
+    FORMAT_VERSION, HEADER_ALIGN, PackWriter, PhError, Result, SECTION_ALIGN, align_up,
 };
 
 use crate::quant_config::{QuantAlgo, QuantConfig};
@@ -107,8 +107,6 @@ pub enum ScalePart {
     InputScale,
 }
 
-
-
 /// The four PLE aux tensor names (exact, verified against the real index
 /// 2026-12-20). Their values are lifted into the header `ngram` object.
 const PLE_AUX_NAMES: [&str; 4] = [
@@ -154,11 +152,8 @@ pub fn classify(name: &str) -> Result<(SectionKind, TensorKind)> {
         }
         if let Some(rest) = name.strip_prefix("model.language_model.layers.") {
             // rest = "{L}.…" with L a decimal number.
-            let (head, tail) = split_first_dot(rest)
-                .ok_or_else(|| unclassified(name))?;
-            let layer: u32 = head
-                .parse()
-                .map_err(|_| unclassified(name))?;
+            let (head, tail) = split_first_dot(rest).ok_or_else(|| unclassified(name))?;
+            let layer: u32 = head.parse().map_err(|_| unclassified(name))?;
             let _ = layer; // layer index is not needed for classification
             if let Some(t) = tail.strip_prefix("ple.ple_embedding.ngram_embedding.shard_") {
                 // t = "{K}.weight"
@@ -246,8 +241,6 @@ pub fn parse_expert_name(name: &str) -> Option<(u32, u32, Proj, ScalePart)> {
     Some((layer, expert, proj, part))
 }
 
-
-
 /// The byte blobs one expert's section chunk is built from: packed codes +
 /// re-tiled scales, ready to stream in (layer, expert) order.
 #[derive(Debug, Clone)]
@@ -317,8 +310,8 @@ pub fn build_plan(
             (SectionKind::Mtp, TensorKind::MtpNvfp4Experts) => mtp_expert_names.push(name.clone()),
             (SectionKind::Ngram, TensorKind::MirrorFp8) => ngram_names.push(name.clone()),
             (SectionKind::Experts, _) => {
-                let (layer, expert, proj, part) = parse_expert_name(name)
-                    .ok_or_else(|| unclassified(name))?;
+                let (layer, expert, proj, part) =
+                    parse_expert_name(name).ok_or_else(|| unclassified(name))?;
                 experts_by_key
                     .entry((layer, expert))
                     .or_default()
@@ -385,9 +378,14 @@ pub fn build_plan(
         let raw = st.tensor_bytes(base)?;
         let exp_bf16_bytes = n * k * 2;
         // Parallelize per-expert NVFP4 quantization across up to 8 threads.
-        let threads = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(8).min(num_exp.max(1));
+        let threads = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(num_exp.max(1));
         let chunk = num_exp.div_ceil(threads);
-        let mut per_exp: Vec<Option<phonon_codecs::Nvfp4Quantized>> = (0..num_exp).map(|_| None).collect();
+        let mut per_exp: Vec<Option<phonon_codecs::Nvfp4Quantized>> =
+            (0..num_exp).map(|_| None).collect();
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for (ti, slot_chunk) in per_exp.chunks_mut(chunk).enumerate() {
@@ -405,7 +403,10 @@ pub fn build_plan(
             }
         });
         let mut all_codes = Vec::with_capacity(num_exp * n * (k / 2));
-        let scales_per_exp = per_exp[0].as_ref().map(|q| q.scales_tiled.len()).unwrap_or(0);
+        let scales_per_exp = per_exp[0]
+            .as_ref()
+            .map(|q| q.scales_tiled.len())
+            .unwrap_or(0);
         let mut all_scales = Vec::with_capacity(num_exp * scales_per_exp);
         let mut all_scale2 = Vec::with_capacity(num_exp * 4);
         let mut all_input_scale = Vec::with_capacity(num_exp * 4);
@@ -418,7 +419,12 @@ pub fn build_plan(
         }
         for (suffix, dtype, shape, buf) in [
             ("weight", "U8", vec![num_exp, n, k / 2], all_codes),
-            ("weight_scale", "F8_E4M3", vec![num_exp, n, k / 16], all_scales),
+            (
+                "weight_scale",
+                "F8_E4M3",
+                vec![num_exp, n, k / 16],
+                all_scales,
+            ),
             ("weight_scale_2", "F32", vec![num_exp], all_scale2),
             ("input_scale", "F32", vec![num_exp], all_input_scale),
         ] {
@@ -462,38 +468,30 @@ pub fn build_plan(
         let mut proj_records: [Option<ProjectionRecord>; 3] = [None, None, None];
         // Per projection: codes, scales, scale2, input_scale.
         for (pi, proj) in [Proj::Gate, Proj::Up, Proj::Down].into_iter().enumerate() {
-            let codes_name = parts
-                .get(&(proj, ScalePart::Weight))
-                .ok_or_else(|| {
-                    PhError::Config(format!(
-                        "expert {layer}/{expert} {} missing weight",
-                        proj.as_str()
-                    ))
-                })?;
-            let scales_name = parts
-                .get(&(proj, ScalePart::WeightScale))
-                .ok_or_else(|| {
-                    PhError::Config(format!(
-                        "expert {layer}/{expert} {} missing weight_scale",
-                        proj.as_str()
-                    ))
-                })?;
-            let scale2_name = parts
-                .get(&(proj, ScalePart::WeightScale2))
-                .ok_or_else(|| {
-                    PhError::Config(format!(
-                        "expert {layer}/{expert} {} missing weight_scale_2",
-                        proj.as_str()
-                    ))
-                })?;
-            let input_name = parts
-                .get(&(proj, ScalePart::InputScale))
-                .ok_or_else(|| {
-                    PhError::Config(format!(
-                        "expert {layer}/{expert} {} missing input_scale",
-                        proj.as_str()
-                    ))
-                })?;
+            let codes_name = parts.get(&(proj, ScalePart::Weight)).ok_or_else(|| {
+                PhError::Config(format!(
+                    "expert {layer}/{expert} {} missing weight",
+                    proj.as_str()
+                ))
+            })?;
+            let scales_name = parts.get(&(proj, ScalePart::WeightScale)).ok_or_else(|| {
+                PhError::Config(format!(
+                    "expert {layer}/{expert} {} missing weight_scale",
+                    proj.as_str()
+                ))
+            })?;
+            let scale2_name = parts.get(&(proj, ScalePart::WeightScale2)).ok_or_else(|| {
+                PhError::Config(format!(
+                    "expert {layer}/{expert} {} missing weight_scale_2",
+                    proj.as_str()
+                ))
+            })?;
+            let input_name = parts.get(&(proj, ScalePart::InputScale)).ok_or_else(|| {
+                PhError::Config(format!(
+                    "expert {layer}/{expert} {} missing input_scale",
+                    proj.as_str()
+                ))
+            })?;
 
             let codes_info = st.tensor_info(codes_name)?;
             let scales_info = st.tensor_info(scales_name)?;
@@ -707,7 +705,10 @@ pub fn build_plan(
 
     let codecs = BTreeMap::from([
         (phonon_core::CODEC_NVFP4_PLANES, "NVFP4_PLANES".to_string()),
-        (phonon_core::CODEC_MXFP4_RESERVED, "MXFP4_RESERVED".to_string()),
+        (
+            phonon_core::CODEC_MXFP4_RESERVED,
+            "MXFP4_RESERVED".to_string(),
+        ),
         (phonon_core::CODEC_FP8_E4M3, "FP8_E4M3".to_string()),
         (phonon_core::CODEC_BF16, "BF16".to_string()),
     ]);

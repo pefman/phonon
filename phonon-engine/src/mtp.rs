@@ -11,7 +11,7 @@
 //!    draft_logits = shared main lm_head(sample_hidden) [T, vocab_size].
 
 use phonon_codecs::bf16::bf16_bytes_to_f32;
-use phonon_kernels::{alloc_bytes, upload_bytes, upload_f32, DeviceBuf};
+use phonon_kernels::{DeviceBuf, alloc_bytes, upload_bytes, upload_f32};
 
 use crate::kv::KvCacheGpu;
 use crate::loader::{EngineWeights, KvMode};
@@ -35,16 +35,25 @@ pub struct MtpStats {
 
 impl MtpStats {
     pub fn acceptance_rate(&self) -> f64 {
-        if self.draft_tokens_total == 0 { 0.0 }
-        else { self.accepted_tokens_total as f64 / self.draft_tokens_total as f64 }
+        if self.draft_tokens_total == 0 {
+            0.0
+        } else {
+            self.accepted_tokens_total as f64 / self.draft_tokens_total as f64
+        }
     }
     pub fn mean_tokens_per_step(&self) -> f64 {
-        if self.verify_steps == 0 { 0.0 }
-        else { (self.accepted_tokens_total + self.verify_steps) as f64 / self.verify_steps as f64 }
+        if self.verify_steps == 0 {
+            0.0
+        } else {
+            (self.accepted_tokens_total + self.verify_steps) as f64 / self.verify_steps as f64
+        }
     }
     pub fn pos_acceptance_rate(&self, pos: usize) -> f64 {
-        if pos >= MTP_MAX_DRAFT || self.drafted_per_pos[pos] == 0 { 0.0 }
-        else { self.accepted_per_pos[pos] as f64 / self.drafted_per_pos[pos] as f64 }
+        if pos >= MTP_MAX_DRAFT || self.drafted_per_pos[pos] == 0 {
+            0.0
+        } else {
+            self.accepted_per_pos[pos] as f64 / self.drafted_per_pos[pos] as f64
+        }
     }
 }
 
@@ -83,17 +92,26 @@ pub struct MtpWeightsGpu {
     pub total_vram_bytes: usize,
 }
 
-fn load_bf16_vram(weights: &EngineWeights, name: &str, total: &mut usize) -> EngineResult<DeviceBuf> {
+fn load_bf16_vram(
+    weights: &EngineWeights,
+    name: &str,
+    total: &mut usize,
+) -> EngineResult<DeviceBuf> {
     let (_rec, bytes) = weights.mtp_tensor_bytes(name)?;
     let buf = upload_bytes(bytes).map_err(|e| EngineError::Cuda(format!("upload {name}: {e}")))?;
     *total += bytes.len();
     Ok(buf)
 }
 
-fn load_f32_norm_vram(weights: &EngineWeights, name: &str, total: &mut usize) -> EngineResult<DeviceBuf> {
+fn load_f32_norm_vram(
+    weights: &EngineWeights,
+    name: &str,
+    total: &mut usize,
+) -> EngineResult<DeviceBuf> {
     let (_rec, bytes) = weights.mtp_tensor_bytes(name)?;
     let f32v = bf16_bytes_to_f32(bytes);
-    let buf = upload_f32(&f32v).map_err(|e| EngineError::Cuda(format!("upload f32 {name}: {e}")))?;
+    let buf =
+        upload_f32(&f32v).map_err(|e| EngineError::Cuda(format!("upload f32 {name}: {e}")))?;
     *total += f32v.len() * 4;
     Ok(buf)
 }
@@ -101,7 +119,10 @@ fn load_f32_norm_vram(weights: &EngineWeights, name: &str, total: &mut usize) ->
 fn load_f32_vec(weights: &EngineWeights, name: &str) -> EngineResult<Vec<f32>> {
     let (_rec, bytes) = weights.mtp_tensor_bytes(name)?;
     if bytes.len() % 4 != 0 {
-        return Err(EngineError::Invalid(format!("{name}: byte len {} not multiple of 4", bytes.len())));
+        return Err(EngineError::Invalid(format!(
+            "{name}: byte len {} not multiple of 4",
+            bytes.len()
+        )));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4);
     for c in bytes.chunks_exact(4) {
@@ -111,16 +132,39 @@ fn load_f32_vec(weights: &EngineWeights, name: &str) -> EngineResult<Vec<f32>> {
 }
 
 impl MtpWeightsGpu {
-    pub fn load(weights: &EngineWeights, hidden: usize, inter: usize, num_experts: usize) -> EngineResult<Self> {
+    pub fn load(
+        weights: &EngineWeights,
+        hidden: usize,
+        inter: usize,
+        num_experts: usize,
+    ) -> EngineResult<Self> {
         let mut total = 0usize;
-        let pre_fc_norm_embedding_w = load_f32_norm_vram(weights, "mtp.pre_fc_norm_embedding.weight", &mut total)?;
-        let pre_fc_norm_hidden_w = load_f32_norm_vram(weights, "mtp.pre_fc_norm_hidden.weight", &mut total)?;
+        let pre_fc_norm_embedding_w =
+            load_f32_norm_vram(weights, "mtp.pre_fc_norm_embedding.weight", &mut total)?;
+        let pre_fc_norm_hidden_w =
+            load_f32_norm_vram(weights, "mtp.pre_fc_norm_hidden.weight", &mut total)?;
         let fc_embedding = load_bf16_vram(weights, "mtp.fc_embedding.weight", &mut total)?;
         let fc_hidden = load_bf16_vram(weights, "mtp.fc_hidden.weight", &mut total)?;
-        let attn_hc_norm = load_bf16_vram(weights, "mtp.layers.0.attn_hyper_connection.hc_norm.weight", &mut total)?;
-        let attn_hc_down = load_bf16_vram(weights, "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", &mut total)?;
-        let attn_hc_up = load_bf16_vram(weights, "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", &mut total)?;
-        let attn_hc_inject = load_bf16_vram(weights, "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight", &mut total)?;
+        let attn_hc_norm = load_bf16_vram(
+            weights,
+            "mtp.layers.0.attn_hyper_connection.hc_norm.weight",
+            &mut total,
+        )?;
+        let attn_hc_down = load_bf16_vram(
+            weights,
+            "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+            &mut total,
+        )?;
+        let attn_hc_up = load_bf16_vram(
+            weights,
+            "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+            &mut total,
+        )?;
+        let attn_hc_inject = load_bf16_vram(
+            weights,
+            "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight",
+            &mut total,
+        )?;
         let q_proj = load_bf16_vram(weights, "mtp.layers.0.self_attn.q_proj.weight", &mut total)?;
         let k_proj = load_bf16_vram(weights, "mtp.layers.0.self_attn.k_proj.weight", &mut total)?;
         let v_proj = load_bf16_vram(weights, "mtp.layers.0.self_attn.v_proj.weight", &mut total)?;
@@ -131,27 +175,81 @@ impl MtpWeightsGpu {
         let kn = bf16_bytes_to_f32(k_bytes);
         let qsa_norms = QsaWeightsGpu::upload(&qn, &kn)?;
         total += (qn.len() + kn.len()) * 4;
-        let mlp_hc_norm = load_bf16_vram(weights, "mtp.layers.0.mlp_hyper_connection.hc_norm.weight", &mut total)?;
-        let mlp_hc_down = load_bf16_vram(weights, "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", &mut total)?;
-        let mlp_hc_up = load_bf16_vram(weights, "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", &mut total)?;
-        let mlp_hc_inject = load_bf16_vram(weights, "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight", &mut total)?;
+        let mlp_hc_norm = load_bf16_vram(
+            weights,
+            "mtp.layers.0.mlp_hyper_connection.hc_norm.weight",
+            &mut total,
+        )?;
+        let mlp_hc_down = load_bf16_vram(
+            weights,
+            "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+            &mut total,
+        )?;
+        let mlp_hc_up = load_bf16_vram(
+            weights,
+            "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+            &mut total,
+        )?;
+        let mlp_hc_inject = load_bf16_vram(
+            weights,
+            "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight",
+            &mut total,
+        )?;
         let router_gate = load_bf16_vram(weights, "mtp.layers.0.mlp.gate.weight", &mut total)?;
-        let shared_gate = load_bf16_vram(weights, "mtp.layers.0.mlp.shared_expert.gate_proj.weight", &mut total)?;
-        let shared_up = load_bf16_vram(weights, "mtp.layers.0.mlp.shared_expert.up_proj.weight", &mut total)?;
-        let shared_down = load_bf16_vram(weights, "mtp.layers.0.mlp.shared_expert.down_proj.weight", &mut total)?;
-        let shared_expert_gate = load_bf16_vram(weights, "mtp.layers.0.mlp.shared_expert_gate.weight", &mut total)?;
-        let final_hc_norm = load_bf16_vram(weights, "mtp.hyper_connection_mixer.hc_norm.weight", &mut total)?;
-        let final_hc_down = load_bf16_vram(weights, "mtp.hyper_connection_mixer.input_mix_weight_down.weight", &mut total)?;
-        let final_hc_up = load_bf16_vram(weights, "mtp.hyper_connection_mixer.input_mix_weight_up.weight", &mut total)?;
+        let shared_gate = load_bf16_vram(
+            weights,
+            "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
+            &mut total,
+        )?;
+        let shared_up = load_bf16_vram(
+            weights,
+            "mtp.layers.0.mlp.shared_expert.up_proj.weight",
+            &mut total,
+        )?;
+        let shared_down = load_bf16_vram(
+            weights,
+            "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+            &mut total,
+        )?;
+        let shared_expert_gate = load_bf16_vram(
+            weights,
+            "mtp.layers.0.mlp.shared_expert_gate.weight",
+            &mut total,
+        )?;
+        let final_hc_norm = load_bf16_vram(
+            weights,
+            "mtp.hyper_connection_mixer.hc_norm.weight",
+            &mut total,
+        )?;
+        let final_hc_down = load_bf16_vram(
+            weights,
+            "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+            &mut total,
+        )?;
+        let final_hc_up = load_bf16_vram(
+            weights,
+            "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+            &mut total,
+        )?;
         let layout = ExpertSlotLayout::for_dims(hidden, inter);
-        let (_, gu_w_all) = weights.mtp_tensor_bytes("mtp.layers.0.mlp.experts.gate_up_proj.weight")?;
-        let (_, gu_s_all) = weights.mtp_tensor_bytes("mtp.layers.0.mlp.experts.gate_up_proj.weight_scale")?;
-        let (_, dn_w_all) = weights.mtp_tensor_bytes("mtp.layers.0.mlp.experts.down_proj.weight")?;
-        let (_, dn_s_all) = weights.mtp_tensor_bytes("mtp.layers.0.mlp.experts.down_proj.weight_scale")?;
-        let gate_up_scale2 = load_f32_vec(weights, "mtp.layers.0.mlp.experts.gate_up_proj.weight_scale_2")?;
-        let down_scale2 = load_f32_vec(weights, "mtp.layers.0.mlp.experts.down_proj.weight_scale_2")?;
-        let gate_up_in_scale = load_f32_vec(weights, "mtp.layers.0.mlp.experts.gate_up_proj.input_scale")?;
-        let down_in_scale = load_f32_vec(weights, "mtp.layers.0.mlp.experts.down_proj.input_scale")?;
+        let (_, gu_w_all) =
+            weights.mtp_tensor_bytes("mtp.layers.0.mlp.experts.gate_up_proj.weight")?;
+        let (_, gu_s_all) =
+            weights.mtp_tensor_bytes("mtp.layers.0.mlp.experts.gate_up_proj.weight_scale")?;
+        let (_, dn_w_all) =
+            weights.mtp_tensor_bytes("mtp.layers.0.mlp.experts.down_proj.weight")?;
+        let (_, dn_s_all) =
+            weights.mtp_tensor_bytes("mtp.layers.0.mlp.experts.down_proj.weight_scale")?;
+        let gate_up_scale2 = load_f32_vec(
+            weights,
+            "mtp.layers.0.mlp.experts.gate_up_proj.weight_scale_2",
+        )?;
+        let down_scale2 =
+            load_f32_vec(weights, "mtp.layers.0.mlp.experts.down_proj.weight_scale_2")?;
+        let gate_up_in_scale =
+            load_f32_vec(weights, "mtp.layers.0.mlp.experts.gate_up_proj.input_scale")?;
+        let down_in_scale =
+            load_f32_vec(weights, "mtp.layers.0.mlp.experts.down_proj.input_scale")?;
         let gc_len = layout.up_codes_off - layout.gate_codes_off;
         let gs_len = layout.up_scales_off - layout.gate_scales_off;
         let dc_len = layout.down_scales_off - layout.down_codes_off;
@@ -169,23 +267,53 @@ impl MtpWeightsGpu {
             let dn_s = &dn_s_all[e * dn_s_per_exp..(e + 1) * dn_s_per_exp];
             let half_gu_w = gu_w.len() / 2;
             let half_gu_s = gu_s.len() / 2;
-            dst[layout.gate_codes_off..layout.gate_codes_off + half_gu_w.min(gc_len)].copy_from_slice(&gu_w[..half_gu_w.min(gc_len)]);
-            dst[layout.up_codes_off..layout.up_codes_off + half_gu_w.min(gc_len)].copy_from_slice(&gu_w[half_gu_w..half_gu_w + half_gu_w.min(gc_len)]);
-            dst[layout.gate_scales_off..layout.gate_scales_off + half_gu_s.min(gs_len)].copy_from_slice(&gu_s[..half_gu_s.min(gs_len)]);
-            dst[layout.up_scales_off..layout.up_scales_off + half_gu_s.min(gs_len)].copy_from_slice(&gu_s[half_gu_s..half_gu_s + half_gu_s.min(gs_len)]);
-            dst[layout.down_codes_off..layout.down_codes_off + dn_w.len().min(dc_len)].copy_from_slice(&dn_w[..dn_w.len().min(dc_len)]);
-            dst[layout.down_scales_off..layout.down_scales_off + dn_s.len().min(ds_len)].copy_from_slice(&dn_s[..dn_s.len().min(ds_len)]);
+            dst[layout.gate_codes_off..layout.gate_codes_off + half_gu_w.min(gc_len)]
+                .copy_from_slice(&gu_w[..half_gu_w.min(gc_len)]);
+            dst[layout.up_codes_off..layout.up_codes_off + half_gu_w.min(gc_len)]
+                .copy_from_slice(&gu_w[half_gu_w..half_gu_w + half_gu_w.min(gc_len)]);
+            dst[layout.gate_scales_off..layout.gate_scales_off + half_gu_s.min(gs_len)]
+                .copy_from_slice(&gu_s[..half_gu_s.min(gs_len)]);
+            dst[layout.up_scales_off..layout.up_scales_off + half_gu_s.min(gs_len)]
+                .copy_from_slice(&gu_s[half_gu_s..half_gu_s + half_gu_s.min(gs_len)]);
+            dst[layout.down_codes_off..layout.down_codes_off + dn_w.len().min(dc_len)]
+                .copy_from_slice(&dn_w[..dn_w.len().min(dc_len)]);
+            dst[layout.down_scales_off..layout.down_scales_off + dn_s.len().min(ds_len)]
+                .copy_from_slice(&dn_s[..dn_s.len().min(ds_len)]);
         }
-        let experts_vram = upload_bytes(&packed).map_err(|e| EngineError::Cuda(format!("upload mtp experts: {e}")))?;
+        let experts_vram = upload_bytes(&packed)
+            .map_err(|e| EngineError::Cuda(format!("upload mtp experts: {e}")))?;
         total += packed.len();
         Ok(Self {
-            pre_fc_norm_embedding_w, pre_fc_norm_hidden_w, fc_embedding, fc_hidden,
-            attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inject,
-            q_proj, k_proj, v_proj, o_proj, qsa_norms,
-            mlp_hc_norm, mlp_hc_down, mlp_hc_up, mlp_hc_inject,
-            router_gate, shared_gate, shared_up, shared_down, shared_expert_gate,
-            final_hc_norm, final_hc_down, final_hc_up,
-            experts_vram, gate_up_scale2, down_scale2, gate_up_in_scale, down_in_scale,
+            pre_fc_norm_embedding_w,
+            pre_fc_norm_hidden_w,
+            fc_embedding,
+            fc_hidden,
+            attn_hc_norm,
+            attn_hc_down,
+            attn_hc_up,
+            attn_hc_inject,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            qsa_norms,
+            mlp_hc_norm,
+            mlp_hc_down,
+            mlp_hc_up,
+            mlp_hc_inject,
+            router_gate,
+            shared_gate,
+            shared_up,
+            shared_down,
+            shared_expert_gate,
+            final_hc_norm,
+            final_hc_down,
+            final_hc_up,
+            experts_vram,
+            gate_up_scale2,
+            down_scale2,
+            gate_up_in_scale,
+            down_in_scale,
             total_vram_bytes: total,
         })
     }
@@ -229,15 +357,31 @@ impl MtpRuntime {
         let verify_logits_dev = alloc_bytes(max_t * vocab_size * 4).map_err(map_err)?;
         let verify_ids_dev = alloc_bytes(max_t * 5 * 4).map_err(map_err)?;
         let verify_lps_dev = alloc_bytes(max_t * 5 * 4).map_err(map_err)?;
-        let scratch_bytes = verify_h_dev.len_bytes() + chain_h_dev.len_bytes() + emb_norm_dev.len_bytes() + emb_proj_dev.len_bytes() + verify_logits_dev.len_bytes() + verify_ids_dev.len_bytes() + verify_lps_dev.len_bytes();
+        let scratch_bytes = verify_h_dev.len_bytes()
+            + chain_h_dev.len_bytes()
+            + emb_norm_dev.len_bytes()
+            + emb_proj_dev.len_bytes()
+            + verify_logits_dev.len_bytes()
+            + verify_ids_dev.len_bytes()
+            + verify_lps_dev.len_bytes();
         let total_vram_bytes = weights.total_vram_bytes + kv.total_vram_bytes + scratch_bytes;
         Ok(Self {
-            weights, kv, draft_len: draft_len.clamp(1, MTP_MAX_DRAFT),
-            verify_h_dev, chain_h_dev, emb_norm_dev, emb_proj_dev,
-            verify_logits_dev, verify_ids_dev, verify_lps_dev, total_vram_bytes,
+            weights,
+            kv,
+            draft_len: draft_len.clamp(1, MTP_MAX_DRAFT),
+            verify_h_dev,
+            chain_h_dev,
+            emb_norm_dev,
+            emb_proj_dev,
+            verify_logits_dev,
+            verify_ids_dev,
+            verify_lps_dev,
+            total_vram_bytes,
         })
     }
-    pub fn reset(&mut self) { self.kv.reset(); }
+    pub fn reset(&mut self) {
+        self.kv.reset();
+    }
 }
 
 pub fn logits_to_top_p_probs(logits: &[f32], temperature: f32, top_p: f32) -> Vec<f32> {
@@ -245,24 +389,46 @@ pub fn logits_to_top_p_probs(logits: &[f32], temperature: f32, top_p: f32) -> Ve
     let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut probs: Vec<f32> = logits.iter().map(|&l| ((l - max_l) / temp).exp()).collect();
     let sum: f32 = probs.iter().sum();
-    if sum > 0.0 { let inv = 1.0 / sum; for p in &mut probs { *p *= inv; } }
+    if sum > 0.0 {
+        let inv = 1.0 / sum;
+        for p in &mut probs {
+            *p *= inv;
+        }
+    }
     if top_p < 1.0 {
         let mut idx: Vec<usize> = (0..probs.len()).collect();
         idx.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]));
         let mut cum = 0.0f32;
         let mut keep_n = 0usize;
-        for &i in &idx { cum += probs[i]; keep_n += 1; if cum >= top_p { break; } }
-        for &i in &idx[keep_n..] { probs[i] = 0.0; }
+        for &i in &idx {
+            cum += probs[i];
+            keep_n += 1;
+            if cum >= top_p {
+                break;
+            }
+        }
+        for &i in &idx[keep_n..] {
+            probs[i] = 0.0;
+        }
         let renorm: f32 = probs.iter().sum();
-        if renorm > 0.0 { let inv = 1.0 / renorm; for p in &mut probs { *p *= inv; } }
+        if renorm > 0.0 {
+            let inv = 1.0 / renorm;
+            for p in &mut probs {
+                *p *= inv;
+            }
+        }
     }
     probs
 }
 
 pub fn next_uniform_f32(rng_state: &mut u64) -> f32 {
     let mut x = *rng_state;
-    if x == 0 { x = 0x9e37_79b9_7f4a_7c15; }
-    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    if x == 0 {
+        x = 0x9e37_79b9_7f4a_7c15;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
     *rng_state = x;
     ((x >> 40) as f32) / ((1u32 << 24) as f32)
 }
@@ -272,23 +438,46 @@ pub fn sample_from_probs(probs: &[f32], rng_state: &mut u64) -> (u32, f32) {
     let mut acc = 0.0f32;
     let mut chosen = 0usize;
     for (i, &p) in probs.iter().enumerate() {
-        if p > 0.0 { acc += p; chosen = i; if acc >= u { break; } }
+        if p > 0.0 {
+            acc += p;
+            chosen = i;
+            if acc >= u {
+                break;
+            }
+        }
     }
     (chosen as u32, probs[chosen].max(1e-30).ln())
 }
 
-pub fn speculative_reject_step(p: &[f32], q: &[f32], draft_tok: u32, rng_state: &mut u64) -> (bool, u32, f32) {
+pub fn speculative_reject_step(
+    p: &[f32],
+    q: &[f32],
+    draft_tok: u32,
+    rng_state: &mut u64,
+) -> (bool, u32, f32) {
     let d = draft_tok as usize;
-    let pd = p[d]; let qd = q[d];
-    let accept_prob = if qd <= 0.0 { if pd > 0.0 { 1.0 } else { 0.0 } } else { (pd / qd).min(1.0) };
+    let pd = p[d];
+    let qd = q[d];
+    let accept_prob = if qd <= 0.0 {
+        if pd > 0.0 { 1.0 } else { 0.0 }
+    } else {
+        (pd / qd).min(1.0)
+    };
     if next_uniform_f32(rng_state) < accept_prob {
         return (true, draft_tok, pd.max(1e-30).ln());
     }
     let mut diff = vec![0.0f32; p.len()];
     let mut sum = 0.0f32;
-    for i in 0..p.len() { let v = (p[i] - q[i]).max(0.0); diff[i] = v; sum += v; }
+    for i in 0..p.len() {
+        let v = (p[i] - q[i]).max(0.0);
+        diff[i] = v;
+        sum += v;
+    }
     if sum > 0.0 {
-        let inv = 1.0 / sum; for v in &mut diff { *v *= inv; }
+        let inv = 1.0 / sum;
+        for v in &mut diff {
+            *v *= inv;
+        }
         let (tok, _) = sample_from_probs(&diff, rng_state);
         (false, tok, p[tok as usize].max(1e-30).ln())
     } else {

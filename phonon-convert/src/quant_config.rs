@@ -52,20 +52,16 @@ pub fn parse_quant_config(v: &Value) -> Result<QuantConfig> {
         .ok_or_else(|| PhError::Config("quantization.quantized_layers missing".into()))?;
     let mut targets: BTreeMap<String, QuantAlgo> = BTreeMap::new();
     for (module, spec) in layers {
-        let algo = spec["quant_algo"]
-            .as_str()
-            .ok_or_else(|| {
-                PhError::Config(format!("quantized_layers[{module}]: quant_algo missing"))
-            })?;
+        let algo = spec["quant_algo"].as_str().ok_or_else(|| {
+            PhError::Config(format!("quantized_layers[{module}]: quant_algo missing"))
+        })?;
         let parsed = match algo {
             "NVFP4" => {
-                let group_size = spec["group_size"]
-                    .as_u64()
-                    .ok_or_else(|| {
-                        PhError::Config(format!(
-                            "quantized_layers[{module}]: NVFP4 without group_size"
-                        ))
-                    })? as usize;
+                let group_size = spec["group_size"].as_u64().ok_or_else(|| {
+                    PhError::Config(format!(
+                        "quantized_layers[{module}]: NVFP4 without group_size"
+                    ))
+                })? as usize;
                 if group_size == 0 {
                     return Err(PhError::Config(format!(
                         "quantized_layers[{module}]: group_size must be > 0"
@@ -93,11 +89,7 @@ pub fn parse_quant_config(v: &Value) -> Result<QuantConfig> {
                     .ok_or_else(|| PhError::Config("exclude_modules: non-string entry".into()))
             })
             .collect::<Result<_>>()?,
-        Some(_) => {
-            return Err(PhError::Config(
-                "exclude_modules must be an array".into(),
-            ))
-        }
+        Some(_) => return Err(PhError::Config("exclude_modules must be an array".into())),
     };
 
     Ok(QuantConfig {

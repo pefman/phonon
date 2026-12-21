@@ -1,5 +1,5 @@
 use phonon_engine::dense::{sigmoid, silu};
-use phonon_engine::gdn::{gdn_core_seq, gdn_core_step, GdnConfig, GdnState, GdnWeights};
+use phonon_engine::gdn::{GdnConfig, GdnState, GdnWeights, gdn_core_seq, gdn_core_step};
 
 #[test]
 fn gdn_two_steps_hand_computed() {
@@ -38,7 +38,11 @@ fn gdn_two_steps_hand_computed() {
     // o = S_1^T @ q_norm = [0.5 * silu(2.0) / sqrt(2), 0].
     // RMSNorm([x, 0]) = [sqrt(2), 0] (since mean_sq = x^2 / 2, inv_rms = sqrt(2) / x), * sigmoid(0)=0.5 -> [sqrt(2)/2, 0]!
     let want0 = (2.0f32).sqrt() * 0.5;
-    assert!((out0[0] - want0).abs() < 1e-4, "out0[0]={} want={want0}", out0[0]);
+    assert!(
+        (out0[0] - want0).abs() < 1e-4,
+        "out0[0]={} want={want0}",
+        out0[0]
+    );
     assert!(out0[1].abs() < 1e-5, "out0[1]={}", out0[1]);
 
     // Step 1: verify non-trivial state decay + update matches hand math.
@@ -74,7 +78,9 @@ fn gdn_state_persists_across_calls() {
     };
 
     let t = 5usize;
-    let qkv: Vec<f32> = (0..t * qd).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05).collect();
+    let qkv: Vec<f32> = (0..t * qd)
+        .map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05)
+        .collect();
     let a: Vec<f32> = (0..t * 4).map(|i| ((i % 5) as f32 - 2.0) * 0.2).collect();
     let b: Vec<f32> = (0..t * 4).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
     let z: Vec<f32> = (0..t * vd).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
@@ -115,9 +121,15 @@ fn gdn_gpu_matches_cpu_oracle() {
     let conv_w: Vec<f32> = (0..qkv_dim * cfg.conv_kernel)
         .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.03)
         .collect();
-    let a_log: Vec<f32> = (0..cfg.num_v_heads).map(|i| -1.0 - (i as f32) * 0.05).collect();
-    let dt_bias: Vec<f32> = (0..cfg.num_v_heads).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
-    let norm_w: Vec<f32> = (0..cfg.head_v_dim).map(|i| 0.8 + (i % 11) as f32 * 0.04).collect();
+    let a_log: Vec<f32> = (0..cfg.num_v_heads)
+        .map(|i| -1.0 - (i as f32) * 0.05)
+        .collect();
+    let dt_bias: Vec<f32> = (0..cfg.num_v_heads)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+        .collect();
+    let norm_w: Vec<f32> = (0..cfg.head_v_dim)
+        .map(|i| 0.8 + (i % 11) as f32 * 0.04)
+        .collect();
     let w = GdnWeights {
         conv1d_weight: &conv_w,
         a_log: &a_log,
@@ -155,13 +167,18 @@ fn gdn_gpu_matches_cpu_oracle() {
         let mut max_abs = 0.0f32;
         for (&c, &g) in cpu_out.iter().zip(gpu_out.iter()) {
             let d = (c - g).abs();
-            if d > max_abs { max_abs = d; }
+            if d > max_abs {
+                max_abs = d;
+            }
             num += (d as f64) * (d as f64);
             den += (c as f64) * (c as f64);
         }
         let rel_l2 = (num / den.max(1e-30)).sqrt();
         eprintln!("gdn_gpu step {step} (T={t}): rel_l2={rel_l2:.3e}, max_abs={max_abs:.3e}");
-        assert!(rel_l2 < 1e-4, "GDN GPU mismatch step {step}: rel_l2={rel_l2}");
+        assert!(
+            rel_l2 < 1e-4,
+            "GDN GPU mismatch step {step}: rel_l2={rel_l2}"
+        );
     }
 }
 
@@ -180,9 +197,15 @@ fn gdn_gpu_chunkwise_and_decode_match_cpu_oracle_all_lengths() {
     let conv_w: Vec<f32> = (0..qkv_dim * cfg.conv_kernel)
         .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.03)
         .collect();
-    let a_log: Vec<f32> = (0..cfg.num_v_heads).map(|i| -1.0 - (i as f32) * 0.05).collect();
-    let dt_bias: Vec<f32> = (0..cfg.num_v_heads).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
-    let norm_w: Vec<f32> = (0..cfg.head_v_dim).map(|i| 0.8 + (i % 11) as f32 * 0.04).collect();
+    let a_log: Vec<f32> = (0..cfg.num_v_heads)
+        .map(|i| -1.0 - (i as f32) * 0.05)
+        .collect();
+    let dt_bias: Vec<f32> = (0..cfg.num_v_heads)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+        .collect();
+    let norm_w: Vec<f32> = (0..cfg.head_v_dim)
+        .map(|i| 0.8 + (i % 11) as f32 * 0.04)
+        .collect();
     let w = GdnWeights {
         conv1d_weight: &conv_w,
         a_log: &a_log,
@@ -197,7 +220,10 @@ fn gdn_gpu_chunkwise_and_decode_match_cpu_oracle_all_lengths() {
 
     // Test partial chunk (16, 100), exact chunk (64), macro-batch boundary (512),
     // multi-macro-batch (1024, 2048), small serial (5), and decode (1) chained on persistent state.
-    for (step, t) in [16usize, 64, 100, 1, 5, 512, 1, 1024, 1, 2048, 1].into_iter().enumerate() {
+    for (step, t) in [16usize, 64, 100, 1, 5, 512, 1, 1024, 1, 2048, 1]
+        .into_iter()
+        .enumerate()
+    {
         let qkv: Vec<f32> = (0..t * qkv_dim)
             .map(|i| (((i * 13 + step * 7 + 5) % 41) as f32 - 20.0) * 0.05)
             .collect();
@@ -221,7 +247,9 @@ fn gdn_gpu_chunkwise_and_decode_match_cpu_oracle_all_lengths() {
         let mut max_abs = 0.0f32;
         for (&c, &g) in cpu_out.iter().zip(gpu_out.iter()) {
             let d = (c - g).abs();
-            if d > max_abs { max_abs = d; }
+            if d > max_abs {
+                max_abs = d;
+            }
             num += (d as f64) * (d as f64);
             den += (c as f64) * (c as f64);
         }
@@ -242,7 +270,13 @@ fn gdn_gpu_chunkwise_and_decode_match_cpu_oracle_all_lengths() {
         eprintln!(
             "gdn_all step {step} (T={t}): out_rel_l2={rel_l2:.3e} max_abs={max_abs:.3e} state_rel_l2={state_rel_l2:.3e}"
         );
-        assert!(rel_l2 < 1e-4, "GDN GPU out mismatch step {step} (T={t}): rel_l2={rel_l2}");
-        assert!(state_rel_l2 < 1e-4, "GDN GPU state mismatch step {step} (T={t}): state_rel_l2={state_rel_l2}");
+        assert!(
+            rel_l2 < 1e-4,
+            "GDN GPU out mismatch step {step} (T={t}): rel_l2={rel_l2}"
+        );
+        assert!(
+            state_rel_l2 < 1e-4,
+            "GDN GPU state mismatch step {step} (T={t}): state_rel_l2={state_rel_l2}"
+        );
     }
 }

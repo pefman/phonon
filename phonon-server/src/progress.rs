@@ -81,9 +81,11 @@ impl Progress {
             let r = Arc::clone(&p);
             std::thread::Builder::new()
                 .name("phonon-progress".into())
-                .spawn(move || loop {
-                    std::thread::sleep(REDRAW);
-                    r.redraw();
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(REDRAW);
+                        r.redraw();
+                    }
                 })
                 .ok();
         }
@@ -166,7 +168,9 @@ impl Progress {
     }
 
     fn redraw(&self) {
-        let Ok(mut drawn) = self.term.lock() else { return };
+        let Ok(mut drawn) = self.term.lock() else {
+            return;
+        };
         let line = if self.active_count.load(Relaxed) > 0 {
             format_live(&self.snapshot())
         } else {
@@ -233,8 +237,7 @@ impl RequestProgress {
         if self.p.generated.fetch_add(1, Relaxed) == 0 {
             self.p.first_tok_ns.store(now, Relaxed);
         }
-        if self.p.active_count.load(Relaxed) >= 2
-            && self.p.batch_tokens.fetch_add(1, Relaxed) == 0
+        if self.p.active_count.load(Relaxed) >= 2 && self.p.batch_tokens.fetch_add(1, Relaxed) == 0
         {
             self.p.batch_start_ns.store(now, Relaxed);
         }
@@ -254,7 +257,13 @@ impl RequestProgress {
         if !p.enabled {
             return;
         }
-        p.log_line(&format_summary(self.prompt_total, gen_count, ttft, decode_elapsed, total));
+        p.log_line(&format_summary(
+            self.prompt_total,
+            gen_count,
+            ttft,
+            decode_elapsed,
+            total,
+        ));
     }
 }
 
@@ -267,7 +276,11 @@ impl Drop for RequestProgress {
 }
 
 fn bar(done: usize, total: usize, width: usize) -> String {
-    let filled = if total == 0 { 0 } else { (done.min(total) * width) / total };
+    let filled = if total == 0 {
+        0
+    } else {
+        (done.min(total) * width) / total
+    };
     format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
 }
 
@@ -278,7 +291,11 @@ pub fn decode_rate(generated: usize, decode_elapsed: Option<Duration>) -> Option
 }
 
 fn queued_suffix(q: usize) -> String {
-    if q > 0 { format!("  | {q} queued") } else { String::new() }
+    if q > 0 {
+        format!("  | {q} queued")
+    } else {
+        String::new()
+    }
 }
 
 /// The live line (no ANSI control codes).
@@ -303,7 +320,11 @@ pub fn format_live(s: &Snapshot) -> String {
 
     let secs = s.elapsed.as_secs_f64();
     if s.decode_elapsed.is_none() {
-        let pct = if s.prompt_total == 0 { 0 } else { s.prefill_done.min(s.prompt_total) * 100 / s.prompt_total };
+        let pct = if s.prompt_total == 0 {
+            0
+        } else {
+            s.prefill_done.min(s.prompt_total) * 100 / s.prompt_total
+        };
         format!(
             "phonon: prefill [{}] {}/{} tok {:>3}%  {:.1}s{}",
             bar(s.prefill_done, s.prompt_total, BAR_WIDTH),
@@ -319,7 +340,11 @@ pub fn format_live(s: &Snapshot) -> String {
             .unwrap_or_else(|| "-- tok/s".into());
         format!(
             "phonon: decode {} tok  {}  {:.1}s  (prompt {}){}",
-            s.generated, rate, secs, s.prompt_total, queued_suffix(s.queued)
+            s.generated,
+            rate,
+            secs,
+            s.prompt_total,
+            queued_suffix(s.queued)
         )
     }
 }
@@ -332,7 +357,9 @@ pub fn format_summary(
     decode_elapsed: Option<Duration>,
     total: Duration,
 ) -> String {
-    let ttft = ttft.map(|d| format!("{} ms", d.as_millis())).unwrap_or_else(|| "-".into());
+    let ttft = ttft
+        .map(|d| format!("{} ms", d.as_millis()))
+        .unwrap_or_else(|| "-".into());
     let rate = decode_rate(generated, decode_elapsed)
         .map(|r| format!("{r:.1} tok/s"))
         .unwrap_or_else(|| "-".into());
@@ -416,7 +443,10 @@ mod tests {
             batch_elapsed: Some(Duration::from_secs(1)),
         };
         let l = format_live(&s);
-        assert_eq!(l, "phonon: batch 4/4 active  120.0 tok/s (30.0/req)  121 tok  | 3 queued");
+        assert_eq!(
+            l,
+            "phonon: batch 4/4 active  120.0 tok/s (30.0/req)  121 tok  | 3 queued"
+        );
     }
 
     #[test]
@@ -483,4 +513,3 @@ mod tests {
         assert_eq!(REDRAW.as_millis(), 100);
     }
 }
-

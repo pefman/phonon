@@ -2,18 +2,20 @@
 
 use std::path::Path;
 
-use phonon_codecs::{tile_scales, GROUP};
+use phonon_codecs::{GROUP, tile_scales};
 use phonon_engine::{
     dense::silu_and_mul_cpu,
-    experts::{f32_to_e2m1, f32_to_e4m3, quantize_activation, w4a4_expert_cpu, w4a4_expert_gpu, ActQuant},
+    experts::{
+        ActQuant, f32_to_e2m1, f32_to_e4m3, quantize_activation, w4a4_expert_cpu, w4a4_expert_gpu,
+    },
     loader::{EngineWeights, PlacementOpts},
-    moe::{eval_w4a4_expert, ExpertProjView},
-    moe_gpu::{build_expert_buckets, build_tile_work, ExpertSlotLayout, MoeWorkspace},
+    moe::{ExpertProjView, eval_w4a4_expert},
+    moe_gpu::{ExpertSlotLayout, MoeWorkspace, build_expert_buckets, build_tile_work},
 };
 use phonon_kernels::{
-    alloc_bytes, create_stream, download_f32, has_cuda, moe_weighted_reduce_dev,
+    Nvfp4GroupDesc, alloc_bytes, create_stream, download_f32, has_cuda, moe_weighted_reduce_dev,
     nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host, nvfp4_quant_grouped_act_dev,
-    nvfp4_silu_mul_quant_dev, stream_sync, upload_bytes, upload_f32, Nvfp4GroupDesc,
+    nvfp4_silu_mul_quant_dev, stream_sync, upload_bytes, upload_f32,
 };
 
 fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
@@ -33,7 +35,9 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn lcg(state: &mut u64) -> f32 {
-    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     let bits = ((*state >> 40) as u32) as f32 / ((1u32 << 24) as f32);
     bits * 2.0 - 1.0
 }
@@ -47,9 +51,30 @@ fn bucketing_groups_experts_and_preserves_slots() {
     let g = build_expert_buckets(&routed, 3, 2);
     assert_eq!(g.buckets.len(), 3);
     // Sorted by expert_id: 3 (m=3), 7 (m=1), 10 (m=2)
-    assert_eq!((g.buckets[0].expert_id, g.buckets[0].x_offset, g.buckets[0].m_e), (3, 0, 3));
-    assert_eq!((g.buckets[1].expert_id, g.buckets[1].x_offset, g.buckets[1].m_e), (7, 3, 1));
-    assert_eq!((g.buckets[2].expert_id, g.buckets[2].x_offset, g.buckets[2].m_e), (10, 4, 2));
+    assert_eq!(
+        (
+            g.buckets[0].expert_id,
+            g.buckets[0].x_offset,
+            g.buckets[0].m_e
+        ),
+        (3, 0, 3)
+    );
+    assert_eq!(
+        (
+            g.buckets[1].expert_id,
+            g.buckets[1].x_offset,
+            g.buckets[1].m_e
+        ),
+        (7, 3, 1)
+    );
+    assert_eq!(
+        (
+            g.buckets[2].expert_id,
+            g.buckets[2].x_offset,
+            g.buckets[2].m_e
+        ),
+        (10, 4, 2)
+    );
     // Reverse map must point every (tok, slot) back to its own token
     for tok in 0..3 {
         for slot in 0..2 {
@@ -66,7 +91,10 @@ fn tile_work_covers_all_n_and_m_tiles() {
     let tiles = build_tile_work(&g.buckets, 512);
     // 512 / 64 = 8 n_tiles, ceil(10 / 8) = 2 m_tiles -> 16 tiles
     assert_eq!(tiles.len(), 16);
-    assert_eq!(ExpertSlotLayout::for_dims(2048, 512).stride_bytes, 1_769_472);
+    assert_eq!(
+        ExpertSlotLayout::for_dims(2048, 512).stride_bytes,
+        1_769_472
+    );
 }
 
 #[test]
@@ -138,8 +166,15 @@ fn mma_single_tile_matches_cpu_oracle() {
 
     let alpha = 0.375f32;
     let mut gpu_out = vec![0.0f32; m * n];
-    nvfp4_mma_tile_test_host(&w_codes, &w_scales, &x_codes, &x_scales, &mut gpu_out, alpha)
-        .expect("nvfp4_mma_tile_test_host");
+    nvfp4_mma_tile_test_host(
+        &w_codes,
+        &w_scales,
+        &x_codes,
+        &x_scales,
+        &mut gpu_out,
+        alpha,
+    )
+    .expect("nvfp4_mma_tile_test_host");
 
     let w_scales_tiled = tile_scales(&w_scales, n, k16);
     let mut cpu_out = vec![0.0f32; m * n];
@@ -232,11 +267,17 @@ fn grouped_gemm_decode_m1_and_prefill_variable_m() {
         let d_ac = upload_bytes(&act_codes_all).unwrap();
         let d_as = upload_bytes(&act_scales_all).unwrap();
         let d_descs = upload_bytes(unsafe {
-            std::slice::from_raw_parts(descs.as_ptr() as *const u8, std::mem::size_of_val(descs.as_slice()))
+            std::slice::from_raw_parts(
+                descs.as_ptr() as *const u8,
+                std::mem::size_of_val(descs.as_slice()),
+            )
         })
         .unwrap();
         let d_tiles = upload_bytes(unsafe {
-            std::slice::from_raw_parts(tiles.as_ptr() as *const u8, std::mem::size_of_val(tiles.as_slice()))
+            std::slice::from_raw_parts(
+                tiles.as_ptr() as *const u8,
+                std::mem::size_of_val(tiles.as_slice()),
+            )
         })
         .unwrap();
         let mut d_out = alloc_bytes(total_pairs * n * 4).unwrap();
@@ -294,7 +335,10 @@ fn gpu_quant_silu_and_reduce_match_cpu() {
     let mut d_as = alloc_bytes(num_pairs * k16_in).unwrap();
     let stream = create_stream().unwrap();
 
-    nvfp4_quant_grouped_act_dev(&d_x, &d_idx, &d_sc, &mut d_ac, &mut d_as, num_pairs, k16_in, &stream).unwrap();
+    nvfp4_quant_grouped_act_dev(
+        &d_x, &d_idx, &d_sc, &mut d_ac, &mut d_as, num_pairs, k16_in, &stream,
+    )
+    .unwrap();
     stream_sync(&stream).unwrap();
 
     let mut gpu_ac = vec![0u8; num_pairs * k16_in * 8];
@@ -307,8 +351,15 @@ fn gpu_quant_silu_and_reduce_match_cpu() {
     for p in 0..num_pairs {
         let tok = pair_tok_idx[p] as usize;
         let q = quantize_activation(&x_tok[tok * hidden..(tok + 1) * hidden], pair_scales[p]);
-        assert_eq!(&gpu_as[p * k16_in..(p + 1) * k16_in], q.scales.as_slice(), "scale mismatch at pair {p}");
-        for (&a, &b) in gpu_ac[p * k16_in * 8..(p + 1) * k16_in * 8].iter().zip(q.codes.iter()) {
+        assert_eq!(
+            &gpu_as[p * k16_in..(p + 1) * k16_in],
+            q.scales.as_slice(),
+            "scale mismatch at pair {p}"
+        );
+        for (&a, &b) in gpu_ac[p * k16_in * 8..(p + 1) * k16_in * 8]
+            .iter()
+            .zip(q.codes.iter())
+        {
             if a == b {
                 code_matches += 1;
             }
@@ -319,18 +370,28 @@ fn gpu_quant_silu_and_reduce_match_cpu() {
     assert!(ratio >= 0.9999, "code byte match ratio {ratio} < 0.9999");
 
     // Fused silu_mul_quant check
-    let gate: Vec<f32> = (0..num_pairs * inter).map(|_| lcg(&mut rng) * 2.0).collect();
-    let up: Vec<f32> = (0..num_pairs * inter).map(|_| lcg(&mut rng) * 2.0).collect();
+    let gate: Vec<f32> = (0..num_pairs * inter)
+        .map(|_| lcg(&mut rng) * 2.0)
+        .collect();
+    let up: Vec<f32> = (0..num_pairs * inter)
+        .map(|_| lcg(&mut rng) * 2.0)
+        .collect();
     let d_g = upload_f32(&gate).unwrap();
     let d_u = upload_f32(&up).unwrap();
     let mut d_mc = alloc_bytes(num_pairs * k16_mid * 8).unwrap();
     let mut d_ms = alloc_bytes(num_pairs * k16_mid).unwrap();
-    nvfp4_silu_mul_quant_dev(&d_g, &d_u, &d_sc, &mut d_mc, &mut d_ms, num_pairs, k16_mid, &stream).unwrap();
+    nvfp4_silu_mul_quant_dev(
+        &d_g, &d_u, &d_sc, &mut d_mc, &mut d_ms, num_pairs, k16_mid, &stream,
+    )
+    .unwrap();
     stream_sync(&stream).unwrap();
     let mut gpu_ms = vec![0u8; num_pairs * k16_mid];
     phonon_kernels::download_bytes(&d_ms, &mut gpu_ms).unwrap();
     for p in 0..num_pairs {
-        let mid = silu_and_mul_cpu(&gate[p * inter..(p + 1) * inter], &up[p * inter..(p + 1) * inter]);
+        let mid = silu_and_mul_cpu(
+            &gate[p * inter..(p + 1) * inter],
+            &up[p * inter..(p + 1) * inter],
+        );
         let q = quantize_activation(&mid, pair_scales[p]);
         assert_eq!(&gpu_ms[p * k16_mid..(p + 1) * k16_mid], q.scales.as_slice());
     }
@@ -346,7 +407,10 @@ fn gpu_quant_silu_and_reduce_match_cpu() {
     .unwrap();
     let d_tw = upload_f32(&tok_w).unwrap();
     let mut d_mlp = alloc_bytes(t * hidden * 4).unwrap();
-    moe_weighted_reduce_dev(&d_down, &d_slots, &d_tw, &mut d_mlp, t, top_k, hidden, &stream).unwrap();
+    moe_weighted_reduce_dev(
+        &d_down, &d_slots, &d_tw, &mut d_mlp, t, top_k, hidden, &stream,
+    )
+    .unwrap();
     stream_sync(&stream).unwrap();
     let mut gpu_mlp = vec![0.0f32; t * hidden];
     download_f32(&d_mlp, &mut gpu_mlp).unwrap();
@@ -412,9 +476,24 @@ fn moe_layer_grouped_matches_v020_real_pack() {
                 let (dc, ds) = weights.expert_slices(&erec.down).unwrap();
                 let e_out = eval_w4a4_expert(
                     x_tok,
-                    &ExpertProjView { codes: gc, scales_tiled: gs, scale2: erec.gate.scale2, input_scale: erec.gate.input_scale },
-                    &ExpertProjView { codes: uc, scales_tiled: us, scale2: erec.up.scale2, input_scale: erec.up.input_scale },
-                    &ExpertProjView { codes: dc, scales_tiled: ds, scale2: erec.down.scale2, input_scale: erec.down.input_scale },
+                    &ExpertProjView {
+                        codes: gc,
+                        scales_tiled: gs,
+                        scale2: erec.gate.scale2,
+                        input_scale: erec.gate.input_scale,
+                    },
+                    &ExpertProjView {
+                        codes: uc,
+                        scales_tiled: us,
+                        scale2: erec.up.scale2,
+                        input_scale: erec.up.input_scale,
+                    },
+                    &ExpertProjView {
+                        codes: dc,
+                        scales_tiled: ds,
+                        scale2: erec.down.scale2,
+                        input_scale: erec.down.input_scale,
+                    },
                     2048,
                     512,
                 )

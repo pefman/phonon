@@ -14,11 +14,7 @@ pub use phonon_convert::fixture::build_synthetic_model;
 pub fn ref_e2m1(nibble: u8) -> f32 {
     const MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
     let m = MAG[(nibble & 7) as usize];
-    if nibble & 8 != 0 {
-        -m
-    } else {
-        m
-    }
+    if nibble & 8 != 0 { -m } else { m }
 }
 
 /// Reference E4M3FN decode — independent of `phonon_codecs::e4m3`.
@@ -33,11 +29,7 @@ pub fn ref_e4m3(b: u8) -> f32 {
     } else {
         (1.0 + man as f32 / 8.0) * 2.0f32.powi(exp as i32 - 7)
     };
-    if sign == 1 {
-        -val
-    } else {
-        val
-    }
+    if sign == 1 { -val } else { val }
 }
 
 /// Reference untile: 128×4 tile grid → row-major `[n, k16]`.

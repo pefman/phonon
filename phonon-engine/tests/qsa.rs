@@ -1,7 +1,7 @@
 use phonon_engine::experts::f32_to_e4m3;
-use phonon_engine::kv::{kv_nvfp4_dequantize_head, kv_nvfp4_quantize_head, KvCache};
+use phonon_engine::kv::{KvCache, kv_nvfp4_dequantize_head, kv_nvfp4_quantize_head};
 use phonon_engine::loader::KvMode;
-use phonon_engine::qsa::{indexer_select_blocks, qsa_core_forward, QsaConfig};
+use phonon_engine::qsa::{QsaConfig, indexer_select_blocks, qsa_core_forward};
 use phonon_engine::registry::Registry;
 
 #[test]
@@ -19,7 +19,10 @@ fn kv_nvfp4_roundtrip_bound() {
         let s = phonon_codecs::e4m3_to_f32(scales[g]);
         for i in 0..16 {
             let err = (dq[g * 16 + i] - x[g * 16 + i]).abs();
-            assert!(err <= 1.05 * s, "group {g} elem {i}: err={err} > 1.05*s ({s})");
+            assert!(
+                err <= 1.05 * s,
+                "group {g} elem {i}: err={err} > 1.05*s ({s})"
+            );
         }
     }
 
@@ -54,14 +57,24 @@ fn qsa_causal_mask_small() {
 
     // Token 0..3 prefill vs step-by-step decode must be bit-identical (proving causal mask!).
     let t = 3usize;
-    let q_gate: Vec<f32> = (0..t * 2 * 32).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+    let q_gate: Vec<f32> = (0..t * 2 * 32)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+        .collect();
     let k: Vec<f32> = (0..t * 16).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
     let v: Vec<f32> = (0..t * 16).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
     let pos = vec![[0, 0, 0], [1, 1, 1], [2, 2, 2]];
 
     let mut kv_batched = KvCache::new(KvMode::Bf16, 1, 16, 16, 4, 16);
     let out_batched = qsa_core_forward(
-        &cfg, &mut kv_batched, &q_gate, &k, &v, &q_norm_w, &k_norm_w, &pos, t,
+        &cfg,
+        &mut kv_batched,
+        &q_gate,
+        &k,
+        &v,
+        &q_norm_w,
+        &k_norm_w,
+        &pos,
+        t,
     );
 
     let mut kv_step = KvCache::new(KvMode::Bf16, 1, 16, 16, 4, 16);
@@ -154,7 +167,17 @@ fn qsa_gpu_matches_cpu_oracle_nvfp4_and_bf16_and_split_kv() {
                 .collect();
             let pos3d: Vec<[u32; 3]> = (0..t).map(|k| [(pos + k) as u32; 3]).collect();
 
-            let cpu_out = qsa_core_forward(&cfg, &mut cpu_kv, &q_gate, &k_raw, &v_raw, &q_nw, &k_nw, &pos3d, t);
+            let cpu_out = qsa_core_forward(
+                &cfg,
+                &mut cpu_kv,
+                &q_gate,
+                &k_raw,
+                &v_raw,
+                &q_nw,
+                &k_nw,
+                &pos3d,
+                t,
+            );
             let gpu_out = ws
                 .forward_chunk(&cfg, &mut gpu_kv, &w_gpu, &q_gate, &k_raw, &v_raw, pos, t)
                 .expect("gpu qsa");
@@ -165,13 +188,20 @@ fn qsa_gpu_matches_cpu_oracle_nvfp4_and_bf16_and_split_kv() {
             let mut max_abs = 0.0f32;
             for (&c, &g) in cpu_out.iter().zip(gpu_out.iter()) {
                 let d = (c - g).abs();
-                if d > max_abs { max_abs = d; }
+                if d > max_abs {
+                    max_abs = d;
+                }
                 num += (d as f64) * (d as f64);
                 den += (c as f64) * (c as f64);
             }
             let rel_l2 = (num / den.max(1e-30)).sqrt();
-            eprintln!("qsa_gpu [{mode:?}] step {step} (T={t}, seq={pos}): rel_l2={rel_l2:.3e}, max_abs={max_abs:.3e}");
-            assert!(rel_l2 < 1e-4, "QSA GPU [{mode:?}] step {step} mismatch: rel_l2={rel_l2}");
+            eprintln!(
+                "qsa_gpu [{mode:?}] step {step} (T={t}, seq={pos}): rel_l2={rel_l2:.3e}, max_abs={max_abs:.3e}"
+            );
+            assert!(
+                rel_l2 < 1e-4,
+                "QSA GPU [{mode:?}] step {step} mismatch: rel_l2={rel_l2}"
+            );
         }
     }
 }
@@ -212,7 +242,17 @@ fn qsa_gpu_short_decode_and_chunk2048_parity() {
                 .collect();
             let pos3d: Vec<[u32; 3]> = (0..t).map(|k| [(pos + k) as u32; 3]).collect();
 
-            let cpu_out = qsa_core_forward(&cfg, &mut cpu_kv, &q_gate, &k_raw, &v_raw, &q_nw, &k_nw, &pos3d, t);
+            let cpu_out = qsa_core_forward(
+                &cfg,
+                &mut cpu_kv,
+                &q_gate,
+                &k_raw,
+                &v_raw,
+                &q_nw,
+                &k_nw,
+                &pos3d,
+                t,
+            );
             let gpu_out = ws
                 .forward_chunk(&cfg, &mut gpu_kv, &w_gpu, &q_gate, &k_raw, &v_raw, pos, t)
                 .expect("gpu qsa");
@@ -225,7 +265,10 @@ fn qsa_gpu_short_decode_and_chunk2048_parity() {
                 den += (c as f64) * (c as f64);
             }
             let rel_l2 = (num / den.max(1e-30)).sqrt();
-            assert!(rel_l2 < 1e-4, "short step {step} (T={t}, pos={pos}): rel_l2={rel_l2}");
+            assert!(
+                rel_l2 < 1e-4,
+                "short step {step} (T={t}, pos={pos}): rel_l2={rel_l2}"
+            );
         }
     }
 
@@ -246,7 +289,17 @@ fn qsa_gpu_short_decode_and_chunk2048_parity() {
                 .collect();
             let pos3d: Vec<[u32; 3]> = (0..t).map(|k| [(pos + k) as u32; 3]).collect();
 
-            let cpu_out = qsa_core_forward(&cfg, &mut cpu_kv, &q_gate, &k_raw, &v_raw, &q_nw, &k_nw, &pos3d, t);
+            let cpu_out = qsa_core_forward(
+                &cfg,
+                &mut cpu_kv,
+                &q_gate,
+                &k_raw,
+                &v_raw,
+                &q_nw,
+                &k_nw,
+                &pos3d,
+                t,
+            );
             let gpu_out = ws
                 .forward_chunk(&cfg, &mut gpu_kv, &w_gpu, &q_gate, &k_raw, &v_raw, pos, t)
                 .expect("gpu qsa");
@@ -259,7 +312,10 @@ fn qsa_gpu_short_decode_and_chunk2048_parity() {
                 den += (c as f64) * (c as f64);
             }
             let rel_l2 = (num / den.max(1e-30)).sqrt();
-            assert!(rel_l2 < 1e-4, "chunked step {step} (T={t}, pos={pos}): rel_l2={rel_l2}");
+            assert!(
+                rel_l2 < 1e-4,
+                "chunked step {step} (T={t}, pos={pos}): rel_l2={rel_l2}"
+            );
         }
     }
 
@@ -278,7 +334,16 @@ fn qsa_gpu_short_decode_and_chunk2048_parity() {
 
         let mut kv_one = KvCacheGpu::new(KvMode::Nvfp4, nkv, hd, t_total).expect("kv_one");
         let out_one = ws
-            .forward_chunk(&cfg, &mut kv_one, &w_gpu, &q_gate, &k_raw, &v_raw, 0, t_total)
+            .forward_chunk(
+                &cfg,
+                &mut kv_one,
+                &w_gpu,
+                &q_gate,
+                &k_raw,
+                &v_raw,
+                0,
+                t_total,
+            )
             .expect("gpu T=2048");
 
         let mut kv_four = KvCacheGpu::new(KvMode::Nvfp4, nkv, hd, t_total).expect("kv_four");
@@ -307,6 +372,9 @@ fn qsa_gpu_short_decode_and_chunk2048_parity() {
             den += (a as f64) * (a as f64);
         }
         let rel_l2 = (num / den.max(1e-30)).sqrt();
-        assert!(rel_l2 < 1e-6, "T=2048 vs 4xT=512 parity mismatch: rel_l2={rel_l2}");
+        assert!(
+            rel_l2 < 1e-6,
+            "T=2048 vs 4xT=512 parity mismatch: rel_l2={rel_l2}"
+        );
     }
 }

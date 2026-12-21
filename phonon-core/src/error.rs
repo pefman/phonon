@@ -7,7 +7,9 @@ pub enum PhError {
     /// Preheader magic bytes are not `PHONONPKG1`.
     Magic,
     /// Format version the reader does not accept (readers take N and N−1).
-    Version { found: u32 },
+    Version {
+        found: u32,
+    },
     /// `header_len` exceeds the file or disagrees with the JSON extent.
     HeaderLen(u64),
     /// Header JSON failed to parse / re-serialize.
@@ -22,7 +24,9 @@ pub enum PhError {
     },
     /// Structural bound violated (tensor/expert offset+size outside its
     /// section, section overlap, …).
-    Bounds { what: String },
+    Bounds {
+        what: String,
+    },
     UnknownSection(String),
     /// A tensor name is not in the header's tensor map.
     UnknownTensor(String),

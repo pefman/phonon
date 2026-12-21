@@ -11,7 +11,7 @@
 //! - W4A4 dot product:
 //!   `y[n] = (input_scale * scale2) * sum_g (e4m3(sa[g]) * e4m3(sw[n,g]) * sum_{i=0..15} e2m1(qa[g,i]) * e2m1(qw[n,g,i]))`
 
-use phonon_codecs::{e2m1, e4m3_to_f32, untile_scales, GROUP};
+use phonon_codecs::{GROUP, e2m1, e4m3_to_f32, untile_scales};
 
 use crate::{EngineError, EngineResult};
 
@@ -109,7 +109,11 @@ pub fn f32_to_e2m1(x: f32) -> u8 {
 /// Dynamically quantize a 1D activation vector `x` (length `k = k16 * 16`) into
 /// NVFP4 using the checkpoint's `input_scale` (= `1 / input_global_scale`).
 pub fn quantize_activation(x: &[f32], input_scale: f32) -> ActQuant {
-    assert_eq!(x.len() % GROUP, 0, "activation length must be a multiple of 16");
+    assert_eq!(
+        x.len() % GROUP,
+        0,
+        "activation length must be a multiple of 16"
+    );
     let k16 = x.len() / GROUP;
     let global_scale = if input_scale > 0.0 {
         1.0 / input_scale

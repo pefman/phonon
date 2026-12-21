@@ -8,12 +8,11 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use phonon_codecs::nvfp4::{dequant, Nvfp4View};
+use phonon_codecs::nvfp4::{Nvfp4View, dequant};
 use phonon_convert::model::{
-    build_plan, classify, parse_expert_name, header_from, Proj, ScalePart, SectionKind,
-    TensorKind,
+    Proj, ScalePart, SectionKind, TensorKind, build_plan, classify, header_from, parse_expert_name,
 };
-use phonon_convert::{convert_plan, parse_quant_config, SafetensorsDir};
+use phonon_convert::{SafetensorsDir, convert_plan, parse_quant_config};
 use phonon_mmap::Pack;
 
 mod common;
@@ -63,7 +62,8 @@ fn slice_synthetic_e2e() {
         (SectionKind::Dense, TensorKind::MirrorBf16)
     );
     assert_eq!(
-        classify("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight").unwrap(),
+        classify("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
+            .unwrap(),
         (SectionKind::Ngram, TensorKind::MirrorFp8)
     );
     assert_eq!(
@@ -92,16 +92,13 @@ fn slice_synthetic_e2e() {
     );
     // parse_expert_name round-trips on a real expert name.
     assert_eq!(
-        parse_expert_name(
-            "model.language_model.layers.3.mlp.experts.255.down_proj.input_scale"
-        ),
+        parse_expert_name("model.language_model.layers.3.mlp.experts.255.down_proj.input_scale"),
         Some((3, 255, Proj::Down, ScalePart::InputScale))
     );
     assert!(parse_expert_name("model.language_model.embed_tokens.weight").is_none());
-    assert!(parse_expert_name(
-        "model.language_model.layers.0.mlp.experts.0.gate_proj.bogus"
-    )
-    .is_none());
+    assert!(
+        parse_expert_name("model.language_model.layers.0.mlp.experts.0.gate_proj.bogus").is_none()
+    );
 
     // --- plan (sliced) + convert --------------------------------------------
     let qc_value: serde_json::Value =
@@ -123,17 +120,21 @@ fn slice_synthetic_e2e() {
     // Sliced inventory: dense = embed_tokens only; experts = expert 0's
     // codes+scales records (scale2/input_scale are header-only); mtp/ngram
     // sliced out → no tensor records, size 0.
-    assert_eq!(plan.dense_order, vec!["model.language_model.embed_tokens.weight"]);
+    assert_eq!(
+        plan.dense_order,
+        vec!["model.language_model.embed_tokens.weight"]
+    );
     assert_eq!(plan.mtp_order.len(), 0);
     assert_eq!(plan.ngram_order.len(), 0);
     assert_eq!(plan.experts_layout.len(), 1);
-    assert_eq!((plan.experts_layout[0].layer, plan.experts_layout[0].expert), (0, 0));
+    assert_eq!(
+        (plan.experts_layout[0].layer, plan.experts_layout[0].expert),
+        (0, 0)
+    );
     let expert_records: Vec<&String> = plan
         .tensors
         .keys()
-        .filter(|n| {
-            plan.tensors[*n].section == "experts"
-        })
+        .filter(|n| plan.tensors[*n].section == "experts")
         .collect();
     assert_eq!(expert_records.len(), 6); // gate/up/down × (codes, scales)
 
@@ -154,7 +155,12 @@ fn slice_synthetic_e2e() {
         .collect();
     assert_eq!(
         pack_sections,
-        [("dense", "hot"), ("experts", "warm"), ("mtp", "hot"), ("ngram", "cold")]
+        [
+            ("dense", "hot"),
+            ("experts", "warm"),
+            ("mtp", "hot"),
+            ("ngram", "cold")
+        ]
     );
 
     // Dense byte mirror: embed_tokens bytes equal the source bytes.
@@ -225,9 +231,7 @@ fn slice_synthetic_e2e() {
 
     // scale2 / input_scale are exact f32 scalars read from the source bytes.
     let src_scale2 = st
-        .tensor_bytes(
-            "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2",
-        )
+        .tensor_bytes("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2")
         .unwrap();
     assert_eq!(src_scale2.len(), 4);
     assert_eq!(gate.scale2.to_le_bytes(), src_scale2[..]);
@@ -276,8 +280,7 @@ fn plan_inventory_real() {
     };
     let _guard = REAL_PACK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let qc_value: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("hf_quant_config.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(dir.join("hf_quant_config.json")).unwrap()).unwrap();
     let qc = parse_quant_config(&qc_value).unwrap();
     let st = SafetensorsDir::open(&dir).unwrap();
     let plan = build_plan(&st, &qc, None, None).unwrap();
@@ -426,8 +429,7 @@ fn slice_real_pack_dequant() {
     };
     let _guard = REAL_PACK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let qc_value: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("hf_quant_config.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(dir.join("hf_quant_config.json")).unwrap()).unwrap();
     let qc = parse_quant_config(&qc_value).unwrap();
     let st = SafetensorsDir::open(&dir).unwrap();
     let dense_subset = vec!["model.language_model.embed_tokens.weight".to_string()];

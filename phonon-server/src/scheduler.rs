@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc};
+use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread;
 
 use phonon_engine::engine::{Engine, GenerateOpts, SoloMtpState};
@@ -157,20 +157,17 @@ fn scheduler_loop_solo(
                 let _ = req.token_tx.send(TokenEvent::Done);
             }
             Err(e) => {
-                let _ = req.token_tx.send(TokenEvent::Error(format!("generate: {e}")));
+                let _ = req
+                    .token_tx
+                    .send(TokenEvent::Error(format!("generate: {e}")));
             }
         }
     }
 }
 
 enum SlotPhase {
-    Prefilling {
-        offset: usize,
-    },
-    Decoding {
-        last_tok: u32,
-        generated: usize,
-    },
+    Prefilling { offset: usize },
+    Decoding { last_tok: u32, generated: usize },
 }
 
 struct ActiveSlot {
@@ -314,11 +311,7 @@ fn scheduler_loop_batched(
             }
             let slot_id = free_slots.pop_front().unwrap();
             engine.reset_slot(slot_id);
-            let rng_state = req
-                .gen_opts
-                .sampling
-                .map(|s| s.seed.max(1))
-                .unwrap_or(1);
+            let rng_state = req.gen_opts.sampling.map(|s| s.seed.max(1)).unwrap_or(1);
             let rp = progress.begin(req.queue_ticket, req.prompt_ids.len());
             // Create a dummy QueueTicket? No, req.queue_ticket was moved into progress.begin;
             // we can't move req after moving one field unless we store the rest or pass a dummy.
@@ -384,7 +377,13 @@ fn scheduler_loop_batched(
                         let pos_now = engine.slot_pos(slot_id);
                         if !keep_going || max_toks <= 1 || pos_now >= max_seq_len {
                             let finished = active.remove(pidx);
-                            finish_slot(&mut engine, &mut free_slots, &mut mtp_state, finished, None);
+                            finish_slot(
+                                &mut engine,
+                                &mut free_slots,
+                                &mut mtp_state,
+                                finished,
+                                None,
+                            );
                         } else {
                             active[pidx].phase = SlotPhase::Decoding {
                                 last_tok: tok_id,
@@ -430,16 +429,17 @@ fn scheduler_loop_batched(
             let idx = decoding_indices[0];
             let slot_id = active[idx].slot_id;
             let (last_tok, generated) = match active[idx].phase {
-                SlotPhase::Decoding { last_tok, generated } => (last_tok, generated),
+                SlotPhase::Decoding {
+                    last_tok,
+                    generated,
+                } => (last_tok, generated),
                 _ => unreachable!(),
             };
             let max_toks = active[idx].gen_opts.max_tokens;
             let sampling = active[idx].gen_opts.sampling;
             let remaining = max_toks.saturating_sub(generated);
 
-            let primed_for_this = mtp_state
-                .as_ref()
-                .is_some_and(|m| m.slot_id == slot_id);
+            let primed_for_this = mtp_state.as_ref().is_some_and(|m| m.slot_id == slot_id);
 
             if !primed_for_this {
                 // First solo step (fresh or resumed after batch pause): run 1 exact B=1 step and prime MTP.
@@ -455,7 +455,13 @@ fn scheduler_loop_batched(
                         let pos_now = engine.slot_pos(slot_id);
                         if !keep_going || new_gen >= max_toks || pos_now >= max_seq_len {
                             let finished = active.remove(idx);
-                            finish_slot(&mut engine, &mut free_slots, &mut mtp_state, finished, None);
+                            finish_slot(
+                                &mut engine,
+                                &mut free_slots,
+                                &mut mtp_state,
+                                finished,
+                                None,
+                            );
                         } else {
                             active[idx].phase = SlotPhase::Decoding {
                                 last_tok: tok_id,
@@ -508,7 +514,13 @@ fn scheduler_loop_batched(
                         let pos_now = engine.slot_pos(slot_id);
                         if done || pos_now >= max_seq_len {
                             let finished = active.remove(idx);
-                            finish_slot(&mut engine, &mut free_slots, &mut mtp_state, finished, None);
+                            finish_slot(
+                                &mut engine,
+                                &mut free_slots,
+                                &mut mtp_state,
+                                finished,
+                                None,
+                            );
                         } else {
                             active[idx].phase = SlotPhase::Decoding {
                                 last_tok: cur_tok,
@@ -557,7 +569,11 @@ fn scheduler_loop_batched(
                     let keep_going = active[idx].emit_token(tok_id, lp);
                     let (new_gen, max_toks, slot_id) = {
                         let s = &mut active[idx];
-                        let SlotPhase::Decoding { ref mut last_tok, ref mut generated } = s.phase else {
+                        let SlotPhase::Decoding {
+                            ref mut last_tok,
+                            ref mut generated,
+                        } = s.phase
+                        else {
                             unreachable!()
                         };
                         *last_tok = tok_id;
@@ -594,4 +610,3 @@ fn scheduler_loop_batched(
         }
     }
 }
-

@@ -4,9 +4,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use phonon_convert::quant_config::{parse_quant_config, QuantAlgo};
+use phonon_convert::quant_config::{QuantAlgo, parse_quant_config};
 use phonon_convert::safetensors::{
-    dtype_bytes, dtype_from_name, dtype_name, Dtype, SafetensorsDir,
+    Dtype, SafetensorsDir, dtype_bytes, dtype_from_name, dtype_name,
 };
 use phonon_core::PhError;
 
@@ -56,7 +56,9 @@ fn synthetic_dir_roundtrip() {
     assert!(names.contains(&&"t1".to_string()), "t1 listed");
     assert!(names.contains(&&"t2".to_string()), "t2 listed");
     assert!(
-        !names.iter().any(|n| n.contains("__metadata__") || *n == "metadata"),
+        !names
+            .iter()
+            .any(|n| n.contains("__metadata__") || *n == "metadata"),
         "__metadata__/metadata not exposed as tensors"
     );
 
@@ -164,10 +166,7 @@ fn dtype_names() {
     assert_eq!(dtype_bytes(Dtype::BF16), 2);
     assert_eq!(dtype_bytes(Dtype::F32), 4);
     assert_eq!(dtype_bytes(Dtype::I64), 8);
-    assert!(matches!(
-        dtype_from_name("F8_E4M3"),
-        Ok(Dtype::F8E4M3)
-    ));
+    assert!(matches!(dtype_from_name("F8_E4M3"), Ok(Dtype::F8E4M3)));
     assert!(matches!(
         dtype_from_name("F8E4M3"), // wrong spelling → Config
         Err(PhError::Config(_))
@@ -219,8 +218,14 @@ fn real_pack_smoke() {
     assert_eq!(experts.len(), 122_880, "expert quartets");
 
     // MTP fused expert keys (no .weight suffix, gate+up fused).
-    assert!(sd.names().any(|n| n == "mtp.layers.0.mlp.experts.down_proj"));
-    assert!(sd.names().any(|n| n == "mtp.layers.0.mlp.experts.gate_up_proj"));
+    assert!(
+        sd.names()
+            .any(|n| n == "mtp.layers.0.mlp.experts.down_proj")
+    );
+    assert!(
+        sd.names()
+            .any(|n| n == "mtp.layers.0.mlp.experts.gate_up_proj")
+    );
 
     // PLE: 128 ngram shards.
     let ngram = sd

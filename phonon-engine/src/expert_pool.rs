@@ -2,19 +2,19 @@
 //! and on-demand SSD pread reader (v0.4.0).
 
 use std::fs::File;
-use std::sync::Mutex;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
+use std::sync::Mutex;
 
 use phonon_core::header::ExpertRecord;
 use phonon_kernels::{
-    alloc_bytes, alloc_pinned_bytes, copy_h2d_async, create_stream, has_cuda, mem_get_info,
-    stream_sync, DeviceBuf, PinnedBuf,
+    DeviceBuf, PinnedBuf, alloc_bytes, alloc_pinned_bytes, copy_h2d_async, create_stream, has_cuda,
+    mem_get_info, stream_sync,
 };
 
 use crate::loader::EngineWeights;
 use crate::moe_gpu::ExpertSlotLayout;
-use crate::tiering::{ExpertTier, TierPlan, MIB};
+use crate::tiering::{ExpertTier, MIB, TierPlan};
 use crate::{EngineError, EngineResult};
 
 /// Target slab size for VRAM and pinned RAM expert pools (256 MiB = 151 Qwen4 experts).
@@ -106,9 +106,9 @@ pub fn pack_expert_into_slot(
     layout: &ExpertSlotLayout,
     dst: &mut [u8],
 ) -> EngineResult<()> {
-    let rec = weights.expert_record(layer, expert).ok_or_else(|| {
-        EngineError::Invalid(format!("missing expert record L{layer} E{expert}"))
-    })?;
+    let rec = weights
+        .expert_record(layer, expert)
+        .ok_or_else(|| EngineError::Invalid(format!("missing expert record L{layer} E{expert}")))?;
     let (gc, gs) = weights.expert_slices(&rec.gate)?;
     let (uc, us) = weights.expert_slices(&rec.up)?;
     let (dc, ds) = weights.expert_slices(&rec.down)?;
@@ -137,7 +137,13 @@ fn pack_batch_parallel(
     let threads = num_threads.clamp(1, 8).min(pairs.len());
     if threads <= 1 {
         for (i, &(l, e)) in pairs.iter().enumerate() {
-            pack_expert_into_slot(weights, l, e, layout, &mut dst[i * stride..(i + 1) * stride])?;
+            pack_expert_into_slot(
+                weights,
+                l,
+                e,
+                layout,
+                &mut dst[i * stride..(i + 1) * stride],
+            )?;
         }
         return Ok(());
     }
@@ -169,7 +175,9 @@ fn pack_batch_parallel(
         }
         for h in handles {
             results.push(h.join().unwrap_or_else(|_| {
-                Err(EngineError::Invalid("expert packing worker panicked".into()))
+                Err(EngineError::Invalid(
+                    "expert packing worker panicked".into(),
+                ))
             }));
         }
     });
@@ -184,7 +192,6 @@ fn pack_batch_parallel(
     }
     Ok(())
 }
-
 
 /// One dynamically managed VRAM expert slot inside a layer's LRU pool.
 #[derive(Debug, Clone, Copy)]
@@ -414,7 +421,9 @@ impl ExpertPool {
                                 continue;
                             }
                             Err(e) => {
-                                return Err(EngineError::Cuda(format!("alloc VRAM expert slab: {e}")));
+                                return Err(EngineError::Cuda(format!(
+                                    "alloc VRAM expert slab: {e}"
+                                )));
                             }
                         };
 
@@ -430,15 +439,13 @@ impl ExpertPool {
                                     mirror_slab.as_mut_slice(),
                                     vram_threads,
                                 )?;
-                                copy_h2d_async(
-                                    &mut slab,
-                                    0,
-                                    mirror_slab.as_slice(),
-                                    &copy_stream,
-                                )
-                                .map_err(|e| EngineError::Cuda(format!("vram slab h2d: {e}")))?;
-                                stream_sync(&copy_stream)
-                                    .map_err(|e| EngineError::Cuda(format!("vram slab mirror sync: {e}")))?;
+                                copy_h2d_async(&mut slab, 0, mirror_slab.as_slice(), &copy_stream)
+                                    .map_err(|e| {
+                                        EngineError::Cuda(format!("vram slab h2d: {e}"))
+                                    })?;
+                                stream_sync(&copy_stream).map_err(|e| {
+                                    EngineError::Cuda(format!("vram slab mirror sync: {e}"))
+                                })?;
                                 vram_mirror_slabs.push((mirror_slab, chunk.to_vec()));
                                 mirrored = true;
                             }
@@ -451,8 +458,9 @@ impl ExpertPool {
                             for sub in chunk.chunks(stage_experts) {
                                 let sub_bytes = sub.len() * stride;
                                 if in_flight {
-                                    stream_sync(&copy_stream)
-                                        .map_err(|e| EngineError::Cuda(format!("vram load sync: {e}")))?;
+                                    stream_sync(&copy_stream).map_err(|e| {
+                                        EngineError::Cuda(format!("vram load sync: {e}"))
+                                    })?;
                                 }
                                 pack_batch_parallel(
                                     weights,
@@ -473,8 +481,9 @@ impl ExpertPool {
                                 cur_stage ^= 1;
                             }
                             if in_flight {
-                                stream_sync(&copy_stream)
-                                    .map_err(|e| EngineError::Cuda(format!("vram slab final sync: {e}")))?;
+                                stream_sync(&copy_stream).map_err(|e| {
+                                    EngineError::Cuda(format!("vram slab final sync: {e}"))
+                                })?;
                             }
                         }
 
@@ -570,7 +579,9 @@ impl ExpertPool {
             }
         }
 
-        stats.n_ssd = plan.total_experts().saturating_sub(stats.n_vram + stats.n_ram);
+        stats.n_ssd = plan
+            .total_experts()
+            .saturating_sub(stats.n_vram + stats.n_ram);
 
         // Register pinned-RAM backing locations for both RAM-tier experts and mirrored VRAM experts.
         let mut ram_backing: Vec<Vec<Option<(usize, usize)>>> =
@@ -595,7 +606,12 @@ impl ExpertPool {
         let mut total_lru_slots = 0usize;
         for l in 0..plan.num_layers {
             for e in 0..plan.experts_per_layer {
-                if let ExpertLoc::Vram { slab, byte_off, ptr } = locs[l][e] {
+                if let ExpertLoc::Vram {
+                    slab,
+                    byte_off,
+                    ptr,
+                } = locs[l][e]
+                {
                     if ram_backing[l][e].is_some() {
                         lru_slots[l].push(LruSlot {
                             slab,
@@ -682,7 +698,11 @@ impl ExpertPool {
 
     /// Return up to max_count PinnedRam experts (expert_id, slab, byte_off) for layer,
     /// used for cross-layer async prefill prefetch on copy_stream.
-    pub fn ram_experts_for_layer(&self, layer: usize, max_count: usize) -> Vec<(u32, usize, usize)> {
+    pub fn ram_experts_for_layer(
+        &self,
+        layer: usize,
+        max_count: usize,
+    ) -> Vec<(u32, usize, usize)> {
         let st = self.lru.lock().unwrap();
         let mut out = Vec::with_capacity(max_count);
         for (eid, loc) in st.locs[layer].iter().enumerate() {
@@ -807,15 +827,35 @@ impl ExpertPool {
             down_scales_len,
         } = loc
         else {
-            return Err(EngineError::Invalid("read_ssd_expert_into called on non-SSD expert".into()));
+            return Err(EngineError::Invalid(
+                "read_ssd_expert_into called on non-SSD expert".into(),
+            ));
         };
         let l = &self.layout;
-        file.read_exact_at(&mut dst[l.gate_codes_off..l.gate_codes_off + gate_codes_len], gate_codes_off)?;
-        file.read_exact_at(&mut dst[l.gate_scales_off..l.gate_scales_off + gate_scales_len], gate_scales_off)?;
-        file.read_exact_at(&mut dst[l.up_codes_off..l.up_codes_off + up_codes_len], up_codes_off)?;
-        file.read_exact_at(&mut dst[l.up_scales_off..l.up_scales_off + up_scales_len], up_scales_off)?;
-        file.read_exact_at(&mut dst[l.down_codes_off..l.down_codes_off + down_codes_len], down_codes_off)?;
-        file.read_exact_at(&mut dst[l.down_scales_off..l.down_scales_off + down_scales_len], down_scales_off)?;
+        file.read_exact_at(
+            &mut dst[l.gate_codes_off..l.gate_codes_off + gate_codes_len],
+            gate_codes_off,
+        )?;
+        file.read_exact_at(
+            &mut dst[l.gate_scales_off..l.gate_scales_off + gate_scales_len],
+            gate_scales_off,
+        )?;
+        file.read_exact_at(
+            &mut dst[l.up_codes_off..l.up_codes_off + up_codes_len],
+            up_codes_off,
+        )?;
+        file.read_exact_at(
+            &mut dst[l.up_scales_off..l.up_scales_off + up_scales_len],
+            up_scales_off,
+        )?;
+        file.read_exact_at(
+            &mut dst[l.down_codes_off..l.down_codes_off + down_codes_len],
+            down_codes_off,
+        )?;
+        file.read_exact_at(
+            &mut dst[l.down_scales_off..l.down_scales_off + down_scales_len],
+            down_scales_off,
+        )?;
 
         if self.advise_dontneed_ssd {
             let min_off = gate_codes_off
@@ -863,7 +903,10 @@ mod tests {
     fn slab_math_for_qwen4_layout() {
         let layout = ExpertSlotLayout::for_dims(2048, 512);
         assert_eq!(layout.stride_bytes, 1_769_472);
-        assert_eq!(experts_per_slab(layout.stride_bytes, EXPERT_SLAB_TARGET_BYTES), 151);
+        assert_eq!(
+            experts_per_slab(layout.stride_bytes, EXPERT_SLAB_TARGET_BYTES),
+            151
+        );
         assert!(151 * layout.stride_bytes <= EXPERT_SLAB_TARGET_BYTES);
         assert!(152 * layout.stride_bytes > EXPERT_SLAB_TARGET_BYTES);
     }

@@ -7,29 +7,32 @@ use std::time::Instant;
 use phonon_codecs::bf16_to_f32;
 use phonon_kernels::DeviceBuf;
 
-use crate::expert_pool::ExpertPool;
 use crate::dense::{
-    bf16_slice_to_f32, hc_combine_cpu, hc_mix_cpu, linear_bf16_cpu, linear_bf16_gpu_dev, sigmoid,
-    silu_and_mul_cpu, ChainWorkspace, HcWorkspace, LinearWorkspace,
+    ChainWorkspace, HcWorkspace, LinearWorkspace, bf16_slice_to_f32, hc_combine_cpu, hc_mix_cpu,
+    linear_bf16_cpu, linear_bf16_gpu_dev, sigmoid, silu_and_mul_cpu,
 };
+use crate::expert_pool::ExpertPool;
 use crate::gdn::{
-    gdn_core_seq, GdnConfig, GdnGpuWorkspace, GdnState, GdnStateGpu, GdnWeights, GdnWeightsGpu,
+    GdnConfig, GdnGpuWorkspace, GdnState, GdnStateGpu, GdnWeights, GdnWeightsGpu, gdn_core_seq,
 };
 use crate::hooks::HookBus;
 use crate::kv::{KvCache, KvCacheGpu};
 use crate::loader::{EngineWeights, KvMode, PlacementOpts};
-use crate::moe::{eval_w4a4_expert, topk_softmax, ExpertProjView};
+use crate::moe::{ExpertProjView, eval_w4a4_expert, topk_softmax};
 use crate::moe_gpu::{ExpertSlotLayout, MoeWorkspace};
-use crate::mtp::{logits_to_top_p_probs, sample_from_probs, speculative_reject_step, MtpRuntime, MtpStats, MtpWeightsGpu, MTP_MAX_DRAFT};
-use crate::ple::{
-    compute_ngram_ids, ple_dilated_conv_seq, ple_gate_cpu, NgramStore, PleConvStateGpu, PleState,
-    PleWeightsGpu,
+use crate::mtp::{
+    MTP_MAX_DRAFT, MtpRuntime, MtpStats, MtpWeightsGpu, logits_to_top_p_probs, sample_from_probs,
+    speculative_reject_step,
 };
-use crate::qsa::{qsa_core_forward, QsaConfig, QsaGpuWorkspace, QsaWeightsGpu};
+use crate::ple::{
+    NgramStore, PleConvStateGpu, PleState, PleWeightsGpu, compute_ngram_ids, ple_dilated_conv_seq,
+    ple_gate_cpu,
+};
+use crate::qsa::{QsaConfig, QsaGpuWorkspace, QsaWeightsGpu, qsa_core_forward};
 use crate::registry::{LayerKind, Registry};
 use crate::tiering::{
-    check_pre_dense_vram, kv_vram_budget_bytes, plan_tiers, ExpertProfile, ModelMemDims,
-    NgramMode, SystemMemoryProbe, TierOpts, TierPlan, MIB,
+    ExpertProfile, MIB, ModelMemDims, NgramMode, SystemMemoryProbe, TierOpts, TierPlan,
+    check_pre_dense_vram, kv_vram_budget_bytes, plan_tiers,
 };
 use crate::tokenizer::Tok;
 use crate::{EngineError, EngineResult};
@@ -87,7 +90,10 @@ impl ResidencyStats {
         let rp = 100.0 * self.ram_experts as f64 / tot;
         let sp = 100.0 * self.ssd_experts as f64 / tot;
         let mtp_part = if self.mtp_active {
-            format!(", mtp={:.0} MiB VRAM", self.mtp_vram_bytes as f64 / (1024.0 * 1024.0))
+            format!(
+                ", mtp={:.0} MiB VRAM",
+                self.mtp_vram_bytes as f64 / (1024.0 * 1024.0)
+            )
         } else {
             String::new()
         };
@@ -227,7 +233,10 @@ pub struct Engine {
 
 impl Engine {
     /// Report prefill progress (tokens done) into the counter after each prefill chunk.
-    pub fn set_prefill_progress(&mut self, counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>) {
+    pub fn set_prefill_progress(
+        &mut self,
+        counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    ) {
         self.prefill_progress = counter;
     }
 
@@ -261,8 +270,16 @@ impl Engine {
         let max_running = opts.max_running;
 
         let qsa_cfg_pre = QsaConfig::qwen4_default();
-        let num_qsa_layers = reg.layers.iter().filter(|l| l.kind == LayerKind::Qsa).count();
-        let num_gdn_layers = reg.layers.iter().filter(|l| l.kind == LayerKind::Gdn).count();
+        let num_qsa_layers = reg
+            .layers
+            .iter()
+            .filter(|l| l.kind == LayerKind::Qsa)
+            .count();
+        let num_gdn_layers = reg
+            .layers
+            .iter()
+            .filter(|l| l.kind == LayerKind::Gdn)
+            .count();
         let kv_budget = kv_vram_budget_bytes(
             num_qsa_layers,
             qsa_cfg_pre.num_kv_heads,
@@ -277,21 +294,20 @@ impl Engine {
         let per_slot_state_bytes = gdn_per_slot_bytes + ple_per_slot_bytes;
         let per_slot_total_bytes = kv_budget + per_slot_state_bytes;
         let total_kv_budget = kv_budget * max_running;
-        let layout_pre = ExpertSlotLayout::for_dims(
-            reg.dims.hidden_size,
-            reg.dims.moe_intermediate_size,
-        );
+        let layout_pre =
+            ExpertSlotLayout::for_dims(reg.dims.hidden_size, reg.dims.moe_intermediate_size);
 
         // Pre-dense VRAM check: ensure dense BF16 (~4.48 GiB) + slots + reserve + 1024-expert floor fit.
         if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
             if let Ok((pre_free, pre_total)) = phonon_kernels::mem_get_info() {
                 if max_running > 1 {
-                    let effective_total = opts
-                        .tier
-                        .max_vram_mib
-                        .map(|m| m * MIB)
-                        .unwrap_or(pre_total);
-                    let ws_est_mib = if effective_total / MIB >= 14 * 1024 { 720 } else { 290 };
+                    let effective_total =
+                        opts.tier.max_vram_mib.map(|m| m * MIB).unwrap_or(pre_total);
+                    let ws_est_mib = if effective_total / MIB >= 14 * 1024 {
+                        720
+                    } else {
+                        290
+                    };
                     let base_est = (4586 + ws_est_mib + 260) * MIB;
                     let reserve = opts.tier.vram_reserve_mib * MIB;
                     let avail = if opts.tier.max_vram_mib.is_some() {
@@ -340,9 +356,13 @@ impl Engine {
             let (rec, bytes) = weights.tensor_bytes(name)?;
             let is_hc_inject = name.ends_with("block_inject_weight.weight");
             let is_hc = name.contains("hyper_connection");
-            let use_gpu_hc = (is_hc || is_hc_inject) && opts.upload_dense_to_vram && phonon_kernels::has_cuda();
+            let use_gpu_hc =
+                (is_hc || is_hc_inject) && opts.upload_dense_to_vram && phonon_kernels::has_cuda();
             let is_small_f32 = (!use_gpu_hc)
-                && (rec.shape.len() <= 1 || name.ends_with(".conv1d.weight") || is_hc || is_hc_inject);
+                && (rec.shape.len() <= 1
+                    || name.ends_with(".conv1d.weight")
+                    || is_hc
+                    || is_hc_inject);
             if is_small_f32 {
                 f32_weights.insert(name.to_string(), bf16_slice_to_f32(bytes));
             } else if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
@@ -427,7 +447,7 @@ impl Engine {
                 reg.dims.moe_intermediate_size,
                 reg.dims.num_experts_per_tok,
                 prefill_chunk,
-                16,  // slot_experts (2 slots x 16 experts = 54 MiB VRAM + 54 MiB pinned)
+                16, // slot_experts (2 slots x 16 experts = 54 MiB VRAM + 54 MiB pinned)
             )?)
         } else {
             None
@@ -471,10 +491,8 @@ impl Engine {
             None
         };
 
-        let layout = ExpertSlotLayout::for_dims(
-            reg.dims.hidden_size,
-            reg.dims.moe_intermediate_size,
-        );
+        let layout =
+            ExpertSlotLayout::for_dims(reg.dims.hidden_size, reg.dims.moe_intermediate_size);
         let ple_layer = reg
             .layers
             .iter()
@@ -495,11 +513,7 @@ impl Engine {
         if max_running > 1 && use_gpu_attn {
             let (pre_free, pre_total) = phonon_kernels::mem_get_info()
                 .map_err(|e| EngineError::Cuda(format!("cudaMemGetInfo: {e}")))?;
-            let effective_total = opts
-                .tier
-                .max_vram_mib
-                .map(|m| m * MIB)
-                .unwrap_or(pre_total);
+            let effective_total = opts.tier.max_vram_mib.map(|m| m * MIB).unwrap_or(pre_total);
             let reserve = opts.tier.vram_reserve_mib * MIB;
             let ws_mib_pre = if prefill_chunk > 1024 { 720 } else { 290 };
             let base_without_slots = dense_vram_bytes + (ws_mib_pre + 260) * MIB;
@@ -637,17 +651,11 @@ impl Engine {
             let snap_slots = draft_k + 1;
             let (pre_free, pre_total) = phonon_kernels::mem_get_info()
                 .map_err(|e| EngineError::Cuda(format!("cudaMemGetInfo: {e}")))?;
-            let effective_total = opts
-                .tier
-                .max_vram_mib
-                .map(|m| m * MIB)
-                .unwrap_or(pre_total);
+            let effective_total = opts.tier.max_vram_mib.map(|m| m * MIB).unwrap_or(pre_total);
             let reserve = opts.tier.vram_reserve_mib * MIB;
             let single_kv_est = kv_budget / 10;
-            let mtp_est = weights.mtp_section_bytes()
-                + single_kv_est
-                + snap_slots * (63 * MIB)
-                + 40 * MIB;
+            let mtp_est =
+                weights.mtp_section_bytes() + single_kv_est + snap_slots * (63 * MIB) + 40 * MIB;
             // D5: auto-disable MTP on low-VRAM cards (e.g. 12 GB) if expert cache would drop below 1024 experts (~1.8 GiB).
             let ws_mib_pre = if prefill_chunk > 1024 { 720 } else { 290 };
             let base_used_pre = dense_vram_bytes + attn_vram_bytes + (ws_mib_pre + 260) * MIB;
@@ -686,8 +694,9 @@ impl Engine {
                     mtp_gdn_snaps.reserve(reg.dims.num_layers);
                     for l in &reg.layers {
                         if l.kind == LayerKind::Gdn {
-                            let (cs, ss, bytes) =
-                                GdnStateGpu::alloc_shared_mtp_snaps(gdn_cfg, snap_slots, &ws.stream)?;
+                            let (cs, ss, bytes) = GdnStateGpu::alloc_shared_mtp_snaps(
+                                gdn_cfg, snap_slots, &ws.stream,
+                            )?;
                             mtp_snap_vram_bytes += bytes;
                             mtp_gdn_snaps.push(Some((cs, ss)));
                         } else {
@@ -726,7 +735,8 @@ impl Engine {
         };
         // Phonon's own VRAM baseline: uploaded dense + GDN/PLE GPU state (~63 MiB/slot) + workspaces + ~260 MiB CUDA ctx + optional MTP.
         let ws_mib = if prefill_chunk > 1024 { 720 } else { 290 };
-        let phonon_vram_used = dense_vram_bytes + attn_vram_bytes + mtp_total_vram_bytes + (ws_mib + 260) * MIB;
+        let phonon_vram_used =
+            dense_vram_bytes + attn_vram_bytes + mtp_total_vram_bytes + (ws_mib + 260) * MIB;
         let probe = SystemMemoryProbe::probe_linux(vram_free, vram_total, phonon_vram_used);
 
         // Allocate GPU KV caches for all slots AFTER mem_get_info() so plan_tiers reserves total_kv_budget once.
@@ -814,7 +824,10 @@ impl Engine {
         // Optional --calibrate startup pass (prefill-only on ~40 mixed tokens before allocating slabs).
         let final_profile = if initial_profile.is_some() {
             initial_profile
-        } else if engine.opts.tier.calibrate && engine.opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+        } else if engine.opts.tier.calibrate
+            && engine.opts.upload_dense_to_vram
+            && phonon_kernels::has_cuda()
+        {
             let cal_t0 = Instant::now();
             let temp_pool = ExpertPool::all_ssd(
                 &engine.weights,
@@ -837,7 +850,8 @@ impl Engine {
 
             let cal_text = "Explain how a Rust memory allocator works. fn sum(xs: &[i32]) -> i32 { xs.iter().sum() } Solve: 17 * 23 + 42 =";
             let cal_ids: Vec<u32> = if let Some(ref t) = engine.tok {
-                t.encode_ids(cal_text).unwrap_or_else(|_| vec![785, 6722, 315, 11432, 374, 30])
+                t.encode_ids(cal_text)
+                    .unwrap_or_else(|_| vec![785, 6722, 315, 11432, 374, 30])
             } else {
                 vec![785, 6722, 315, 11432, 374, 30]
             };
@@ -930,7 +944,11 @@ impl Engine {
                 ngram_mode: self.ngram_store.mode(),
                 vram_reserve_bytes: self.tier_plan.vram_reserve_bytes,
                 mtp_active: self.mtp.is_some(),
-                mtp_vram_bytes: self.mtp.as_ref().map(|m| m.total_vram_bytes + self.mtp_snap_vram_bytes).unwrap_or(0),
+                mtp_vram_bytes: self
+                    .mtp
+                    .as_ref()
+                    .map(|m| m.total_vram_bytes + self.mtp_snap_vram_bytes)
+                    .unwrap_or(0),
             }
         } else {
             ResidencyStats {
@@ -943,7 +961,11 @@ impl Engine {
                 ngram_mode: self.ngram_store.mode(),
                 vram_reserve_bytes: self.tier_plan.vram_reserve_bytes,
                 mtp_active: self.mtp.is_some(),
-                mtp_vram_bytes: self.mtp.as_ref().map(|m| m.total_vram_bytes + self.mtp_snap_vram_bytes).unwrap_or(0),
+                mtp_vram_bytes: self
+                    .mtp
+                    .as_ref()
+                    .map(|m| m.total_vram_bytes + self.mtp_snap_vram_bytes)
+                    .unwrap_or(0),
             }
         }
     }
@@ -1021,7 +1043,14 @@ impl Engine {
     }
 
     /// Run a BF16 linear projection `x [m, k] @ W[n, k]^T -> [m, n]` (VRAM if uploaded, else CPU).
-    fn linear(&self, name: &str, x: &[f32], m: usize, n: usize, k: usize) -> EngineResult<Vec<f32>> {
+    fn linear(
+        &self,
+        name: &str,
+        x: &[f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EngineResult<Vec<f32>> {
         if let Some(DenseMat::Vram(buf)) = self.vram_mats.get(name) {
             if let Some(lws) = &self.linear_ws {
                 return lws.borrow_mut().linear_bf16(x, buf, m, n, k);
@@ -1163,7 +1192,9 @@ impl Engine {
     ) -> EngineResult<(ForwardOut, Vec<Vec<Vec<u32>>>)> {
         let is_mtp_verify = matches!(out_mode, ChainOutMode::MtpVerify { .. });
         let fast_greedy = match out_mode {
-            ChainOutMode::LastToken { fast_greedy } | ChainOutMode::MtpVerify { fast_greedy } => fast_greedy,
+            ChainOutMode::LastToken { fast_greedy } | ChainOutMode::MtpVerify { fast_greedy } => {
+                fast_greedy
+            }
         };
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let t = token_ids.len();
@@ -1277,9 +1308,8 @@ impl Engine {
                 hooks.record("ple_ple_embedding", &[t, h], &ple_emb);
 
                 let ple_bytes = t * h * 4;
-                let ple_u8 = unsafe {
-                    std::slice::from_raw_parts(ple_emb.as_ptr() as *const u8, ple_bytes)
-                };
+                let ple_u8 =
+                    unsafe { std::slice::from_raw_parts(ple_emb.as_ptr() as *const u8, ple_bytes) };
                 // Safe to use pinned_io: layer 0 router sync already drained emb_dev H2D.
                 chain.pinned_io.as_mut_slice()[..ple_bytes].copy_from_slice(ple_u8);
                 phonon_kernels::copy_h2d_async(
@@ -1312,8 +1342,18 @@ impl Engine {
                 .map_err(map_err)?;
 
                 if hooks.is_enabled() {
-                    let key_h = Self::download_dev_f32_for_hook(&chain.ple_key_dev, &mut chain.pinned_io, t * hdim, &chain.stream)?;
-                    let val_h = Self::download_dev_f32_for_hook(&chain.ple_val_dev, &mut chain.pinned_io, t * h, &chain.stream)?;
+                    let key_h = Self::download_dev_f32_for_hook(
+                        &chain.ple_key_dev,
+                        &mut chain.pinned_io,
+                        t * hdim,
+                        &chain.stream,
+                    )?;
+                    let val_h = Self::download_dev_f32_for_hook(
+                        &chain.ple_val_dev,
+                        &mut chain.pinned_io,
+                        t * h,
+                        &chain.stream,
+                    )?;
                     let mut kv_cat = Vec::with_capacity(t * (hdim + h));
                     for tok in 0..t {
                         kv_cat.extend_from_slice(&key_h[tok * hdim..(tok + 1) * hdim]);
@@ -1404,8 +1444,17 @@ impl Engine {
                 }
 
                 if hooks.is_enabled() {
-                    let h_now = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
-                    let ple_h = Self::download_dev_f32_for_hook(h_now, &mut chain.pinned_io, t * hdim, &chain.stream)?;
+                    let h_now = if cur_is_a {
+                        &chain.hidden_a_dev
+                    } else {
+                        &chain.hidden_b_dev
+                    };
+                    let ple_h = Self::download_dev_f32_for_hook(
+                        h_now,
+                        &mut chain.pinned_io,
+                        t * hdim,
+                        &chain.stream,
+                    )?;
                     hooks.record("ple_ple", &[t, hdim], &ple_h);
                 }
             }
@@ -1426,169 +1475,273 @@ impl Engine {
                     phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
                     phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
                 }
-            // Attention HC mix (GPU -> block_in_dev, normed_dev)
-            {
-                let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
-                hc_ws.hc_mix_dev(
-                    h_cur,
-                    get_vram(&layer.attn_hc.hc_norm)?,
-                    get_vram(&layer.attn_hc.input_mix_weight_down)?,
-                    get_vram(&layer.attn_hc.input_mix_weight_up)?,
-                    &mut chain.normed_dev,
-                    &mut chain.block_in_dev,
-                    t,
-                    eps,
-                    &chain.stream,
-                )?;
-            }
-
-            // Attention block: GDN or QSA (all on chain.stream)
-            match layer.kind {
-                LayerKind::Gdn => {
-                    let g = layer.gdn.as_ref().unwrap();
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_qkv)?, &mut chain.attn_qkv_dev, t, 8192, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_a)?, &mut chain.attn_a_dev, t, 32, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_b)?, &mut chain.attn_b_dev, t, 32, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_z)?, &mut chain.attn_z_dev, t, 4096, h, &chain.stream).map_err(map_err)?;
-                    if is_mtp_verify {
-                        let (cs, ss) = self.mtp_gdn_snaps[li].as_mut().unwrap();
-                        gdn_ws.forward_chunk_dev_snap_ext(
-                            slot.gdn_states_gpu[li].as_ref().unwrap(),
-                            cs,
-                            ss,
-                            self.gdn_weights_gpu[li].as_ref().unwrap(),
-                            &chain.attn_qkv_dev,
-                            &chain.attn_a_dev,
-                            &chain.attn_b_dev,
-                            &chain.attn_z_dev,
-                            &mut chain.attn_core_dev,
-                            t,
-                            &chain.stream,
-                        )?;
+                // Attention HC mix (GPU -> block_in_dev, normed_dev)
+                {
+                    let h_cur = if cur_is_a {
+                        &chain.hidden_a_dev
                     } else {
-                        gdn_ws.forward_seq_dev(
-                            slot.gdn_states_gpu[li].as_mut().unwrap(),
-                            self.gdn_weights_gpu[li].as_ref().unwrap(),
+                        &chain.hidden_b_dev
+                    };
+                    hc_ws.hc_mix_dev(
+                        h_cur,
+                        get_vram(&layer.attn_hc.hc_norm)?,
+                        get_vram(&layer.attn_hc.input_mix_weight_down)?,
+                        get_vram(&layer.attn_hc.input_mix_weight_up)?,
+                        &mut chain.normed_dev,
+                        &mut chain.block_in_dev,
+                        t,
+                        eps,
+                        &chain.stream,
+                    )?;
+                }
+
+                // Attention block: GDN or QSA (all on chain.stream)
+                match layer.kind {
+                    LayerKind::Gdn => {
+                        let g = layer.gdn.as_ref().unwrap();
+                        phonon_kernels::linear_bf16_w_dev_async(
+                            &chain.block_in_dev,
+                            get_vram(&g.in_proj_qkv)?,
+                            &mut chain.attn_qkv_dev,
+                            t,
+                            8192,
+                            h,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        phonon_kernels::linear_bf16_w_dev_async(
+                            &chain.block_in_dev,
+                            get_vram(&g.in_proj_a)?,
+                            &mut chain.attn_a_dev,
+                            t,
+                            32,
+                            h,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        phonon_kernels::linear_bf16_w_dev_async(
+                            &chain.block_in_dev,
+                            get_vram(&g.in_proj_b)?,
+                            &mut chain.attn_b_dev,
+                            t,
+                            32,
+                            h,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        phonon_kernels::linear_bf16_w_dev_async(
+                            &chain.block_in_dev,
+                            get_vram(&g.in_proj_z)?,
+                            &mut chain.attn_z_dev,
+                            t,
+                            4096,
+                            h,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        if is_mtp_verify {
+                            let (cs, ss) = self.mtp_gdn_snaps[li].as_mut().unwrap();
+                            gdn_ws.forward_chunk_dev_snap_ext(
+                                slot.gdn_states_gpu[li].as_ref().unwrap(),
+                                cs,
+                                ss,
+                                self.gdn_weights_gpu[li].as_ref().unwrap(),
+                                &chain.attn_qkv_dev,
+                                &chain.attn_a_dev,
+                                &chain.attn_b_dev,
+                                &chain.attn_z_dev,
+                                &mut chain.attn_core_dev,
+                                t,
+                                &chain.stream,
+                            )?;
+                        } else {
+                            gdn_ws.forward_seq_dev(
+                                slot.gdn_states_gpu[li].as_mut().unwrap(),
+                                self.gdn_weights_gpu[li].as_ref().unwrap(),
+                                &chain.attn_qkv_dev,
+                                &chain.attn_a_dev,
+                                &chain.attn_b_dev,
+                                &chain.attn_z_dev,
+                                &mut chain.attn_core_dev,
+                                t,
+                                &chain.stream,
+                            )?;
+                        }
+                        phonon_kernels::linear_bf16_w_dev_async(
+                            &chain.attn_core_dev,
+                            get_vram(&g.out_proj)?,
+                            &mut chain.block_out_dev,
+                            t,
+                            h,
+                            4096,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                    }
+                    LayerKind::Qsa => {
+                        let q = layer.qsa.as_ref().unwrap();
+                        phonon_kernels::linear_bf16_w_dev_async(
+                            &chain.block_in_dev,
+                            get_vram(&q.q_proj)?,
+                            &mut chain.attn_qkv_dev,
+                            t,
+                            8192,
+                            h,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        phonon_kernels::linear_bf16_w_dev_async(
+                            &chain.block_in_dev,
+                            get_vram(&q.k_proj)?,
+                            &mut chain.attn_a_dev,
+                            t,
+                            512,
+                            h,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        phonon_kernels::linear_bf16_w_dev_async(
+                            &chain.block_in_dev,
+                            get_vram(&q.v_proj)?,
+                            &mut chain.attn_b_dev,
+                            t,
+                            512,
+                            h,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        qsa_ws.forward_chunk_dev(
+                            &qsa_cfg,
+                            slot.kv_caches_gpu[li].as_mut().unwrap(),
+                            self.qsa_weights_gpu[li].as_ref().unwrap(),
                             &chain.attn_qkv_dev,
                             &chain.attn_a_dev,
                             &chain.attn_b_dev,
-                            &chain.attn_z_dev,
                             &mut chain.attn_core_dev,
+                            slot.pos_cursor,
                             t,
                             &chain.stream,
                         )?;
+                        phonon_kernels::linear_bf16_w_dev_async(
+                            &chain.attn_core_dev,
+                            get_vram(&q.o_proj)?,
+                            &mut chain.block_out_dev,
+                            t,
+                            h,
+                            4096,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
                     }
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.attn_core_dev, get_vram(&g.out_proj)?, &mut chain.block_out_dev, t, h, 4096, &chain.stream).map_err(map_err)?;
                 }
-                LayerKind::Qsa => {
-                    let q = layer.qsa.as_ref().unwrap();
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&q.q_proj)?, &mut chain.attn_qkv_dev, t, 8192, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&q.k_proj)?, &mut chain.attn_a_dev, t, 512, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&q.v_proj)?, &mut chain.attn_b_dev, t, 512, h, &chain.stream).map_err(map_err)?;
-                    qsa_ws.forward_chunk_dev(
-                        &qsa_cfg,
-                        slot.kv_caches_gpu[li].as_mut().unwrap(),
-                        self.qsa_weights_gpu[li].as_ref().unwrap(),
-                        &chain.attn_qkv_dev,
-                        &chain.attn_a_dev,
-                        &chain.attn_b_dev,
-                        &mut chain.attn_core_dev,
-                        slot.pos_cursor,
+
+                // Attention HC combine (GPU, ping-pong hidden_a <-> hidden_b)
+                {
+                    let (h_cur, h_nxt) = if cur_is_a {
+                        (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
+                    } else {
+                        (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
+                    };
+                    hc_ws.hc_combine_dev(
+                        h_cur,
+                        &chain.normed_dev,
+                        &chain.block_out_dev,
+                        get_vram(layer.attn_hc.block_inject_weight.as_ref().unwrap())?,
+                        h_nxt,
                         t,
                         &chain.stream,
                     )?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.attn_core_dev, get_vram(&q.o_proj)?, &mut chain.block_out_dev, t, h, 4096, &chain.stream).map_err(map_err)?;
+                    cur_is_a = !cur_is_a;
                 }
-            }
 
-            // Attention HC combine (GPU, ping-pong hidden_a <-> hidden_b)
-            {
-                let (h_cur, h_nxt) = if cur_is_a {
-                    (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
-                } else {
-                    (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
-                };
-                hc_ws.hc_combine_dev(
-                    h_cur,
-                    &chain.normed_dev,
-                    &chain.block_out_dev,
-                    get_vram(layer.attn_hc.block_inject_weight.as_ref().unwrap())?,
-                    h_nxt,
+                if hooks.is_enabled() && layer_dump_set.contains(&li) {
+                    let h_now = if cur_is_a {
+                        &chain.hidden_a_dev
+                    } else {
+                        &chain.hidden_b_dev
+                    };
+                    let dump = Self::download_dev_f32_for_hook(
+                        h_now,
+                        &mut chain.pinned_io,
+                        t * hdim,
+                        &chain.stream,
+                    )?;
+                    hooks.record(&format!("l{li:03}_out"), &[t, hdim], &dump);
+                }
+
+                // MLP HC mix (GPU -> block_in_dev, normed_dev)
+                {
+                    let h_cur = if cur_is_a {
+                        &chain.hidden_a_dev
+                    } else {
+                        &chain.hidden_b_dev
+                    };
+                    hc_ws.hc_mix_dev(
+                        h_cur,
+                        get_vram(&layer.mlp_hc.hc_norm)?,
+                        get_vram(&layer.mlp_hc.input_mix_weight_down)?,
+                        get_vram(&layer.mlp_hc.input_mix_weight_up)?,
+                        &mut chain.normed_dev,
+                        &mut chain.block_in_dev,
+                        t,
+                        eps,
+                        &chain.stream,
+                    )?;
+                }
+
+                // Router gate + GPU topk_softmax (16x smaller D2H: [t, 8] u32 + [t, 8] f32)
+                phonon_kernels::linear_bf16_w_dev_async(
+                    &chain.block_in_dev,
+                    get_vram(&layer.moe_dense.router_gate)?,
+                    &mut chain.router_logits_dev,
                     t,
+                    num_experts,
+                    h,
                     &chain.stream,
-                )?;
-                cur_is_a = !cur_is_a;
-            }
+                )
+                .map_err(map_err)?;
 
-            if hooks.is_enabled() && layer_dump_set.contains(&li) {
-                let h_now = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
-                let dump = Self::download_dev_f32_for_hook(h_now, &mut chain.pinned_io, t * hdim, &chain.stream)?;
-                hooks.record(&format!("l{li:03}_out"), &[t, hdim], &dump);
-            }
+                if hooks.is_enabled() {
+                    let rdump = Self::download_dev_f32_for_hook(
+                        &chain.router_logits_dev,
+                        &mut chain.pinned_io,
+                        t * num_experts,
+                        &chain.stream,
+                    )?;
+                    hooks.record(&format!("router_l{li:03}"), &[t, num_experts], &rdump);
+                }
 
-            // MLP HC mix (GPU -> block_in_dev, normed_dev)
-            {
-                let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
-                hc_ws.hc_mix_dev(
-                    h_cur,
-                    get_vram(&layer.mlp_hc.hc_norm)?,
-                    get_vram(&layer.mlp_hc.input_mix_weight_down)?,
-                    get_vram(&layer.mlp_hc.input_mix_weight_up)?,
-                    &mut chain.normed_dev,
-                    &mut chain.block_in_dev,
+                phonon_kernels::router_topk_softmax_dev(
+                    &chain.router_logits_dev,
+                    &mut chain.routed_ids_dev,
+                    &mut chain.routed_weights_dev,
                     t,
-                    eps,
+                    num_experts,
+                    top_k,
+                    true,
                     &chain.stream,
-                )?;
-            }
+                )
+                .map_err(map_err)?;
 
-            // Router gate + GPU topk_softmax (16x smaller D2H: [t, 8] u32 + [t, 8] f32)
-            phonon_kernels::linear_bf16_w_dev_async(
-                &chain.block_in_dev,
-                get_vram(&layer.moe_dense.router_gate)?,
-                &mut chain.router_logits_dev,
-                t,
-                num_experts,
-                h,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-
-            if hooks.is_enabled() {
-                let rdump = Self::download_dev_f32_for_hook(&chain.router_logits_dev, &mut chain.pinned_io, t * num_experts, &chain.stream)?;
-                hooks.record(&format!("router_l{li:03}"), &[t, num_experts], &rdump);
-            }
-
-            phonon_kernels::router_topk_softmax_dev(
-                &chain.router_logits_dev,
-                &mut chain.routed_ids_dev,
-                &mut chain.routed_weights_dev,
-                t,
-                num_experts,
-                top_k,
-                true,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-
-            let rbytes = t * top_k * 4;
-            phonon_kernels::copy_d2h_async(
-                &chain.routed_ids_dev,
-                0,
-                &mut chain.pinned_router_ids.as_mut_slice()[..rbytes],
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-            phonon_kernels::copy_d2h_async(
-                &chain.routed_weights_dev,
-                0,
-                &mut chain.pinned_router_weights.as_mut_slice()[..rbytes],
-                &chain.stream,
-            )
-            .map_err(map_err)?;
+                let rbytes = t * top_k * 4;
+                phonon_kernels::copy_d2h_async(
+                    &chain.routed_ids_dev,
+                    0,
+                    &mut chain.pinned_router_ids.as_mut_slice()[..rbytes],
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::copy_d2h_async(
+                    &chain.routed_weights_dev,
+                    0,
+                    &mut chain.pinned_router_weights.as_mut_slice()[..rbytes],
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
 
                 if capturing_gdn {
-                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream).map_err(map_err)?;
+                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
+                        .map_err(map_err)?;
                     phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
                     slot.decode_gdn_pre_router[li] = Some(exec);
                 }
@@ -1597,16 +1750,26 @@ impl Engine {
             phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
 
             let routed_ids_slice = unsafe {
-                std::slice::from_raw_parts(chain.pinned_router_ids.as_ptr() as *const u32, t * top_k)
+                std::slice::from_raw_parts(
+                    chain.pinned_router_ids.as_ptr() as *const u32,
+                    t * top_k,
+                )
             };
             let routed_weights_slice = unsafe {
-                std::slice::from_raw_parts(chain.pinned_router_weights.as_ptr() as *const f32, t * top_k)
+                std::slice::from_raw_parts(
+                    chain.pinned_router_weights.as_ptr() as *const f32,
+                    t * top_k,
+                )
             };
 
             // Immediately enqueue shared-expert BF16 projections on chain.stream so they OVERLAP
             // with host ExpertPool bucketing and copy_stream RAM-expert H2D!
             if use_graphs && chain.decode_shared[li].is_some() {
-                phonon_kernels::graph_launch(chain.decode_shared[li].as_ref().unwrap(), &chain.stream).map_err(map_err)?;
+                phonon_kernels::graph_launch(
+                    chain.decode_shared[li].as_ref().unwrap(),
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
             } else {
                 if use_graphs {
                     phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
@@ -1625,16 +1788,69 @@ impl Engine {
                         &chain.stream,
                     )
                     .map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.shared_mid_dev, get_vram(&layer.moe_dense.shared_down_proj)?, &mut chain.shared_down_dev, t, h, sh_inter, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.shared_mid_dev,
+                        get_vram(&layer.moe_dense.shared_down_proj)?,
+                        &mut chain.shared_down_dev,
+                        t,
+                        h,
+                        sh_inter,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
                 } else {
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_gate_proj)?, &mut chain.shared_gate_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_up_proj)?, &mut chain.shared_up_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::silu_mul_dev(&chain.shared_gate_dev, &chain.shared_up_dev, &mut chain.shared_mid_dev, t * sh_inter, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.shared_mid_dev, get_vram(&layer.moe_dense.shared_down_proj)?, &mut chain.shared_down_dev, t, h, sh_inter, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_expert_gate)?, &mut chain.shared_sgate_dev, t, 1, h, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.block_in_dev,
+                        get_vram(&layer.moe_dense.shared_gate_proj)?,
+                        &mut chain.shared_gate_dev,
+                        t,
+                        sh_inter,
+                        h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.block_in_dev,
+                        get_vram(&layer.moe_dense.shared_up_proj)?,
+                        &mut chain.shared_up_dev,
+                        t,
+                        sh_inter,
+                        h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::silu_mul_dev(
+                        &chain.shared_gate_dev,
+                        &chain.shared_up_dev,
+                        &mut chain.shared_mid_dev,
+                        t * sh_inter,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.shared_mid_dev,
+                        get_vram(&layer.moe_dense.shared_down_proj)?,
+                        &mut chain.shared_down_dev,
+                        t,
+                        h,
+                        sh_inter,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.block_in_dev,
+                        get_vram(&layer.moe_dense.shared_expert_gate)?,
+                        &mut chain.shared_sgate_dev,
+                        t,
+                        1,
+                        h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
                 }
                 if use_graphs {
-                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream).map_err(map_err)?;
+                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
+                        .map_err(map_err)?;
                     phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
                     chain.decode_shared[li] = Some(exec);
                 }
@@ -1664,7 +1880,11 @@ impl Engine {
             )?;
 
             if use_graphs && chain.decode_post_moe[li].is_some() {
-                phonon_kernels::graph_launch(chain.decode_post_moe[li].as_ref().unwrap(), &chain.stream).map_err(map_err)?;
+                phonon_kernels::graph_launch(
+                    chain.decode_post_moe[li].as_ref().unwrap(),
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
                 cur_is_a = !cur_is_a;
             } else {
                 if use_graphs {
@@ -1692,7 +1912,8 @@ impl Engine {
                     cur_is_a = !cur_is_a;
                 }
                 if use_graphs {
-                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream).map_err(map_err)?;
+                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
+                        .map_err(map_err)?;
                     phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
                     chain.decode_post_moe[li] = Some(exec);
                 }
@@ -1702,8 +1923,15 @@ impl Engine {
         self.last_chain_cur_is_a = cur_is_a;
 
         if is_mtp_verify {
-            let mtp = self.mtp.as_mut().expect("MTP runtime must be initialized for MtpVerify");
-            let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
+            let mtp = self
+                .mtp
+                .as_mut()
+                .expect("MTP runtime must be initialized for MtpVerify");
+            let h_cur = if cur_is_a {
+                &chain.hidden_a_dev
+            } else {
+                &chain.hidden_b_dev
+            };
             phonon_kernels::copy_d2d_async(
                 &mut mtp.verify_h_dev,
                 0,
@@ -1753,37 +1981,61 @@ impl Engine {
                 let lps_bytes = t * 5 * 4;
                 let mut host_ids = vec![0u8; ids_bytes];
                 let mut host_lps = vec![0u8; lps_bytes];
-                phonon_kernels::copy_d2h_async(&mtp.verify_ids_dev, 0, &mut host_ids, &chain.stream)
-                    .map_err(map_err)?;
-                phonon_kernels::copy_d2h_async(&mtp.verify_lps_dev, 0, &mut host_lps, &chain.stream)
-                    .map_err(map_err)?;
+                phonon_kernels::copy_d2h_async(
+                    &mtp.verify_ids_dev,
+                    0,
+                    &mut host_ids,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::copy_d2h_async(
+                    &mtp.verify_lps_dev,
+                    0,
+                    &mut host_lps,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
                 phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
 
-                let ids_u32 = unsafe { std::slice::from_raw_parts(host_ids.as_ptr() as *const u32, t * 5) };
-                let lps_f32 = unsafe { std::slice::from_raw_parts(host_lps.as_ptr() as *const f32, t * 5) };
+                let ids_u32 =
+                    unsafe { std::slice::from_raw_parts(host_ids.as_ptr() as *const u32, t * 5) };
+                let lps_f32 =
+                    unsafe { std::slice::from_raw_parts(host_lps.as_ptr() as *const f32, t * 5) };
                 let mut out_rows = Vec::with_capacity(t);
                 for tok in 0..t {
                     let base = tok * 5;
-                    let top5: Vec<(u32, f32)> = (0..5).map(|i| (ids_u32[base + i], lps_f32[base + i])).collect();
+                    let top5: Vec<(u32, f32)> = (0..5)
+                        .map(|i| (ids_u32[base + i], lps_f32[base + i]))
+                        .collect();
                     out_rows.push((ids_u32[base], lps_f32[base], top5));
                 }
                 return Ok((ForwardOut::VerifyGreedy(out_rows), routed_chunk));
             } else {
                 let mut all_logits = vec![0.0f32; t * vocab_size];
                 let dst_u8 = unsafe {
-                    std::slice::from_raw_parts_mut(all_logits.as_mut_ptr() as *mut u8, t * vocab_size * 4)
+                    std::slice::from_raw_parts_mut(
+                        all_logits.as_mut_ptr() as *mut u8,
+                        t * vocab_size * 4,
+                    )
                 };
                 phonon_kernels::copy_d2h_async(&mtp.verify_logits_dev, 0, dst_u8, &chain.stream)
                     .map_err(map_err)?;
                 phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
-                let rows = all_logits.chunks_exact(vocab_size).map(|c| c.to_vec()).collect();
+                let rows = all_logits
+                    .chunks_exact(vocab_size)
+                    .map(|c| c.to_vec())
+                    .collect();
                 return Ok((ForwardOut::VerifyLogits(rows), routed_chunk));
             }
         }
 
         // 3. Final hyper_connection_mixer (last token only, zero copy via offset)
         {
-            let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
+            let h_cur = if cur_is_a {
+                &chain.hidden_a_dev
+            } else {
+                &chain.hidden_b_dev
+            };
             hc_ws.hc_mix_offset_dev(
                 h_cur,
                 (t - 1) * hdim,
@@ -1838,8 +2090,11 @@ impl Engine {
             .map_err(map_err)?;
             phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
 
-            let ids = unsafe { std::slice::from_raw_parts(chain.pinned_top5.as_ptr() as *const u32, 5) };
-            let lps = unsafe { std::slice::from_raw_parts(chain.pinned_top5.as_ptr().add(20) as *const f32, 5) };
+            let ids =
+                unsafe { std::slice::from_raw_parts(chain.pinned_top5.as_ptr() as *const u32, 5) };
+            let lps = unsafe {
+                std::slice::from_raw_parts(chain.pinned_top5.as_ptr().add(20) as *const f32, 5)
+            };
             let top5: Vec<(u32, f32)> = (0..5).map(|i| (ids[i], lps[i])).collect();
             Ok((ForwardOut::GreedyTop5(ids[0], lps[0], top5), routed_chunk))
         } else {
@@ -1859,7 +2114,13 @@ impl Engine {
         }
     }
 
-    fn commit_verify_mtp(&mut self, slot_id: usize, start_pos: usize, accepted_idx: usize, ngram_ctx: &[u32]) {
+    fn commit_verify_mtp(
+        &mut self,
+        slot_id: usize,
+        start_pos: usize,
+        accepted_idx: usize,
+        ngram_ctx: &[u32],
+    ) {
         let slot = &mut self.slots[slot_id];
         for (li, st_opt) in slot.gdn_states_gpu.iter_mut().enumerate() {
             if let (Some(st), Some((cs, ss))) = (st_opt.as_mut(), self.mtp_gdn_snaps[li].as_mut()) {
@@ -1946,81 +2207,372 @@ impl Engine {
 
         let mut cur_is_a = match hidden_src {
             MtpHiddenSrc::ChainA => {
-                phonon_kernels::gemma_rmsnorm_dev(&chain.hidden_a_dev, &mw.pre_fc_norm_hidden_w, &mut chain.normed_dev, t, hdim, eps, &chain.stream).map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(&chain.normed_dev, &mw.fc_hidden, &mut chain.hidden_b_dev, t * hc, h, h, &chain.stream).map_err(map_err)?;
+                phonon_kernels::gemma_rmsnorm_dev(
+                    &chain.hidden_a_dev,
+                    &mw.pre_fc_norm_hidden_w,
+                    &mut chain.normed_dev,
+                    t,
+                    hdim,
+                    eps,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(
+                    &chain.normed_dev,
+                    &mw.fc_hidden,
+                    &mut chain.hidden_b_dev,
+                    t * hc,
+                    h,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
                 false
             }
             MtpHiddenSrc::ChainB => {
-                phonon_kernels::gemma_rmsnorm_dev(&chain.hidden_b_dev, &mw.pre_fc_norm_hidden_w, &mut chain.normed_dev, t, hdim, eps, &chain.stream).map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(&chain.normed_dev, &mw.fc_hidden, &mut chain.hidden_a_dev, t * hc, h, h, &chain.stream).map_err(map_err)?;
+                phonon_kernels::gemma_rmsnorm_dev(
+                    &chain.hidden_b_dev,
+                    &mw.pre_fc_norm_hidden_w,
+                    &mut chain.normed_dev,
+                    t,
+                    hdim,
+                    eps,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(
+                    &chain.normed_dev,
+                    &mw.fc_hidden,
+                    &mut chain.hidden_a_dev,
+                    t * hc,
+                    h,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
                 true
             }
             MtpHiddenSrc::VerifyH => {
-                phonon_kernels::gemma_rmsnorm_dev(&mtp.verify_h_dev, &mw.pre_fc_norm_hidden_w, &mut chain.normed_dev, t, hdim, eps, &chain.stream).map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(&chain.normed_dev, &mw.fc_hidden, &mut chain.hidden_a_dev, t * hc, h, h, &chain.stream).map_err(map_err)?;
+                phonon_kernels::gemma_rmsnorm_dev(
+                    &mtp.verify_h_dev,
+                    &mw.pre_fc_norm_hidden_w,
+                    &mut chain.normed_dev,
+                    t,
+                    hdim,
+                    eps,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(
+                    &chain.normed_dev,
+                    &mw.fc_hidden,
+                    &mut chain.hidden_a_dev,
+                    t * hc,
+                    h,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
                 true
             }
             MtpHiddenSrc::ChainH => {
-                phonon_kernels::gemma_rmsnorm_dev(&mtp.chain_h_dev, &mw.pre_fc_norm_hidden_w, &mut chain.normed_dev, t, hdim, eps, &chain.stream).map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(&chain.normed_dev, &mw.fc_hidden, &mut chain.hidden_a_dev, t * hc, h, h, &chain.stream).map_err(map_err)?;
+                phonon_kernels::gemma_rmsnorm_dev(
+                    &mtp.chain_h_dev,
+                    &mw.pre_fc_norm_hidden_w,
+                    &mut chain.normed_dev,
+                    t,
+                    hdim,
+                    eps,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(
+                    &chain.normed_dev,
+                    &mw.fc_hidden,
+                    &mut chain.hidden_a_dev,
+                    t * hc,
+                    h,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
                 true
             }
         };
 
         {
-            let h_cur = if cur_is_a { &mut chain.hidden_a_dev } else { &mut chain.hidden_b_dev };
+            let h_cur = if cur_is_a {
+                &mut chain.hidden_a_dev
+            } else {
+                &mut chain.hidden_b_dev
+            };
             phonon_kernels::hc_add_broadcast_dev(h_cur, &mtp.emb_proj_dev, t, hc, h, &chain.stream)
                 .map_err(map_err)?;
         }
 
         {
-            let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
-            hc_ws.hc_mix_dev(h_cur, &mw.attn_hc_norm, &mw.attn_hc_down, &mw.attn_hc_up, &mut chain.normed_dev, &mut chain.block_in_dev, t, eps, &chain.stream)?;
+            let h_cur = if cur_is_a {
+                &chain.hidden_a_dev
+            } else {
+                &chain.hidden_b_dev
+            };
+            hc_ws.hc_mix_dev(
+                h_cur,
+                &mw.attn_hc_norm,
+                &mw.attn_hc_down,
+                &mw.attn_hc_up,
+                &mut chain.normed_dev,
+                &mut chain.block_in_dev,
+                t,
+                eps,
+                &chain.stream,
+            )?;
         }
 
-        phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, &mw.q_proj, &mut chain.attn_qkv_dev, t, 8192, h, &chain.stream).map_err(map_err)?;
-        phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, &mw.k_proj, &mut chain.attn_a_dev, t, 512, h, &chain.stream).map_err(map_err)?;
-        phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, &mw.v_proj, &mut chain.attn_b_dev, t, 512, h, &chain.stream).map_err(map_err)?;
-        qsa_ws.forward_chunk_dev(&qsa_cfg, &mut mtp.kv, &mw.qsa_norms, &chain.attn_qkv_dev, &chain.attn_a_dev, &chain.attn_b_dev, &mut chain.attn_core_dev, start_pos, t, &chain.stream)?;
-        phonon_kernels::linear_bf16_w_dev_async(&chain.attn_core_dev, &mw.o_proj, &mut chain.block_out_dev, t, h, 4096, &chain.stream).map_err(map_err)?;
+        phonon_kernels::linear_bf16_w_dev_async(
+            &chain.block_in_dev,
+            &mw.q_proj,
+            &mut chain.attn_qkv_dev,
+            t,
+            8192,
+            h,
+            &chain.stream,
+        )
+        .map_err(map_err)?;
+        phonon_kernels::linear_bf16_w_dev_async(
+            &chain.block_in_dev,
+            &mw.k_proj,
+            &mut chain.attn_a_dev,
+            t,
+            512,
+            h,
+            &chain.stream,
+        )
+        .map_err(map_err)?;
+        phonon_kernels::linear_bf16_w_dev_async(
+            &chain.block_in_dev,
+            &mw.v_proj,
+            &mut chain.attn_b_dev,
+            t,
+            512,
+            h,
+            &chain.stream,
+        )
+        .map_err(map_err)?;
+        qsa_ws.forward_chunk_dev(
+            &qsa_cfg,
+            &mut mtp.kv,
+            &mw.qsa_norms,
+            &chain.attn_qkv_dev,
+            &chain.attn_a_dev,
+            &chain.attn_b_dev,
+            &mut chain.attn_core_dev,
+            start_pos,
+            t,
+            &chain.stream,
+        )?;
+        phonon_kernels::linear_bf16_w_dev_async(
+            &chain.attn_core_dev,
+            &mw.o_proj,
+            &mut chain.block_out_dev,
+            t,
+            h,
+            4096,
+            &chain.stream,
+        )
+        .map_err(map_err)?;
 
         {
-            let (h_cur, h_nxt) = if cur_is_a { (&chain.hidden_a_dev, &mut chain.hidden_b_dev) } else { (&chain.hidden_b_dev, &mut chain.hidden_a_dev) };
-            hc_ws.hc_combine_dev(h_cur, &chain.normed_dev, &chain.block_out_dev, &mw.attn_hc_inject, h_nxt, t, &chain.stream)?;
+            let (h_cur, h_nxt) = if cur_is_a {
+                (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
+            } else {
+                (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
+            };
+            hc_ws.hc_combine_dev(
+                h_cur,
+                &chain.normed_dev,
+                &chain.block_out_dev,
+                &mw.attn_hc_inject,
+                h_nxt,
+                t,
+                &chain.stream,
+            )?;
             cur_is_a = !cur_is_a;
         }
 
         {
-            let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
-            hc_ws.hc_mix_dev(h_cur, &mw.mlp_hc_norm, &mw.mlp_hc_down, &mw.mlp_hc_up, &mut chain.normed_dev, &mut chain.block_in_dev, t, eps, &chain.stream)?;
+            let h_cur = if cur_is_a {
+                &chain.hidden_a_dev
+            } else {
+                &chain.hidden_b_dev
+            };
+            hc_ws.hc_mix_dev(
+                h_cur,
+                &mw.mlp_hc_norm,
+                &mw.mlp_hc_down,
+                &mw.mlp_hc_up,
+                &mut chain.normed_dev,
+                &mut chain.block_in_dev,
+                t,
+                eps,
+                &chain.stream,
+            )?;
         }
 
-        phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, &mw.router_gate, &mut chain.router_logits_dev, t, num_experts, h, &chain.stream).map_err(map_err)?;
-        phonon_kernels::router_topk_softmax_dev(&chain.router_logits_dev, &mut chain.routed_ids_dev, &mut chain.routed_weights_dev, t, num_experts, top_k, true, &chain.stream).map_err(map_err)?;
+        phonon_kernels::linear_bf16_w_dev_async(
+            &chain.block_in_dev,
+            &mw.router_gate,
+            &mut chain.router_logits_dev,
+            t,
+            num_experts,
+            h,
+            &chain.stream,
+        )
+        .map_err(map_err)?;
+        phonon_kernels::router_topk_softmax_dev(
+            &chain.router_logits_dev,
+            &mut chain.routed_ids_dev,
+            &mut chain.routed_weights_dev,
+            t,
+            num_experts,
+            top_k,
+            true,
+            &chain.stream,
+        )
+        .map_err(map_err)?;
         let r_bytes = t * top_k * 4;
-        phonon_kernels::copy_d2h_async(&chain.routed_ids_dev, 0, &mut chain.pinned_router_ids.as_mut_slice()[..r_bytes], &chain.stream).map_err(map_err)?;
-        phonon_kernels::copy_d2h_async(&chain.routed_weights_dev, 0, &mut chain.pinned_router_weights.as_mut_slice()[..r_bytes], &chain.stream).map_err(map_err)?;
+        phonon_kernels::copy_d2h_async(
+            &chain.routed_ids_dev,
+            0,
+            &mut chain.pinned_router_ids.as_mut_slice()[..r_bytes],
+            &chain.stream,
+        )
+        .map_err(map_err)?;
+        phonon_kernels::copy_d2h_async(
+            &chain.routed_weights_dev,
+            0,
+            &mut chain.pinned_router_weights.as_mut_slice()[..r_bytes],
+            &chain.stream,
+        )
+        .map_err(map_err)?;
         phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
 
-        let routed_ids_slice = unsafe { std::slice::from_raw_parts(chain.pinned_router_ids.as_ptr() as *const u32, t * top_k) };
-        let routed_weights_slice = unsafe { std::slice::from_raw_parts(chain.pinned_router_weights.as_ptr() as *const f32, t * top_k) };
+        let routed_ids_slice = unsafe {
+            std::slice::from_raw_parts(chain.pinned_router_ids.as_ptr() as *const u32, t * top_k)
+        };
+        let routed_weights_slice = unsafe {
+            std::slice::from_raw_parts(
+                chain.pinned_router_weights.as_ptr() as *const f32,
+                t * top_k,
+            )
+        };
 
         if t <= 16 && (h & 7) == 0 {
-            phonon_kernels::shared_expert_gate_up_silu_sgate_dev(&chain.block_in_dev, &mw.shared_gate, &mw.shared_up, &mw.shared_expert_gate, &mut chain.shared_mid_dev, &mut chain.shared_sgate_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
-            phonon_kernels::linear_bf16_w_dev_async(&chain.shared_mid_dev, &mw.shared_down, &mut chain.shared_down_dev, t, h, sh_inter, &chain.stream).map_err(map_err)?;
+            phonon_kernels::shared_expert_gate_up_silu_sgate_dev(
+                &chain.block_in_dev,
+                &mw.shared_gate,
+                &mw.shared_up,
+                &mw.shared_expert_gate,
+                &mut chain.shared_mid_dev,
+                &mut chain.shared_sgate_dev,
+                t,
+                sh_inter,
+                h,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::linear_bf16_w_dev_async(
+                &chain.shared_mid_dev,
+                &mw.shared_down,
+                &mut chain.shared_down_dev,
+                t,
+                h,
+                sh_inter,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
         } else {
-            phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, &mw.shared_gate, &mut chain.shared_gate_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
-            phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, &mw.shared_up, &mut chain.shared_up_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
-            phonon_kernels::silu_mul_dev(&chain.shared_gate_dev, &chain.shared_up_dev, &mut chain.shared_mid_dev, t * sh_inter, &chain.stream).map_err(map_err)?;
-            phonon_kernels::linear_bf16_w_dev_async(&chain.shared_mid_dev, &mw.shared_down, &mut chain.shared_down_dev, t, h, sh_inter, &chain.stream).map_err(map_err)?;
-            phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, &mw.shared_expert_gate, &mut chain.shared_sgate_dev, t, 1, h, &chain.stream).map_err(map_err)?;
+            phonon_kernels::linear_bf16_w_dev_async(
+                &chain.block_in_dev,
+                &mw.shared_gate,
+                &mut chain.shared_gate_dev,
+                t,
+                sh_inter,
+                h,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::linear_bf16_w_dev_async(
+                &chain.block_in_dev,
+                &mw.shared_up,
+                &mut chain.shared_up_dev,
+                t,
+                sh_inter,
+                h,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::silu_mul_dev(
+                &chain.shared_gate_dev,
+                &chain.shared_up_dev,
+                &mut chain.shared_mid_dev,
+                t * sh_inter,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::linear_bf16_w_dev_async(
+                &chain.shared_mid_dev,
+                &mw.shared_down,
+                &mut chain.shared_down_dev,
+                t,
+                h,
+                sh_inter,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::linear_bf16_w_dev_async(
+                &chain.block_in_dev,
+                &mw.shared_expert_gate,
+                &mut chain.shared_sgate_dev,
+                t,
+                1,
+                h,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
         }
 
-        moe_ws.forward_vram_experts_dev(&mw.experts_vram, &mw.gate_up_scale2, &mw.down_scale2, &mw.gate_up_in_scale, &mw.down_in_scale, &chain.block_in_dev, routed_ids_slice, routed_weights_slice, &mut chain.block_out_dev, t, &chain.stream)?;
+        moe_ws.forward_vram_experts_dev(
+            &mw.experts_vram,
+            &mw.gate_up_scale2,
+            &mw.down_scale2,
+            &mw.gate_up_in_scale,
+            &mw.down_in_scale,
+            &chain.block_in_dev,
+            routed_ids_slice,
+            routed_weights_slice,
+            &mut chain.block_out_dev,
+            t,
+            &chain.stream,
+        )?;
 
         {
-            let (h_cur, h_nxt) = if cur_is_a { (&chain.hidden_a_dev, &mut chain.hidden_b_dev) } else { (&chain.hidden_b_dev, &mut chain.hidden_a_dev) };
-            hc_ws.shared_add_hc_combine_dev(h_cur, &chain.normed_dev, &mut chain.block_out_dev, &chain.shared_down_dev, &chain.shared_sgate_dev, &mw.mlp_hc_inject, h_nxt, t, &chain.stream)?;
+            let (h_cur, h_nxt) = if cur_is_a {
+                (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
+            } else {
+                (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
+            };
+            hc_ws.shared_add_hc_combine_dev(
+                h_cur,
+                &chain.normed_dev,
+                &mut chain.block_out_dev,
+                &chain.shared_down_dev,
+                &chain.shared_sgate_dev,
+                &mw.mlp_hc_inject,
+                h_nxt,
+                t,
+                &chain.stream,
+            )?;
             cur_is_a = !cur_is_a;
         }
 
@@ -2028,24 +2580,84 @@ impl Engine {
             return Ok(MtpDraftOut::None);
         }
 
-        let h_final = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
-        phonon_kernels::copy_d2d_async(&mut mtp.chain_h_dev, 0, h_final, (t - 1) * hdim * 4, hdim * 4, &chain.stream).map_err(map_err)?;
+        let h_final = if cur_is_a {
+            &chain.hidden_a_dev
+        } else {
+            &chain.hidden_b_dev
+        };
+        phonon_kernels::copy_d2d_async(
+            &mut mtp.chain_h_dev,
+            0,
+            h_final,
+            (t - 1) * hdim * 4,
+            hdim * 4,
+            &chain.stream,
+        )
+        .map_err(map_err)?;
 
-        hc_ws.hc_mix_offset_dev(h_final, (t - 1) * hdim, &mw.final_hc_norm, &mw.final_hc_down, &mw.final_hc_up, &mut chain.normed_dev, &mut chain.block_in_dev, 1, eps, &chain.stream)?;
-        phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, lm_head_buf, &mut chain.logits_dev, 1, vocab_size, h, &chain.stream).map_err(map_err)?;
+        hc_ws.hc_mix_offset_dev(
+            h_final,
+            (t - 1) * hdim,
+            &mw.final_hc_norm,
+            &mw.final_hc_down,
+            &mw.final_hc_up,
+            &mut chain.normed_dev,
+            &mut chain.block_in_dev,
+            1,
+            eps,
+            &chain.stream,
+        )?;
+        phonon_kernels::linear_bf16_w_dev_async(
+            &chain.block_in_dev,
+            lm_head_buf,
+            &mut chain.logits_dev,
+            1,
+            vocab_size,
+            h,
+            &chain.stream,
+        )
+        .map_err(map_err)?;
 
         if fast_greedy {
-            phonon_kernels::argmax_top5_dev(&chain.logits_dev, &mut chain.argmax_scratch_dev, &mut chain.argmax_ids_dev, &mut chain.argmax_lps_dev, vocab_size, &chain.stream).map_err(map_err)?;
-            phonon_kernels::copy_d2h_async(&chain.argmax_ids_dev, 0, &mut chain.pinned_top5.as_mut_slice()[0..20], &chain.stream).map_err(map_err)?;
-            phonon_kernels::copy_d2h_async(&chain.argmax_lps_dev, 0, &mut chain.pinned_top5.as_mut_slice()[20..40], &chain.stream).map_err(map_err)?;
+            phonon_kernels::argmax_top5_dev(
+                &chain.logits_dev,
+                &mut chain.argmax_scratch_dev,
+                &mut chain.argmax_ids_dev,
+                &mut chain.argmax_lps_dev,
+                vocab_size,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(
+                &chain.argmax_ids_dev,
+                0,
+                &mut chain.pinned_top5.as_mut_slice()[0..20],
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(
+                &chain.argmax_lps_dev,
+                0,
+                &mut chain.pinned_top5.as_mut_slice()[20..40],
+                &chain.stream,
+            )
+            .map_err(map_err)?;
             phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
             let id = unsafe { *(chain.pinned_top5.as_ptr() as *const u32) };
             Ok(MtpDraftOut::Greedy(id))
         } else {
             let lbytes = vocab_size * 4;
-            phonon_kernels::copy_d2h_async(&chain.logits_dev, 0, &mut chain.pinned_io.as_mut_slice()[..lbytes], &chain.stream).map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(
+                &chain.logits_dev,
+                0,
+                &mut chain.pinned_io.as_mut_slice()[..lbytes],
+                &chain.stream,
+            )
+            .map_err(map_err)?;
             phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
-            let lslice = unsafe { std::slice::from_raw_parts(chain.pinned_io.as_ptr() as *const f32, vocab_size) };
+            let lslice = unsafe {
+                std::slice::from_raw_parts(chain.pinned_io.as_ptr() as *const f32, vocab_size)
+            };
             Ok(MtpDraftOut::Logits(lslice.to_vec()))
         }
     }
@@ -2056,7 +2668,8 @@ impl Engine {
         hooks: &mut HookBus,
         record_routed: bool,
     ) -> EngineResult<(Vec<f32>, Vec<Vec<Vec<u32>>>)> {
-        if std::env::var("PHONON_NO_CHAIN").is_err() && self.chain_ws.is_some()
+        if std::env::var("PHONON_NO_CHAIN").is_err()
+            && self.chain_ws.is_some()
             && self.expert_pool.is_some()
             && self.slots[0].ple_state_gpu.is_some()
             && self.ple_weights_gpu.is_some()
@@ -2065,10 +2678,13 @@ impl Engine {
             && self.moe_ws.is_some()
             && self.hc_ws.is_some()
         {
-            let (out, rc) = self.forward_chunk_chained(0, token_ids, hooks, record_routed, false)?;
+            let (out, rc) =
+                self.forward_chunk_chained(0, token_ids, hooks, record_routed, false)?;
             let logits = match out {
                 ForwardOut::Logits(v) => v,
-                ForwardOut::GreedyTop5(..) | ForwardOut::VerifyGreedy(..) | ForwardOut::VerifyLogits(..) => unreachable!(),
+                ForwardOut::GreedyTop5(..)
+                | ForwardOut::VerifyGreedy(..)
+                | ForwardOut::VerifyLogits(..) => unreachable!(),
             };
             return Ok((logits, rc));
         }
@@ -2332,12 +2948,12 @@ impl Engine {
                     for slot in 0..top_k {
                         let eid = routed_ids_flat[tok * top_k + slot];
                         let ew = routed_weights_flat[tok * top_k + slot];
-                        let erec = self
-                            .weights
-                            .expert_record(li, eid as usize)
-                            .ok_or_else(|| {
-                                EngineError::Invalid(format!("missing expert ({li}, {eid})"))
-                            })?;
+                        let erec =
+                            self.weights
+                                .expert_record(li, eid as usize)
+                                .ok_or_else(|| {
+                                    EngineError::Invalid(format!("missing expert ({li}, {eid})"))
+                                })?;
                         let (gc, gs) = self.weights.expert_slices(&erec.gate)?;
                         let (uc, us) = self.weights.expert_slices(&erec.up)?;
                         let (dc, ds) = self.weights.expert_slices(&erec.down)?;
@@ -2455,14 +3071,17 @@ impl Engine {
         let mut top5 = Vec::with_capacity(gen_opts.max_tokens);
         let mut routed_experts = Vec::new();
 
-        let use_fast_greedy = std::env::var("PHONON_NO_CHAIN").is_err() && self.chain_ws.is_some()
+        let use_fast_greedy = std::env::var("PHONON_NO_CHAIN").is_err()
+            && self.chain_ws.is_some()
             && self.expert_pool.is_some()
-            && self.slots[0].ple_state_gpu.is_some() && self.ple_weights_gpu.is_some()
+            && self.slots[0].ple_state_gpu.is_some()
+            && self.ple_weights_gpu.is_some()
             && self.gdn_ws.is_some()
             && self.qsa_ws.is_some()
             && self.moe_ws.is_some()
             && self.hc_ws.is_some()
-            && !hooks.is_enabled() && std::env::var("PHONON_NO_FAST_GREEDY").is_err()
+            && !hooks.is_enabled()
+            && std::env::var("PHONON_NO_FAST_GREEDY").is_err()
             && gen_opts.sampling.is_none();
 
         let use_mtp_spec = self.mtp.is_some()
@@ -2472,7 +3091,8 @@ impl Engine {
             && std::env::var("PHONON_NO_CHAIN").is_err()
             && self.chain_ws.is_some()
             && self.expert_pool.is_some()
-            && self.slots[0].ple_state_gpu.is_some() && self.ple_weights_gpu.is_some()
+            && self.slots[0].ple_state_gpu.is_some()
+            && self.ple_weights_gpu.is_some()
             && self.gdn_ws.is_some()
             && self.qsa_ws.is_some()
             && self.moe_ws.is_some()
@@ -2535,7 +3155,8 @@ impl Engine {
                 ForwardOut::VerifyGreedy(..) | ForwardOut::VerifyLogits(..) => unreachable!(),
                 ForwardOut::Logits(logits) => {
                     if let Some(s) = gen_opts.sampling {
-                        let (sid, slp) = sample_top_p(logits, s.temperature, s.top_p, &mut rng_state);
+                        let (sid, slp) =
+                            sample_top_p(logits, s.temperature, s.top_p, &mut rng_state);
                         let (_, _, gt5) = sample_greedy_top5(logits);
                         (sid, slp, gt5)
                     } else {
@@ -2634,31 +3255,46 @@ impl Engine {
                 }
             }
             let is_last = ci + 1 == chunks.len();
-            let (out, _) = self.forward_chunk_chained(0, chunk, hooks, false, is_last && is_greedy)?;
-            let hidden_src = if self.last_chain_cur_is_a { MtpHiddenSrc::ChainA } else { MtpHiddenSrc::ChainB };
+            let (out, _) =
+                self.forward_chunk_chained(0, chunk, hooks, false, is_last && is_greedy)?;
+            let hidden_src = if self.last_chain_cur_is_a {
+                MtpHiddenSrc::ChainA
+            } else {
+                MtpHiddenSrc::ChainB
+            };
 
             if is_last {
                 match out {
                     ForwardOut::GreedyTop5(id, lp, gt5) => {
-                        first_tok = id; first_lp = lp; first_t5 = gt5;
+                        first_tok = id;
+                        first_lp = lp;
+                        first_t5 = gt5;
                     }
                     ForwardOut::Logits(logits) => {
                         if let Some(samp) = gen_opts.sampling {
-                            let (sid, slp) = sample_top_p(&logits, samp.temperature, samp.top_p, &mut rng_state);
+                            let (sid, slp) =
+                                sample_top_p(&logits, samp.temperature, samp.top_p, &mut rng_state);
                             let (_, _, gt5) = sample_greedy_top5(&logits);
-                            first_tok = sid; first_lp = slp; first_t5 = gt5;
+                            first_tok = sid;
+                            first_lp = slp;
+                            first_t5 = gt5;
                         } else {
                             let (id, lp, gt5) = sample_greedy_top5(&logits);
-                            first_tok = id; first_lp = lp; first_t5 = gt5;
+                            first_tok = id;
+                            first_lp = lp;
+                            first_t5 = gt5;
                         }
                     }
                     _ => unreachable!(),
                 }
                 let mut shifted = Vec::with_capacity(chunk.len());
-                if chunk.len() > 1 { shifted.extend_from_slice(&chunk[1..]); }
+                if chunk.len() > 1 {
+                    shifted.extend_from_slice(&chunk[1..]);
+                }
                 shifted.push(first_tok);
                 let td = Instant::now();
-                let dout = self.forward_mtp_dev(&shifted, hidden_src, chunk_start, true, is_greedy)?;
+                let dout =
+                    self.forward_mtp_dev(&shifted, hidden_src, chunk_start, true, is_greedy)?;
                 stats.draft_ms += td.elapsed().as_secs_f64() * 1000.0;
                 match dout {
                     MtpDraftOut::Greedy(did) => cur_draft_tok = did,
@@ -2673,7 +3309,9 @@ impl Engine {
             } else {
                 let next_first = chunks[ci + 1][0];
                 let mut shifted = Vec::with_capacity(chunk.len());
-                if chunk.len() > 1 { shifted.extend_from_slice(&chunk[1..]); }
+                if chunk.len() > 1 {
+                    shifted.extend_from_slice(&chunk[1..]);
+                }
                 shifted.push(next_first);
                 let td = Instant::now();
                 self.forward_mtp_dev(&shifted, hidden_src, chunk_start, false, is_greedy)?;
@@ -2690,8 +3328,13 @@ impl Engine {
             || (gen_opts.stop_on_eos && first_tok == self.reg.dims.eos_token_id)
         {
             return Ok(Generation {
-                token_ids, logprobs, top5, routed_experts: Vec::new(),
-                prefill_ms, decode_ms: 0.0, mtp_stats: Some(stats),
+                token_ids,
+                logprobs,
+                top5,
+                routed_experts: Vec::new(),
+                prefill_ms,
+                decode_ms: 0.0,
+                mtp_stats: Some(stats),
             });
         }
 
@@ -2700,25 +3343,35 @@ impl Engine {
         let t_dec = Instant::now();
 
         while token_ids.len() < gen_opts.max_tokens {
-            if self.slots[0].pos_cursor >= self.opts.max_seq_len { break; }
+            if self.slots[0].pos_cursor >= self.opts.max_seq_len {
+                break;
+            }
             let remaining = gen_opts.max_tokens - token_ids.len();
             let seq_room = self.opts.max_seq_len - self.slots[0].pos_cursor;
-            let k = draft_k_cfg.min(remaining.saturating_sub(1)).min(seq_room.saturating_sub(1));
+            let k = draft_k_cfg
+                .min(remaining.saturating_sub(1))
+                .min(seq_room.saturating_sub(1));
 
             if k == 0 {
-                let (out, _) = self.forward_chunk_chained(0, &[last_emitted], hooks, false, is_greedy)?;
+                let (out, _) =
+                    self.forward_chunk_chained(0, &[last_emitted], hooks, false, is_greedy)?;
                 let (nid, nlp, nt5) = match out {
                     ForwardOut::GreedyTop5(id, lp, gt5) => (id, lp, gt5),
                     ForwardOut::Logits(logits) => {
                         if let Some(samp) = gen_opts.sampling {
-                            let (sid, slp) = sample_top_p(&logits, samp.temperature, samp.top_p, &mut rng_state);
+                            let (sid, slp) =
+                                sample_top_p(&logits, samp.temperature, samp.top_p, &mut rng_state);
                             let (_, _, gt5) = sample_greedy_top5(&logits);
                             (sid, slp, gt5)
-                        } else { sample_greedy_top5(&logits) }
+                        } else {
+                            sample_greedy_top5(&logits)
+                        }
                     }
                     _ => unreachable!(),
                 };
-                token_ids.push(nid); logprobs.push(nlp); top5.push(nt5);
+                token_ids.push(nid);
+                logprobs.push(nlp);
+                top5.push(nt5);
                 let _ = on_token(nid, nlp);
                 break;
             }
@@ -2726,20 +3379,29 @@ impl Engine {
             let mut drafts: Vec<u32> = Vec::with_capacity(k);
             let mut draft_qs: Vec<Vec<f32>> = Vec::with_capacity(if is_greedy { 0 } else { k });
             drafts.push(cur_draft_tok);
-            if !is_greedy { draft_qs.push(std::mem::take(&mut cur_draft_q)); }
+            if !is_greedy {
+                draft_qs.push(std::mem::take(&mut cur_draft_q));
+            }
             let verify_start_pos = self.slots[0].pos_cursor;
             if k > 1 {
                 let td = Instant::now();
                 for j in 1..k {
                     let prev_d = drafts[j - 1];
-                    let dout = self.forward_mtp_dev(&[prev_d], MtpHiddenSrc::ChainH, verify_start_pos + j - 1, true, is_greedy)?;
+                    let dout = self.forward_mtp_dev(
+                        &[prev_d],
+                        MtpHiddenSrc::ChainH,
+                        verify_start_pos + j - 1,
+                        true,
+                        is_greedy,
+                    )?;
                     match dout {
                         MtpDraftOut::Greedy(did) => drafts.push(did),
                         MtpDraftOut::Logits(dlogits) => {
                             let samp = gen_opts.sampling.unwrap();
                             let q = logits_to_top_p_probs(&dlogits, samp.temperature, samp.top_p);
                             let (did, _) = sample_from_probs(&q, &mut rng_state);
-                            drafts.push(did); draft_qs.push(q);
+                            drafts.push(did);
+                            draft_qs.push(q);
                         }
                         MtpDraftOut::None => unreachable!(),
                     }
@@ -2764,7 +3426,15 @@ impl Engine {
             }
 
             let tv = Instant::now();
-            let (vout, _) = self.forward_chunk_chained_ex(0, &verify_toks, hooks, false, ChainOutMode::MtpVerify { fast_greedy: is_greedy })?;
+            let (vout, _) = self.forward_chunk_chained_ex(
+                0,
+                &verify_toks,
+                hooks,
+                false,
+                ChainOutMode::MtpVerify {
+                    fast_greedy: is_greedy,
+                },
+            )?;
             stats.verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
 
             let mut accepted = 0usize;
@@ -2774,7 +3444,11 @@ impl Engine {
                     for j in 0..k {
                         let (tid, tlp, ref tt5) = rows[j];
                         emitted_step.push((tid, tlp, tt5.clone()));
-                        if tid == drafts[j] { accepted += 1; } else { break; }
+                        if tid == drafts[j] {
+                            accepted += 1;
+                        } else {
+                            break;
+                        }
                     }
                     if accepted == k {
                         let (bid, blp, ref bt5) = rows[k];
@@ -2786,9 +3460,14 @@ impl Engine {
                     for j in 0..k {
                         let p = logits_to_top_p_probs(&rows[j], samp.temperature, samp.top_p);
                         let (_, _, gt5) = sample_greedy_top5(&rows[j]);
-                        let (acc, tok, lp) = speculative_reject_step(&p, &draft_qs[j], drafts[j], &mut rng_state);
+                        let (acc, tok, lp) =
+                            speculative_reject_step(&p, &draft_qs[j], drafts[j], &mut rng_state);
                         emitted_step.push((tok, lp, gt5));
-                        if acc { accepted += 1; } else { break; }
+                        if acc {
+                            accepted += 1;
+                        } else {
+                            break;
+                        }
                     }
                     if accepted == k {
                         let p = logits_to_top_p_probs(&rows[k], samp.temperature, samp.top_p);
@@ -2805,30 +3484,53 @@ impl Engine {
             stats.accepted_tokens_total += accepted as u64;
             for j in 0..k {
                 stats.drafted_per_pos[j] += 1;
-                if j < accepted { stats.accepted_per_pos[j] += 1; }
+                if j < accepted {
+                    stats.accepted_per_pos[j] += 1;
+                }
             }
 
             let mut stopped = false;
             let mut actually_emitted = 0usize;
             for (eid, elp, et5) in emitted_step {
-                if token_ids.len() >= gen_opts.max_tokens { stopped = true; break; }
-                token_ids.push(eid); logprobs.push(elp); top5.push(et5);
-                actually_emitted += 1; last_emitted = eid;
-                if !on_token(eid, elp) { stopped = true; break; }
-                if gen_opts.stop_on_eos && eid == self.reg.dims.eos_token_id { stopped = true; break; }
+                if token_ids.len() >= gen_opts.max_tokens {
+                    stopped = true;
+                    break;
+                }
+                token_ids.push(eid);
+                logprobs.push(elp);
+                top5.push(et5);
+                actually_emitted += 1;
+                last_emitted = eid;
+                if !on_token(eid, elp) {
+                    stopped = true;
+                    break;
+                }
+                if gen_opts.stop_on_eos && eid == self.reg.dims.eos_token_id {
+                    stopped = true;
+                    break;
+                }
             }
 
             let commit_idx = actually_emitted.saturating_sub(1).min(accepted);
             self.commit_verify_mtp(0, verify_start_pos, commit_idx, &ngram_snaps[commit_idx]);
 
-            if stopped || token_ids.len() >= gen_opts.max_tokens || self.slots[0].pos_cursor >= self.opts.max_seq_len {
+            if stopped
+                || token_ids.len() >= gen_opts.max_tokens
+                || self.slots[0].pos_cursor >= self.opts.max_seq_len
+            {
                 break;
             }
 
             self.mtp.as_mut().unwrap().kv.seq_len = verify_start_pos;
             let mtp_toks: Vec<u32> = token_ids[token_ids.len() - (commit_idx + 1)..].to_vec();
             let td = Instant::now();
-            let dout = self.forward_mtp_dev(&mtp_toks, MtpHiddenSrc::VerifyH, verify_start_pos, true, is_greedy)?;
+            let dout = self.forward_mtp_dev(
+                &mtp_toks,
+                MtpHiddenSrc::VerifyH,
+                verify_start_pos,
+                true,
+                is_greedy,
+            )?;
             stats.draft_ms += td.elapsed().as_secs_f64() * 1000.0;
             match dout {
                 MtpDraftOut::Greedy(did) => cur_draft_tok = did,
@@ -2844,14 +3546,18 @@ impl Engine {
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
 
         Ok(Generation {
-            token_ids, logprobs, top5, routed_experts: Vec::new(),
-            prefill_ms, decode_ms, mtp_stats: Some(stats),
+            token_ids,
+            logprobs,
+            top5,
+            routed_experts: Vec::new(),
+            prefill_ms,
+            decode_ms,
+            mtp_stats: Some(stats),
         })
     }
 }
 
 /// Compute exact log_softmax over `logits` and return `(argmax_id, rank1_logprob, top5)`.
-
 
 /// Output of a single prefill-end or decode step for one sequence slot.
 #[derive(Debug, Clone)]
@@ -2880,7 +3586,6 @@ impl Engine {
     pub fn mtp_enabled(&self) -> bool {
         self.mtp_active()
     }
-
 
     /// Resolve a StepOut into (token_id, logprob) using greedy or top-p sampling.
     pub fn sample_step_out(
@@ -2911,7 +3616,9 @@ impl Engine {
         fast_greedy: bool,
     ) -> EngineResult<Option<StepOut>> {
         if token_ids.is_empty() {
-            return Err(EngineError::Invalid("prefill_slot_chunk: empty chunk".into()));
+            return Err(EngineError::Invalid(
+                "prefill_slot_chunk: empty chunk".into(),
+            ));
         }
         let mut hooks = HookBus::disabled();
         if self.chain_ws.is_some() {
@@ -2933,7 +3640,8 @@ impl Engine {
                 _ => unreachable!(),
             }
         } else {
-            let _ = slot_id; let (logits, _) = self.forward_chunk(token_ids, &mut hooks, false)?;
+            let _ = slot_id;
+            let (logits, _) = self.forward_chunk(token_ids, &mut hooks, false)?;
             if !is_last {
                 return Ok(None);
             }
@@ -2971,15 +3679,19 @@ impl Engine {
             let (slot_id, tok) = items[0];
             let mut hooks = HookBus::disabled();
             if self.chain_ws.is_some() {
-                let (out, _) = self.forward_chunk_chained(slot_id, &[tok], &mut hooks, false, fast_greedy)?;
+                let (out, _) =
+                    self.forward_chunk_chained(slot_id, &[tok], &mut hooks, false, fast_greedy)?;
                 let step = match out {
-                    ForwardOut::GreedyTop5(token_id, logprob, _) => StepOut::Greedy { token_id, logprob },
+                    ForwardOut::GreedyTop5(token_id, logprob, _) => {
+                        StepOut::Greedy { token_id, logprob }
+                    }
                     ForwardOut::Logits(logits) => StepOut::Logits(logits),
                     _ => unreachable!(),
                 };
                 return Ok(vec![step]);
             } else {
-                let _ = slot_id; let (logits, _) = self.forward_chunk(&[tok], &mut hooks, false)?;
+                let _ = slot_id;
+                let (logits, _) = self.forward_chunk(&[tok], &mut hooks, false)?;
                 let step = if fast_greedy {
                     let (token_id, logprob, _) = sample_greedy_top5(&logits);
                     StepOut::Greedy { token_id, logprob }
@@ -2995,7 +3707,8 @@ impl Engine {
             let mut hooks = HookBus::disabled();
             let mut outs = Vec::with_capacity(t);
             for &(slot_id, tok) in items {
-                let _ = slot_id; let (logits, _) = self.forward_chunk(&[tok], &mut hooks, false)?;
+                let _ = slot_id;
+                let (logits, _) = self.forward_chunk(&[tok], &mut hooks, false)?;
                 if fast_greedy {
                     let (token_id, logprob, _) = sample_greedy_top5(&logits);
                     outs.push(StepOut::Greedy { token_id, logprob });
@@ -3011,7 +3724,8 @@ impl Engine {
             if slot_id >= self.slots.len() {
                 return Err(EngineError::Invalid(format!(
                     "decode_batch_step: slot_id {} out of range (max_running={})",
-                    slot_id, self.slots.len()
+                    slot_id,
+                    self.slots.len()
                 )));
             }
             if self.slots[slot_id].pos_cursor >= self.opts.max_seq_len {
@@ -3044,7 +3758,8 @@ impl Engine {
         let batch_toks: Vec<u32> = items.iter().map(|&(_, tok)| tok).collect();
         let emb_host = self.embed(&batch_toks)?;
         let emb_bytes = t * h * 4;
-        let emb_u8 = unsafe { std::slice::from_raw_parts(emb_host.as_ptr() as *const u8, emb_bytes) };
+        let emb_u8 =
+            unsafe { std::slice::from_raw_parts(emb_host.as_ptr() as *const u8, emb_bytes) };
 
         let chain = self.chain_ws.as_mut().unwrap();
         let hc_ws = self.hc_ws.as_mut().unwrap();
@@ -3112,7 +3827,8 @@ impl Engine {
                 }
 
                 let ple_bytes = t * h * 4;
-                let ple_u8 = unsafe { std::slice::from_raw_parts(ple_emb.as_ptr() as *const u8, ple_bytes) };
+                let ple_u8 =
+                    unsafe { std::slice::from_raw_parts(ple_emb.as_ptr() as *const u8, ple_bytes) };
                 chain.pinned_io.as_mut_slice()[..ple_bytes].copy_from_slice(ple_u8);
                 phonon_kernels::copy_h2d_async(
                     &mut chain.ple_emb_dev,
@@ -3190,7 +3906,11 @@ impl Engine {
 
             // Attention HC mix (batched B rows)
             {
-                let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
+                let h_cur = if cur_is_a {
+                    &chain.hidden_a_dev
+                } else {
+                    &chain.hidden_b_dev
+                };
                 hc_ws.hc_mix_dev(
                     h_cur,
                     get_vram(&layer.attn_hc.hc_norm)?,
@@ -3208,10 +3928,46 @@ impl Engine {
             match layer.kind {
                 LayerKind::Gdn => {
                     let g = layer.gdn.as_ref().unwrap();
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_qkv)?, &mut chain.attn_qkv_dev, t, 8192, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_a)?, &mut chain.attn_a_dev, t, 32, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_b)?, &mut chain.attn_b_dev, t, 32, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_z)?, &mut chain.attn_z_dev, t, 4096, h, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.block_in_dev,
+                        get_vram(&g.in_proj_qkv)?,
+                        &mut chain.attn_qkv_dev,
+                        t,
+                        8192,
+                        h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.block_in_dev,
+                        get_vram(&g.in_proj_a)?,
+                        &mut chain.attn_a_dev,
+                        t,
+                        32,
+                        h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.block_in_dev,
+                        get_vram(&g.in_proj_b)?,
+                        &mut chain.attn_b_dev,
+                        t,
+                        32,
+                        h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.block_in_dev,
+                        get_vram(&g.in_proj_z)?,
+                        &mut chain.attn_z_dev,
+                        t,
+                        4096,
+                        h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
                     let gdn_w = self.gdn_weights_gpu[li].as_ref().unwrap();
                     for (row_idx, &(slot_id, _)) in items.iter().enumerate() {
                         gdn_ws.forward_step_row_dev(
@@ -3226,13 +3982,49 @@ impl Engine {
                             &chain.stream,
                         )?;
                     }
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.attn_core_dev, get_vram(&g.out_proj)?, &mut chain.block_out_dev, t, h, 4096, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.attn_core_dev,
+                        get_vram(&g.out_proj)?,
+                        &mut chain.block_out_dev,
+                        t,
+                        h,
+                        4096,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
                 }
                 LayerKind::Qsa => {
                     let q = layer.qsa.as_ref().unwrap();
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&q.q_proj)?, &mut chain.attn_qkv_dev, t, 8192, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&q.k_proj)?, &mut chain.attn_a_dev, t, 512, h, &chain.stream).map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&q.v_proj)?, &mut chain.attn_b_dev, t, 512, h, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.block_in_dev,
+                        get_vram(&q.q_proj)?,
+                        &mut chain.attn_qkv_dev,
+                        t,
+                        8192,
+                        h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.block_in_dev,
+                        get_vram(&q.k_proj)?,
+                        &mut chain.attn_a_dev,
+                        t,
+                        512,
+                        h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.block_in_dev,
+                        get_vram(&q.v_proj)?,
+                        &mut chain.attn_b_dev,
+                        t,
+                        512,
+                        h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
                     let qsa_w = self.qsa_weights_gpu[li].as_ref().unwrap();
                     for (row_idx, &(slot_id, _)) in items.iter().enumerate() {
                         let start_pos = self.slots[slot_id].pos_cursor;
@@ -3249,7 +4041,16 @@ impl Engine {
                             &chain.stream,
                         )?;
                     }
-                    phonon_kernels::linear_bf16_w_dev_async(&chain.attn_core_dev, get_vram(&q.o_proj)?, &mut chain.block_out_dev, t, h, 4096, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(
+                        &chain.attn_core_dev,
+                        get_vram(&q.o_proj)?,
+                        &mut chain.block_out_dev,
+                        t,
+                        h,
+                        4096,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
                 }
             }
 
@@ -3274,7 +4075,11 @@ impl Engine {
 
             // MLP HC mix (batched B rows)
             {
-                let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
+                let h_cur = if cur_is_a {
+                    &chain.hidden_a_dev
+                } else {
+                    &chain.hidden_b_dev
+                };
                 hc_ws.hc_mix_dev(
                     h_cur,
                     get_vram(&layer.mlp_hc.hc_norm)?,
@@ -3329,10 +4134,16 @@ impl Engine {
             phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
 
             let routed_ids_slice = unsafe {
-                std::slice::from_raw_parts(chain.pinned_router_ids.as_ptr() as *const u32, t * top_k)
+                std::slice::from_raw_parts(
+                    chain.pinned_router_ids.as_ptr() as *const u32,
+                    t * top_k,
+                )
             };
             let routed_weights_slice = unsafe {
-                std::slice::from_raw_parts(chain.pinned_router_weights.as_ptr() as *const f32, t * top_k)
+                std::slice::from_raw_parts(
+                    chain.pinned_router_weights.as_ptr() as *const f32,
+                    t * top_k,
+                )
             };
 
             // Shared expert (batched B rows, overlaps with ExpertPool H2D)
@@ -3361,11 +4172,54 @@ impl Engine {
                 )
                 .map_err(map_err)?;
             } else {
-                phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_gate_proj)?, &mut chain.shared_gate_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_up_proj)?, &mut chain.shared_up_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
-                phonon_kernels::silu_mul_dev(&chain.shared_gate_dev, &chain.shared_up_dev, &mut chain.shared_mid_dev, t * sh_inter, &chain.stream).map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(&chain.shared_mid_dev, get_vram(&layer.moe_dense.shared_down_proj)?, &mut chain.shared_down_dev, t, h, sh_inter, &chain.stream).map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_expert_gate)?, &mut chain.shared_sgate_dev, t, 1, h, &chain.stream).map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(
+                    &chain.block_in_dev,
+                    get_vram(&layer.moe_dense.shared_gate_proj)?,
+                    &mut chain.shared_gate_dev,
+                    t,
+                    sh_inter,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(
+                    &chain.block_in_dev,
+                    get_vram(&layer.moe_dense.shared_up_proj)?,
+                    &mut chain.shared_up_dev,
+                    t,
+                    sh_inter,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::silu_mul_dev(
+                    &chain.shared_gate_dev,
+                    &chain.shared_up_dev,
+                    &mut chain.shared_mid_dev,
+                    t * sh_inter,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(
+                    &chain.shared_mid_dev,
+                    get_vram(&layer.moe_dense.shared_down_proj)?,
+                    &mut chain.shared_down_dev,
+                    t,
+                    h,
+                    sh_inter,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(
+                    &chain.block_in_dev,
+                    get_vram(&layer.moe_dense.shared_expert_gate)?,
+                    &mut chain.shared_sgate_dev,
+                    t,
+                    1,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
             }
 
             for &eid in routed_ids_slice {
@@ -3413,7 +4267,11 @@ impl Engine {
         }
 
         // Final HC mix + batched LM head [B, vocab_size]
-        let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
+        let h_cur = if cur_is_a {
+            &chain.hidden_a_dev
+        } else {
+            &chain.hidden_b_dev
+        };
         hc_ws.hc_mix_dev(
             h_cur,
             get_vram(&self.reg.final_hc_mixer.hc_norm)?,
@@ -3461,12 +4319,16 @@ impl Engine {
             let lps_bytes = t * 5 * 4;
             let mut host_ids = vec![0u8; ids_bytes];
             let mut host_lps = vec![0u8; lps_bytes];
-            phonon_kernels::copy_d2h_async(batch_ids, 0, &mut host_ids, &chain.stream).map_err(map_err)?;
-            phonon_kernels::copy_d2h_async(batch_lps, 0, &mut host_lps, &chain.stream).map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(batch_ids, 0, &mut host_ids, &chain.stream)
+                .map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(batch_lps, 0, &mut host_lps, &chain.stream)
+                .map_err(map_err)?;
             phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
 
-            let ids_u32 = unsafe { std::slice::from_raw_parts(host_ids.as_ptr() as *const u32, t * 5) };
-            let lps_f32 = unsafe { std::slice::from_raw_parts(host_lps.as_ptr() as *const f32, t * 5) };
+            let ids_u32 =
+                unsafe { std::slice::from_raw_parts(host_ids.as_ptr() as *const u32, t * 5) };
+            let lps_f32 =
+                unsafe { std::slice::from_raw_parts(host_lps.as_ptr() as *const f32, t * 5) };
             let mut outs = Vec::with_capacity(t);
             for row in 0..t {
                 outs.push(StepOut::Greedy {
@@ -3478,9 +4340,13 @@ impl Engine {
         } else {
             let mut all_logits = vec![0.0f32; t * vocab_size];
             let dst_u8 = unsafe {
-                std::slice::from_raw_parts_mut(all_logits.as_mut_ptr() as *mut u8, t * vocab_size * 4)
+                std::slice::from_raw_parts_mut(
+                    all_logits.as_mut_ptr() as *mut u8,
+                    t * vocab_size * 4,
+                )
             };
-            phonon_kernels::copy_d2h_async(batch_logits, 0, dst_u8, &chain.stream).map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(batch_logits, 0, dst_u8, &chain.stream)
+                .map_err(map_err)?;
             phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
             Ok(all_logits
                 .chunks_exact(vocab_size)
@@ -3539,7 +4405,10 @@ impl Engine {
         let slot_id = state.slot_id;
         let is_greedy = sampling.is_none();
         let draft_k_cfg = self.mtp.as_ref().unwrap().draft_len;
-        let seq_room = self.opts.max_seq_len.saturating_sub(self.slots[slot_id].pos_cursor);
+        let seq_room = self
+            .opts
+            .max_seq_len
+            .saturating_sub(self.slots[slot_id].pos_cursor);
         let mtp_room = self.opts.max_seq_len.saturating_sub(state.mtp_kv_pos + 1);
         let k = draft_k_cfg
             .min(max_emit.saturating_sub(1))
@@ -3607,7 +4476,9 @@ impl Engine {
             &verify_toks,
             &mut hooks,
             false,
-            ChainOutMode::MtpVerify { fast_greedy: is_greedy },
+            ChainOutMode::MtpVerify {
+                fast_greedy: is_greedy,
+            },
         )?;
 
         let mut accepted = 0usize;
@@ -3632,7 +4503,8 @@ impl Engine {
                 let samp = sampling.unwrap();
                 for j in 0..k {
                     let p = logits_to_top_p_probs(&rows[j], samp.temperature, samp.top_p);
-                    let (acc, tok, lp) = speculative_reject_step(&p, &draft_qs[j], drafts[j], rng_state);
+                    let (acc, tok, lp) =
+                        speculative_reject_step(&p, &draft_qs[j], drafts[j], rng_state);
                     emitted.push((tok, lp));
                     if acc {
                         accepted += 1;
@@ -3653,7 +4525,12 @@ impl Engine {
             emitted.truncate(max_emit);
         }
         let commit_idx = emitted.len().saturating_sub(1).min(accepted);
-        self.commit_verify_mtp(slot_id, verify_start_pos, commit_idx, &ngram_snaps[commit_idx]);
+        self.commit_verify_mtp(
+            slot_id,
+            verify_start_pos,
+            commit_idx,
+            &ngram_snaps[commit_idx],
+        );
 
         // Prime next draft token using VerifyH at mtp_verify_start.
         if self.slots[slot_id].pos_cursor < self.opts.max_seq_len
@@ -3724,7 +4601,11 @@ impl Engine {
         let top_k = self.reg.dims.num_experts_per_tok;
 
         // Helper: run MLP block (HC mix + W4A4 routed experts using forced router logits + shared expert + HC combine).
-        let run_mlp_from_golden = |engine: &mut Self, li: usize, hidden_in: &[f32], forced_rlogits: &[f32]| -> EngineResult<(Vec<f32>, Vec<f32>)> {
+        let run_mlp_from_golden = |engine: &mut Self,
+                                   li: usize,
+                                   hidden_in: &[f32],
+                                   forced_rlogits: &[f32]|
+         -> EngineResult<(Vec<f32>, Vec<f32>)> {
             let layer = engine.reg.layers[li].clone();
             let (mlp_in, mlp_normed) = engine.hc_mix(
                 hidden_in,
@@ -3733,7 +4614,8 @@ impl Engine {
                 &layer.mlp_hc.input_mix_weight_up,
                 t,
             )?;
-            let rlogits = engine.linear(&layer.moe_dense.router_gate, &mlp_in, t, num_experts, h)?;
+            let rlogits =
+                engine.linear(&layer.moe_dense.router_gate, &mlp_in, t, num_experts, h)?;
 
             let mut routed_ids_flat = Vec::with_capacity(t * top_k);
             let mut routed_weights_flat = Vec::with_capacity(t * top_k);
@@ -3744,46 +4626,61 @@ impl Engine {
                 routed_weights_flat.extend_from_slice(&eweights);
             }
 
-            let mut mlp_out = if let Some(ws) = engine.moe_ws.as_mut() {
-                ws.forward_layer_tiered(
-                    &engine.weights,
-                    engine.expert_pool.as_ref(),
-                    li,
-                    &mlp_in,
-                    &routed_ids_flat,
-                    &routed_weights_flat,
-                    t,
-                )?
-            } else {
-                let mut out = vec![0.0f32; t * h];
-                for tok in 0..t {
-                    let x_tok = &mlp_in[tok * h..(tok + 1) * h];
-                    let out_tok = &mut out[tok * h..(tok + 1) * h];
-                    for slot in 0..top_k {
-                        let eid = routed_ids_flat[tok * top_k + slot];
-                        let ew = routed_weights_flat[tok * top_k + slot];
-                        let erec = engine
-                            .weights
-                            .expert_record(li, eid as usize)
-                            .ok_or_else(|| EngineError::Invalid(format!("missing expert ({li}, {eid})")))?;
-                        let (gc, gs) = engine.weights.expert_slices(&erec.gate)?;
-                        let (uc, us) = engine.weights.expert_slices(&erec.up)?;
-                        let (dc, ds) = engine.weights.expert_slices(&erec.down)?;
-                        let e_out = eval_w4a4_expert(
-                            x_tok,
-                            &ExpertProjView { codes: gc, scales_tiled: gs, scale2: erec.gate.scale2, input_scale: erec.gate.input_scale },
-                            &ExpertProjView { codes: uc, scales_tiled: us, scale2: erec.up.scale2, input_scale: erec.up.input_scale },
-                            &ExpertProjView { codes: dc, scales_tiled: ds, scale2: erec.down.scale2, input_scale: erec.down.input_scale },
-                            h,
-                            inter,
-                        )?;
-                        for i in 0..h {
-                            out_tok[i] += ew * e_out[i];
+            let mut mlp_out =
+                if let Some(ws) = engine.moe_ws.as_mut() {
+                    ws.forward_layer_tiered(
+                        &engine.weights,
+                        engine.expert_pool.as_ref(),
+                        li,
+                        &mlp_in,
+                        &routed_ids_flat,
+                        &routed_weights_flat,
+                        t,
+                    )?
+                } else {
+                    let mut out = vec![0.0f32; t * h];
+                    for tok in 0..t {
+                        let x_tok = &mlp_in[tok * h..(tok + 1) * h];
+                        let out_tok = &mut out[tok * h..(tok + 1) * h];
+                        for slot in 0..top_k {
+                            let eid = routed_ids_flat[tok * top_k + slot];
+                            let ew = routed_weights_flat[tok * top_k + slot];
+                            let erec = engine.weights.expert_record(li, eid as usize).ok_or_else(
+                                || EngineError::Invalid(format!("missing expert ({li}, {eid})")),
+                            )?;
+                            let (gc, gs) = engine.weights.expert_slices(&erec.gate)?;
+                            let (uc, us) = engine.weights.expert_slices(&erec.up)?;
+                            let (dc, ds) = engine.weights.expert_slices(&erec.down)?;
+                            let e_out = eval_w4a4_expert(
+                                x_tok,
+                                &ExpertProjView {
+                                    codes: gc,
+                                    scales_tiled: gs,
+                                    scale2: erec.gate.scale2,
+                                    input_scale: erec.gate.input_scale,
+                                },
+                                &ExpertProjView {
+                                    codes: uc,
+                                    scales_tiled: us,
+                                    scale2: erec.up.scale2,
+                                    input_scale: erec.up.input_scale,
+                                },
+                                &ExpertProjView {
+                                    codes: dc,
+                                    scales_tiled: ds,
+                                    scale2: erec.down.scale2,
+                                    input_scale: erec.down.input_scale,
+                                },
+                                h,
+                                inter,
+                            )?;
+                            for i in 0..h {
+                                out_tok[i] += ew * e_out[i];
+                            }
                         }
                     }
-                }
-                out
-            };
+                    out
+                };
 
             let sg = engine.linear(&layer.moe_dense.shared_gate_proj, &mlp_in, t, sh_inter, h)?;
             let su = engine.linear(&layer.moe_dense.shared_up_proj, &mlp_in, t, sh_inter, h)?;
@@ -3808,7 +4705,8 @@ impl Engine {
         };
 
         // G1b + G1d: L0 hc_mix + router + W4A4 MoE -> L1 PLE
-        let (router_l000, h_after_l0) = run_mlp_from_golden(self, 0, golden_l000_out, golden_router_l000)?;
+        let (router_l000, h_after_l0) =
+            run_mlp_from_golden(self, 0, golden_l000_out, golden_router_l000)?;
         let ple = self.reg.layers[1]
             .ple
             .as_ref()
@@ -3860,10 +4758,12 @@ impl Engine {
             eps,
         );
         let conv_w = self.f32_w(&ple.conv1d_weight).to_vec();
-        let ple_ple = ple_dilated_conv_seq(&mut ple_state, &conv_in, &conv_w, &gated, &h_after_l0, t);
+        let ple_ple =
+            ple_dilated_conv_seq(&mut ple_state, &conv_in, &conv_w, &gated, &h_after_l0, t);
 
         // G1e: L2 W4A4 MoE -> L3 QSA
-        let (_router_l002, h_after_l2) = run_mlp_from_golden(self, 2, golden_l002_out, golden_router_l002)?;
+        let (_router_l002, h_after_l2) =
+            run_mlp_from_golden(self, 2, golden_l002_out, golden_router_l002)?;
         let l3 = self.reg.layers[3].clone();
         let (attn_in, attn_normed) = self.hc_mix(
             &h_after_l2,
@@ -3946,9 +4846,13 @@ pub fn sample_greedy_top5(logits: &[f32]) -> (u32, f32, Vec<(u32, f32)>) {
     (best_id, best_lp, top5)
 }
 
-
 /// Deterministic fixed-seed top-p (nucleus) + temperature sampler (PLAN.md §6 sampled run).
-pub fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u64) -> (u32, f32) {
+pub fn sample_top_p(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    rng_state: &mut u64,
+) -> (u32, f32) {
     let temp = temperature.max(1e-5);
     let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut pairs: Vec<(u32, f32)> = logits
@@ -4004,8 +4908,12 @@ mod sampling_tests {
         let logits = vec![0.1f32, 2.5, 2.4, -1.0, 1.8, 0.0];
         let mut s1 = 42u64;
         let mut s2 = 42u64;
-        let seq1: Vec<u32> = (0..8).map(|_| sample_top_p(&logits, 0.7, 0.9, &mut s1).0).collect();
-        let seq2: Vec<u32> = (0..8).map(|_| sample_top_p(&logits, 0.7, 0.9, &mut s2).0).collect();
+        let seq1: Vec<u32> = (0..8)
+            .map(|_| sample_top_p(&logits, 0.7, 0.9, &mut s1).0)
+            .collect();
+        let seq2: Vec<u32> = (0..8)
+            .map(|_| sample_top_p(&logits, 0.7, 0.9, &mut s2).0)
+            .collect();
         assert_eq!(seq1, seq2);
     }
 }

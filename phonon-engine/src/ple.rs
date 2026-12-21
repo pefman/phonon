@@ -290,7 +290,7 @@ use std::os::unix::io::AsRawFd;
 use std::sync::Mutex;
 
 use crate::loader::EngineWeights;
-use crate::tiering::{NgramMode, MIB};
+use crate::tiering::{MIB, NgramMode};
 use crate::{EngineError, EngineResult};
 
 struct LruSlot {
@@ -442,7 +442,9 @@ impl NgramStore {
         advise_dontneed: bool,
     ) -> EngineResult<Self> {
         match mode {
-            NgramMode::Ram => Ok(Self { inner: NgramStoreInner::Ram }),
+            NgramMode::Ram => Ok(Self {
+                inner: NgramStoreInner::Ram,
+            }),
             NgramMode::Ssd => {
                 if weights.pack_file().is_none() {
                     return Err(EngineError::Invalid(
@@ -457,13 +459,15 @@ impl NgramStore {
                 }
                 weights.advise_dontneed_ngram();
                 let cache_bytes = cache_mib.max(1) * MIB;
-                Ok(Self { inner: NgramStoreInner::Ssd {
-                    shard_pack_offsets,
-                    shard_rows,
-                    head_dim,
-                    advise_dontneed,
-                    cache: Mutex::new(NgramRowLru::new(head_dim, cache_bytes)),
-                } })
+                Ok(Self {
+                    inner: NgramStoreInner::Ssd {
+                        shard_pack_offsets,
+                        shard_rows,
+                        head_dim,
+                        advise_dontneed,
+                        cache: Mutex::new(NgramRowLru::new(head_dim, cache_bytes)),
+                    },
+                })
             }
         }
     }
@@ -476,13 +480,15 @@ impl NgramStore {
         cache_bytes: usize,
         advise_dontneed: bool,
     ) -> Self {
-        Self { inner: NgramStoreInner::Ssd {
-            shard_pack_offsets,
-            shard_rows,
-            head_dim,
-            advise_dontneed,
-            cache: Mutex::new(NgramRowLru::new(head_dim, cache_bytes)),
-        } }
+        Self {
+            inner: NgramStoreInner::Ssd {
+                shard_pack_offsets,
+                shard_rows,
+                head_dim,
+                advise_dontneed,
+                cache: Mutex::new(NgramRowLru::new(head_dim, cache_bytes)),
+            },
+        }
     }
 
     pub fn mode(&self) -> NgramMode {
@@ -510,7 +516,12 @@ impl NgramStore {
                 shard_rows,
                 head_dim,
                 weight_scale,
-                |s| weights.tensor_bytes(&shard_names[s]).expect("ngram shard").1,
+                |s| {
+                    weights
+                        .tensor_bytes(&shard_names[s])
+                        .expect("ngram shard")
+                        .1
+                },
             )),
             NgramStoreInner::Ssd { .. } => {
                 let file = weights.pack_file().ok_or_else(|| {
@@ -537,7 +548,9 @@ impl NgramStore {
             cache,
         } = &self.inner
         else {
-            return Err(EngineError::Invalid("lookup_ssd_from_file called on Ram store".into()));
+            return Err(EngineError::Invalid(
+                "lookup_ssd_from_file called on Ram store".into(),
+            ));
         };
         assert_eq!(ids.len() % num_heads, 0);
         let hdim = *head_dim;
@@ -579,7 +592,6 @@ impl NgramStore {
         }
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Resident GPU PLE state & weights (v0.6.0)
@@ -637,7 +649,11 @@ impl PleStateGpu {
         phonon_kernels::memset_zero_async(&mut self.conv_state, 0, len, stream).map_err(map_err)
     }
 
-    pub fn alloc_mtp_snaps(&mut self, slots: usize, stream: &phonon_kernels::CudaStream) -> EngineResult<usize> {
+    pub fn alloc_mtp_snaps(
+        &mut self,
+        slots: usize,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<usize> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let len = self.conv_state.len_bytes();
         self.conv_snaps.clear();

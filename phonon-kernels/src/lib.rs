@@ -207,7 +207,6 @@ impl CudaEvent {
     }
 }
 
-
 /// Per-expert descriptor passed to nvfp4_grouped_gemm_dev (matches Nvfp4GroupDesc in nvfp4_moe.cu).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -260,14 +259,38 @@ mod cuda {
         fn phonon_cuda_free(ptr: *mut c_void) -> i32;
         fn phonon_cuda_malloc_host(out: *mut *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_malloc_host_wc(out: *mut *mut c_void, bytes: usize) -> i32;
-        fn phonon_cuda_malloc_host_mapped(out_host: *mut *mut c_void, out_dev: *mut *mut c_void, bytes: usize) -> i32;
+        fn phonon_cuda_malloc_host_mapped(
+            out_host: *mut *mut c_void,
+            out_dev: *mut *mut c_void,
+            bytes: usize,
+        ) -> i32;
         fn phonon_cuda_free_host(ptr: *mut c_void) -> i32;
         fn phonon_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         fn phonon_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
-        fn phonon_cuda_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-        fn phonon_cuda_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-        fn phonon_cuda_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-        fn phonon_cuda_memset_async(dst: *mut c_void, value: i32, bytes: usize, stream: *mut c_void) -> i32;
+        fn phonon_cuda_memcpy_h2d_async(
+            dst: *mut c_void,
+            src: *const c_void,
+            bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_cuda_memcpy_d2h_async(
+            dst: *mut c_void,
+            src: *const c_void,
+            bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_cuda_memcpy_d2d_async(
+            dst: *mut c_void,
+            src: *const c_void,
+            bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_cuda_memset_async(
+            dst: *mut c_void,
+            value: i32,
+            bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_cuda_sync() -> i32;
         fn phonon_cuda_mem_get_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
         fn phonon_cuda_stream_begin_capture(stream: *mut c_void) -> i32;
@@ -357,10 +380,39 @@ mod cuda {
         fn phonon_cuda_event_create(out: *mut *mut c_void) -> i32;
         fn phonon_cuda_event_destroy(event: *mut c_void) -> i32;
         fn phonon_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> i32;
-        fn phonon_gemm_f32_host(a: *const f32, b: *const f32, c: *mut f32, m: i32, n: i32, k: i32) -> i32;
-        fn phonon_linear_bf16_w_dev(a_dev: *const f32, b_bf16_dev: *const c_void, c_dev: *mut f32, m: i32, n: i32, k: i32) -> i32;
-        fn phonon_linear_bf16_w_dev_async(a_dev: *const f32, b_bf16_dev: *const c_void, c_dev: *mut f32, m: i32, n: i32, k: i32, stream: *mut c_void) -> i32;
-        fn phonon_gemma_rmsnorm_host(x: *const f32, w: *const f32, out: *mut f32, rows: i32, dim: i32, eps: f32) -> i32;
+        fn phonon_gemm_f32_host(
+            a: *const f32,
+            b: *const f32,
+            c: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+        ) -> i32;
+        fn phonon_linear_bf16_w_dev(
+            a_dev: *const f32,
+            b_bf16_dev: *const c_void,
+            c_dev: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+        ) -> i32;
+        fn phonon_linear_bf16_w_dev_async(
+            a_dev: *const f32,
+            b_bf16_dev: *const c_void,
+            c_dev: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_gemma_rmsnorm_host(
+            x: *const f32,
+            w: *const f32,
+            out: *mut f32,
+            rows: i32,
+            dim: i32,
+            eps: f32,
+        ) -> i32;
         fn phonon_silu_mul_host(gate: *const f32, up: *const f32, out: *mut f32, n: i32) -> i32;
         fn phonon_w4a4_expert_host(
             act_codes: *const u8,
@@ -702,7 +754,11 @@ mod cuda {
     }
 
     fn check(code: i32) -> Result<(), CudaError> {
-        if code == 0 { Ok(()) } else { Err(CudaError(code)) }
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(CudaError(code))
+        }
     }
 
     impl Drop for DeviceBuf {
@@ -764,7 +820,10 @@ mod cuda {
     pub fn alloc_bytes(bytes: usize) -> Result<DeviceBuf, CudaError> {
         let mut ptr: *mut c_void = std::ptr::null_mut();
         check(unsafe { phonon_cuda_malloc(&mut ptr, bytes) })?;
-        Ok(DeviceBuf { ptr, len_bytes: bytes })
+        Ok(DeviceBuf {
+            ptr,
+            len_bytes: bytes,
+        })
     }
 
     pub fn alloc_pinned_bytes(bytes: usize) -> Result<PinnedBuf, CudaError> {
@@ -825,7 +884,9 @@ mod cuda {
     impl Drop for CudaGraphExec {
         fn drop(&mut self) {
             if !self.raw.is_null() {
-                unsafe { let _ = phonon_cuda_graph_exec_destroy(self.raw); }
+                unsafe {
+                    let _ = phonon_cuda_graph_exec_destroy(self.raw);
+                }
                 self.raw = std::ptr::null_mut();
             }
         }
@@ -840,7 +901,9 @@ mod cuda {
         check(unsafe { phonon_cuda_stream_end_capture(stream.raw(), &mut graph) })?;
         let mut exec: *mut c_void = std::ptr::null_mut();
         let rc = unsafe { phonon_cuda_graph_instantiate(graph, &mut exec) };
-        unsafe { let _ = phonon_cuda_graph_destroy(graph); }
+        unsafe {
+            let _ = phonon_cuda_graph_destroy(graph);
+        }
         check(rc)?;
         Ok(CudaGraphExec { raw: exec })
     }
@@ -867,7 +930,12 @@ mod cuda {
         }
         let dst_ptr = unsafe { (dst.as_mut_ptr() as *mut u8).add(dst_offset) as *mut c_void };
         check(unsafe {
-            phonon_cuda_memcpy_h2d_async(dst_ptr, src.as_ptr() as *const c_void, src.len(), stream.raw())
+            phonon_cuda_memcpy_h2d_async(
+                dst_ptr,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream.raw(),
+            )
         })
     }
 
@@ -885,7 +953,12 @@ mod cuda {
         }
         let src_ptr = unsafe { (src.as_ptr() as *const u8).add(src_offset) as *const c_void };
         check(unsafe {
-            phonon_cuda_memcpy_d2h_async(dst.as_mut_ptr() as *mut c_void, src_ptr, dst.len(), stream.raw())
+            phonon_cuda_memcpy_d2h_async(
+                dst.as_mut_ptr() as *mut c_void,
+                src_ptr,
+                dst.len(),
+                stream.raw(),
+            )
         })
     }
 
@@ -905,9 +978,7 @@ mod cuda {
         }
         let dst_ptr = unsafe { (dst.as_mut_ptr() as *mut u8).add(dst_offset) as *mut c_void };
         let src_ptr = unsafe { (src.as_ptr() as *const u8).add(src_offset) as *const c_void };
-        check(unsafe {
-            phonon_cuda_memcpy_d2d_async(dst_ptr, src_ptr, bytes, stream.raw())
-        })
+        check(unsafe { phonon_cuda_memcpy_d2d_async(dst_ptr, src_ptr, bytes, stream.raw()) })
     }
 
     pub fn memset_zero_async(
@@ -965,7 +1036,6 @@ mod cuda {
     pub fn sync() -> Result<(), CudaError> {
         check(unsafe { phonon_cuda_sync() })
     }
-
 
     pub fn gdn_conv1d_silu_dev(
         qkv_in: &DeviceBuf,
@@ -1029,7 +1099,6 @@ mod cuda {
             )
         })
     }
-
 
     #[allow(clippy::too_many_arguments)]
 
@@ -1162,10 +1231,12 @@ mod cuda {
         stream: &CudaStream,
     ) -> Result<(), CudaError> {
         let ptr_u8 = |b: Option<&mut DeviceBuf>| {
-            b.map(|x| x.as_mut_ptr() as *mut u8).unwrap_or(std::ptr::null_mut())
+            b.map(|x| x.as_mut_ptr() as *mut u8)
+                .unwrap_or(std::ptr::null_mut())
         };
         let ptr_u16 = |b: Option<&mut DeviceBuf>| {
-            b.map(|x| x.as_mut_ptr() as *mut u16).unwrap_or(std::ptr::null_mut())
+            b.map(|x| x.as_mut_ptr() as *mut u16)
+                .unwrap_or(std::ptr::null_mut())
         };
         let qg_stride = nh * 2 * head_dim;
         let kv_stride = nkv * head_dim;
@@ -1223,10 +1294,12 @@ mod cuda {
         stream: &CudaStream,
     ) -> Result<(), CudaError> {
         let ptr_u8 = |b: Option<&DeviceBuf>| {
-            b.map(|x| x.as_ptr() as *const u8).unwrap_or(std::ptr::null())
+            b.map(|x| x.as_ptr() as *const u8)
+                .unwrap_or(std::ptr::null())
         };
         let ptr_u16 = |b: Option<&DeviceBuf>| {
-            b.map(|x| x.as_ptr() as *const u16).unwrap_or(std::ptr::null())
+            b.map(|x| x.as_ptr() as *const u16)
+                .unwrap_or(std::ptr::null())
         };
         let out_stride = nh * head_dim;
         check(unsafe {
@@ -1281,10 +1354,12 @@ mod cuda {
         stream: &CudaStream,
     ) -> Result<(), CudaError> {
         let ptr_u8 = |b: Option<&mut DeviceBuf>| {
-            b.map(|x| x.as_mut_ptr() as *mut u8).unwrap_or(std::ptr::null_mut())
+            b.map(|x| x.as_mut_ptr() as *mut u8)
+                .unwrap_or(std::ptr::null_mut())
         };
         let ptr_u16 = |b: Option<&mut DeviceBuf>| {
-            b.map(|x| x.as_mut_ptr() as *mut u16).unwrap_or(std::ptr::null_mut())
+            b.map(|x| x.as_mut_ptr() as *mut u16)
+                .unwrap_or(std::ptr::null_mut())
         };
         check(unsafe {
             phonon_qsa_prep_and_kv_append_dev(
@@ -1339,10 +1414,12 @@ mod cuda {
         stream: &CudaStream,
     ) -> Result<(), CudaError> {
         let ptr_u8 = |b: Option<&DeviceBuf>| {
-            b.map(|x| x.as_ptr() as *const u8).unwrap_or(std::ptr::null())
+            b.map(|x| x.as_ptr() as *const u8)
+                .unwrap_or(std::ptr::null())
         };
         let ptr_u16 = |b: Option<&DeviceBuf>| {
-            b.map(|x| x.as_ptr() as *const u16).unwrap_or(std::ptr::null())
+            b.map(|x| x.as_ptr() as *const u16)
+                .unwrap_or(std::ptr::null())
         };
         check(unsafe {
             phonon_qsa_gqa_dev(
@@ -1384,12 +1461,26 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn gemm_f32_host(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize) -> Result<(), CudaError> {
+    pub fn gemm_f32_host(
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), CudaError> {
         if a.len() < m * k || b.len() < n * k || c.len() < m * n {
             return Err(CudaError(1));
         }
         check(unsafe {
-            phonon_gemm_f32_host(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), m as i32, n as i32, k as i32)
+            phonon_gemm_f32_host(
+                a.as_ptr(),
+                b.as_ptr(),
+                c.as_mut_ptr(),
+                m as i32,
+                n as i32,
+                k as i32,
+            )
         })
     }
 
@@ -1414,8 +1505,18 @@ mod cuda {
             )
         })
     }
-    pub fn linear_bf16_w_dev(a_dev: &DeviceBuf, b_bf16_dev: &DeviceBuf, c_dev: &mut DeviceBuf, m: usize, n: usize, k: usize) -> Result<(), CudaError> {
-        if a_dev.len_bytes() < m * k * 4 || b_bf16_dev.len_bytes() < n * k * 2 || c_dev.len_bytes() < m * n * 4 {
+    pub fn linear_bf16_w_dev(
+        a_dev: &DeviceBuf,
+        b_bf16_dev: &DeviceBuf,
+        c_dev: &mut DeviceBuf,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), CudaError> {
+        if a_dev.len_bytes() < m * k * 4
+            || b_bf16_dev.len_bytes() < n * k * 2
+            || c_dev.len_bytes() < m * n * 4
+        {
             return Err(CudaError(1));
         }
         check(unsafe {
@@ -1430,12 +1531,26 @@ mod cuda {
         })
     }
 
-    pub fn gemma_rmsnorm_host(x: &[f32], w: &[f32], out: &mut [f32], rows: usize, dim: usize, eps: f32) -> Result<(), CudaError> {
+    pub fn gemma_rmsnorm_host(
+        x: &[f32],
+        w: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(), CudaError> {
         if x.len() < rows * dim || w.len() < dim || out.len() < rows * dim {
             return Err(CudaError(1));
         }
         check(unsafe {
-            phonon_gemma_rmsnorm_host(x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), rows as i32, dim as i32, eps)
+            phonon_gemma_rmsnorm_host(
+                x.as_ptr(),
+                w.as_ptr(),
+                out.as_mut_ptr(),
+                rows as i32,
+                dim as i32,
+                eps,
+            )
         })
     }
 
@@ -1489,7 +1604,12 @@ mod cuda {
         out: &mut [f32],
         alpha: f32,
     ) -> Result<(), CudaError> {
-        if w_codes.len() < 16 * 32 || w_scales.len() < 16 * 4 || x_codes.len() < 8 * 32 || x_scales.len() < 8 * 4 || out.len() < 8 * 16 {
+        if w_codes.len() < 16 * 32
+            || w_scales.len() < 16 * 4
+            || x_codes.len() < 8 * 32
+            || x_scales.len() < 8 * 4
+            || out.len() < 8 * 16
+        {
             return Err(CudaError(1));
         }
         check(unsafe {
@@ -2435,20 +2555,43 @@ mod cuda {
         Err(CudaError(-1))
     }
     pub struct CudaGraphExec;
-    pub fn stream_begin_capture(_stream: &CudaStream) -> Result<(), CudaError> { Err(CudaError::NoCuda) }
-    pub fn stream_end_capture_instantiate(_stream: &CudaStream) -> Result<CudaGraphExec, CudaError> { Err(CudaError::NoCuda) }
-    pub fn graph_launch(_exec: &CudaGraphExec, _stream: &CudaStream) -> Result<(), CudaError> { Err(CudaError::NoCuda) }
+    pub fn stream_begin_capture(_stream: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError::NoCuda)
+    }
+    pub fn stream_end_capture_instantiate(
+        _stream: &CudaStream,
+    ) -> Result<CudaGraphExec, CudaError> {
+        Err(CudaError::NoCuda)
+    }
+    pub fn graph_launch(_exec: &CudaGraphExec, _stream: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError::NoCuda)
+    }
 
     pub fn event_record(_event: &CudaEvent, _stream: &CudaStream) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
-    pub fn copy_h2d_async(_dst: &mut DeviceBuf, _dst_offset: usize, _src: &[u8], _stream: &CudaStream) -> Result<(), CudaError> {
+    pub fn copy_h2d_async(
+        _dst: &mut DeviceBuf,
+        _dst_offset: usize,
+        _src: &[u8],
+        _stream: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
-    pub fn copy_d2h_async(_src: &DeviceBuf, _src_offset: usize, _dst: &mut [u8], _stream: &CudaStream) -> Result<(), CudaError> {
+    pub fn copy_d2h_async(
+        _src: &DeviceBuf,
+        _src_offset: usize,
+        _dst: &mut [u8],
+        _stream: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
-    pub fn memset_zero_async(_dst: &mut DeviceBuf, _dst_offset: usize, _bytes: usize, _stream: &CudaStream) -> Result<(), CudaError> {
+    pub fn memset_zero_async(
+        _dst: &mut DeviceBuf,
+        _dst_offset: usize,
+        _bytes: usize,
+        _stream: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     pub fn upload_bytes(_host: &[u8]) -> Result<DeviceBuf, CudaError> {
@@ -2470,47 +2613,236 @@ mod cuda {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_dilated_conv_row_dev(
+        _cs: &mut DeviceBuf,
+        _ci: &DeviceBuf,
+        _cw: &DeviceBuf,
+        _g: &DeviceBuf,
+        _r: &DeviceBuf,
+        _o: &mut DeviceBuf,
+        _ri: usize,
+        _ch: usize,
+        _k: usize,
+        _d: usize,
+        _s: usize,
+        _st: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn gdn_conv1d_silu_row_dev(
+        _q: &DeviceBuf,
+        _cs: &mut DeviceBuf,
+        _cw: &DeviceBuf,
+        _qa: &mut DeviceBuf,
+        _ri: usize,
+        _qd: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_recurrence_gated_norm_row_dev(
+        _qa: &DeviceBuf,
+        _a: &DeviceBuf,
+        _b: &DeviceBuf,
+        _z: &DeviceBuf,
+        _al: &DeviceBuf,
+        _dt: &DeviceBuf,
+        _nw: &DeviceBuf,
+        _st: &mut DeviceBuf,
+        _o: &mut DeviceBuf,
+        _ri: usize,
+        _nk: usize,
+        _nv: usize,
+        _dk: usize,
+        _dv: usize,
+        _e: f32,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_prep_and_kv_append_row_dev(
+        _qg: &DeviceBuf,
+        _kr: &DeviceBuf,
+        _vr: &DeviceBuf,
+        _qn: &DeviceBuf,
+        _kn: &DeviceBuf,
+        _qo: &mut DeviceBuf,
+        _go: &mut DeviceBuf,
+        _kc: Option<&mut DeviceBuf>,
+        _ks: Option<&mut DeviceBuf>,
+        _vc: Option<&mut DeviceBuf>,
+        _vs: Option<&mut DeviceBuf>,
+        _kb: Option<&mut DeviceBuf>,
+        _vb: Option<&mut DeviceBuf>,
+        _ri: usize,
+        _sp: usize,
+        _nh: usize,
+        _nkv: usize,
+        _hd: usize,
+        _rd: usize,
+        _th: f64,
+        _eps: f32,
+        _ib: bool,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_row_dev(
+        _q: &DeviceBuf,
+        _g: &DeviceBuf,
+        _kc: Option<&DeviceBuf>,
+        _ks: Option<&DeviceBuf>,
+        _vc: Option<&DeviceBuf>,
+        _vs: Option<&DeviceBuf>,
+        _kb: Option<&DeviceBuf>,
+        _vb: Option<&DeviceBuf>,
+        _pa: &mut DeviceBuf,
+        _pm: &mut DeviceBuf,
+        _pl: &mut DeviceBuf,
+        _o: &mut DeviceBuf,
+        _ri: usize,
+        _sp: usize,
+        _nh: usize,
+        _nkv: usize,
+        _hd: usize,
+        _ms: usize,
+        _ib: bool,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn ple_dilated_conv_row_dev(_cs: &mut DeviceBuf, _ci: &DeviceBuf, _cw: &DeviceBuf, _g: &DeviceBuf, _r: &DeviceBuf, _o: &mut DeviceBuf, _ri: usize, _ch: usize, _k: usize, _d: usize, _s: usize, _st: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
-    pub fn gdn_conv1d_silu_row_dev(_q: &DeviceBuf, _cs: &mut DeviceBuf, _cw: &DeviceBuf, _qa: &mut DeviceBuf, _ri: usize, _qd: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
-    #[allow(clippy::too_many_arguments)]
-    pub fn gdn_recurrence_gated_norm_row_dev(_qa: &DeviceBuf, _a: &DeviceBuf, _b: &DeviceBuf, _z: &DeviceBuf, _al: &DeviceBuf, _dt: &DeviceBuf, _nw: &DeviceBuf, _st: &mut DeviceBuf, _o: &mut DeviceBuf, _ri: usize, _nk: usize, _nv: usize, _dk: usize, _dv: usize, _e: f32, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
-    #[allow(clippy::too_many_arguments)]
-    pub fn qsa_prep_and_kv_append_row_dev(_qg: &DeviceBuf, _kr: &DeviceBuf, _vr: &DeviceBuf, _qn: &DeviceBuf, _kn: &DeviceBuf, _qo: &mut DeviceBuf, _go: &mut DeviceBuf, _kc: Option<&mut DeviceBuf>, _ks: Option<&mut DeviceBuf>, _vc: Option<&mut DeviceBuf>, _vs: Option<&mut DeviceBuf>, _kb: Option<&mut DeviceBuf>, _vb: Option<&mut DeviceBuf>, _ri: usize, _sp: usize, _nh: usize, _nkv: usize, _hd: usize, _rd: usize, _th: f64, _eps: f32, _ib: bool, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
-    #[allow(clippy::too_many_arguments)]
-    pub fn qsa_gqa_row_dev(_q: &DeviceBuf, _g: &DeviceBuf, _kc: Option<&DeviceBuf>, _ks: Option<&DeviceBuf>, _vc: Option<&DeviceBuf>, _vs: Option<&DeviceBuf>, _kb: Option<&DeviceBuf>, _vb: Option<&DeviceBuf>, _pa: &mut DeviceBuf, _pm: &mut DeviceBuf, _pl: &mut DeviceBuf, _o: &mut DeviceBuf, _ri: usize, _sp: usize, _nh: usize, _nkv: usize, _hd: usize, _ms: usize, _ib: bool, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
-
-    pub fn qsa_prep_and_kv_append_dev(_qg: &DeviceBuf, _kr: &DeviceBuf, _vr: &DeviceBuf, _qn: &DeviceBuf, _kn: &DeviceBuf, _qo: &mut DeviceBuf, _go: &mut DeviceBuf, _kc: Option<&mut DeviceBuf>, _ks: Option<&mut DeviceBuf>, _vc: Option<&mut DeviceBuf>, _vs: Option<&mut DeviceBuf>, _kb: Option<&mut DeviceBuf>, _vb: Option<&mut DeviceBuf>, _sp: usize, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _rd: usize, _th: f64, _eps: f32, _ib: bool, _s: &CudaStream) -> Result<(), CudaError> {
+    pub fn qsa_prep_and_kv_append_dev(
+        _qg: &DeviceBuf,
+        _kr: &DeviceBuf,
+        _vr: &DeviceBuf,
+        _qn: &DeviceBuf,
+        _kn: &DeviceBuf,
+        _qo: &mut DeviceBuf,
+        _go: &mut DeviceBuf,
+        _kc: Option<&mut DeviceBuf>,
+        _ks: Option<&mut DeviceBuf>,
+        _vc: Option<&mut DeviceBuf>,
+        _vs: Option<&mut DeviceBuf>,
+        _kb: Option<&mut DeviceBuf>,
+        _vb: Option<&mut DeviceBuf>,
+        _sp: usize,
+        _t: usize,
+        _nh: usize,
+        _nkv: usize,
+        _hd: usize,
+        _rd: usize,
+        _th: f64,
+        _eps: f32,
+        _ib: bool,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn qsa_gqa_dev(_q: &DeviceBuf, _g: &DeviceBuf, _kc: Option<&DeviceBuf>, _ks: Option<&DeviceBuf>, _vc: Option<&DeviceBuf>, _vs: Option<&DeviceBuf>, _kb: Option<&DeviceBuf>, _vb: Option<&DeviceBuf>, _pa: &mut DeviceBuf, _pm: &mut DeviceBuf, _pl: &mut DeviceBuf, _o: &mut DeviceBuf, _sp: usize, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _ms: usize, _ib: bool, _s: &CudaStream) -> Result<(), CudaError> {
+    pub fn qsa_gqa_dev(
+        _q: &DeviceBuf,
+        _g: &DeviceBuf,
+        _kc: Option<&DeviceBuf>,
+        _ks: Option<&DeviceBuf>,
+        _vc: Option<&DeviceBuf>,
+        _vs: Option<&DeviceBuf>,
+        _kb: Option<&DeviceBuf>,
+        _vb: Option<&DeviceBuf>,
+        _pa: &mut DeviceBuf,
+        _pm: &mut DeviceBuf,
+        _pl: &mut DeviceBuf,
+        _o: &mut DeviceBuf,
+        _sp: usize,
+        _t: usize,
+        _nh: usize,
+        _nkv: usize,
+        _hd: usize,
+        _ms: usize,
+        _ib: bool,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
-    pub fn gdn_conv1d_silu_dev(_q: &DeviceBuf, _cs: &mut DeviceBuf, _cw: &DeviceBuf, _qa: &mut DeviceBuf, _t: usize, _qd: usize, _s: &CudaStream) -> Result<(), CudaError> {
+    pub fn gdn_conv1d_silu_dev(
+        _q: &DeviceBuf,
+        _cs: &mut DeviceBuf,
+        _cw: &DeviceBuf,
+        _qa: &mut DeviceBuf,
+        _t: usize,
+        _qd: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_recurrence_gated_norm_dev(_qa: &DeviceBuf, _a: &DeviceBuf, _b: &DeviceBuf, _z: &DeviceBuf, _al: &DeviceBuf, _dt: &DeviceBuf, _nw: &DeviceBuf, _st: &mut DeviceBuf, _o: &mut DeviceBuf, _t: usize, _nk: usize, _nv: usize, _dk: usize, _dv: usize, _e: f32, _s: &CudaStream) -> Result<(), CudaError> {
+    pub fn gdn_recurrence_gated_norm_dev(
+        _qa: &DeviceBuf,
+        _a: &DeviceBuf,
+        _b: &DeviceBuf,
+        _z: &DeviceBuf,
+        _al: &DeviceBuf,
+        _dt: &DeviceBuf,
+        _nw: &DeviceBuf,
+        _st: &mut DeviceBuf,
+        _o: &mut DeviceBuf,
+        _t: usize,
+        _nk: usize,
+        _nv: usize,
+        _dk: usize,
+        _dv: usize,
+        _e: f32,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     pub fn hello_inplace(_buf: &mut [f32]) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn gemm_f32_host(_a: &[f32], _b: &[f32], _c: &mut [f32], _m: usize, _n: usize, _k: usize) -> Result<(), CudaError> {
-        Err(CudaError(-1))
-    }
-    pub fn linear_bf16_w_dev_async(
-        _a: &DeviceBuf, _b: &DeviceBuf, _c: &mut DeviceBuf, _m: usize, _n: usize, _k: usize, _s: &CudaStream
+    pub fn gemm_f32_host(
+        _a: &[f32],
+        _b: &[f32],
+        _c: &mut [f32],
+        _m: usize,
+        _n: usize,
+        _k: usize,
     ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
-    pub fn linear_bf16_w_dev(_a_dev: &DeviceBuf, _b_bf16_dev: &DeviceBuf, _c_dev: &mut DeviceBuf, _m: usize, _n: usize, _k: usize) -> Result<(), CudaError> {
+    pub fn linear_bf16_w_dev_async(
+        _a: &DeviceBuf,
+        _b: &DeviceBuf,
+        _c: &mut DeviceBuf,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
-    pub fn gemma_rmsnorm_host(_x: &[f32], _w: &[f32], _out: &mut [f32], _rows: usize, _dim: usize, _eps: f32) -> Result<(), CudaError> {
+    pub fn linear_bf16_w_dev(
+        _a_dev: &DeviceBuf,
+        _b_bf16_dev: &DeviceBuf,
+        _c_dev: &mut DeviceBuf,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn gemma_rmsnorm_host(
+        _x: &[f32],
+        _w: &[f32],
+        _out: &mut [f32],
+        _rows: usize,
+        _dim: usize,
+        _eps: f32,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     pub fn silu_mul_host(_gate: &[f32], _up: &[f32], _out: &mut [f32]) -> Result<(), CudaError> {
@@ -2529,77 +2861,401 @@ mod cuda {
     ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
-    pub fn nvfp4_mma_tile_test_host(_wc: &[u8], _ws: &[u8], _xc: &[u8], _xs: &[u8], _out: &mut [f32], _alpha: f32) -> Result<(), CudaError> {
+    pub fn nvfp4_mma_tile_test_host(
+        _wc: &[u8],
+        _ws: &[u8],
+        _xc: &[u8],
+        _xs: &[u8],
+        _out: &mut [f32],
+        _alpha: f32,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn nvfp4_grouped_gemm_dev(_ac: &DeviceBuf, _as: &DeviceBuf, _g: &DeviceBuf, _t: &DeviceBuf, _nt: usize, _o: &mut DeviceBuf, _n: usize, _k16: usize, _oc: usize, _s: &CudaStream) -> Result<(), CudaError> {
+    pub fn nvfp4_grouped_gemm_dev(
+        _ac: &DeviceBuf,
+        _as: &DeviceBuf,
+        _g: &DeviceBuf,
+        _t: &DeviceBuf,
+        _nt: usize,
+        _o: &mut DeviceBuf,
+        _n: usize,
+        _k16: usize,
+        _oc: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn nvfp4_quant_grouped_act_dev(_x: &DeviceBuf, _idx: &DeviceBuf, _sc: &DeviceBuf, _ac: &mut DeviceBuf, _as: &mut DeviceBuf, _np: usize, _k16: usize, _s: &CudaStream) -> Result<(), CudaError> {
+    pub fn nvfp4_quant_grouped_act_dev(
+        _x: &DeviceBuf,
+        _idx: &DeviceBuf,
+        _sc: &DeviceBuf,
+        _ac: &mut DeviceBuf,
+        _as: &mut DeviceBuf,
+        _np: usize,
+        _k16: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn nvfp4_silu_mul_quant_dev(_g: &DeviceBuf, _u: &DeviceBuf, _sc: &DeviceBuf, _mc: &mut DeviceBuf, _ms: &mut DeviceBuf, _np: usize, _k16: usize, _s: &CudaStream) -> Result<(), CudaError> {
+    pub fn nvfp4_silu_mul_quant_dev(
+        _g: &DeviceBuf,
+        _u: &DeviceBuf,
+        _sc: &DeviceBuf,
+        _mc: &mut DeviceBuf,
+        _ms: &mut DeviceBuf,
+        _np: usize,
+        _k16: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    pub fn hc_mix_bf16_dev(_hi: &DeviceBuf, _hn: &DeviceBuf, _md: &DeviceBuf, _mu: &DeviceBuf, _nd: &mut DeviceBuf, _gd: &mut DeviceBuf, _gu: &mut DeviceBuf, _mo: &mut DeviceBuf, _t: usize, _hc: usize, _h: usize, _lr: usize, _eps: f32, _s: &CudaStream) -> Result<(), CudaError> {
+    pub fn hc_mix_bf16_dev(
+        _hi: &DeviceBuf,
+        _hn: &DeviceBuf,
+        _md: &DeviceBuf,
+        _mu: &DeviceBuf,
+        _nd: &mut DeviceBuf,
+        _gd: &mut DeviceBuf,
+        _gu: &mut DeviceBuf,
+        _mo: &mut DeviceBuf,
+        _t: usize,
+        _hc: usize,
+        _h: usize,
+        _lr: usize,
+        _eps: f32,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn hc_combine_bf16_dev(_hi: &DeviceBuf, _nd: &DeviceBuf, _bo: &DeviceBuf, _bi: &DeviceBuf, _inj: &mut DeviceBuf, _o: &mut DeviceBuf, _t: usize, _hc: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> {
+    pub fn hc_combine_bf16_dev(
+        _hi: &DeviceBuf,
+        _nd: &DeviceBuf,
+        _bo: &DeviceBuf,
+        _bi: &DeviceBuf,
+        _inj: &mut DeviceBuf,
+        _o: &mut DeviceBuf,
+        _t: usize,
+        _hc: usize,
+        _h: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
-    pub fn moe_weighted_reduce_dev(_d: &DeviceBuf, _sl: &DeviceBuf, _w: &DeviceBuf, _o: &mut DeviceBuf, _nt: usize, _tk: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> {
+    pub fn moe_weighted_reduce_dev(
+        _d: &DeviceBuf,
+        _sl: &DeviceBuf,
+        _w: &DeviceBuf,
+        _o: &mut DeviceBuf,
+        _nt: usize,
+        _tk: usize,
+        _h: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn nvfp4_silu_mul_quant_range_dev(_g: &DeviceBuf, _u: &DeviceBuf, _sc: &DeviceBuf, _mc: &mut DeviceBuf, _ms: &mut DeviceBuf, _off: usize, _np: usize, _k16: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub fn nvfp4_silu_mul_quant_range_dev(
+        _g: &DeviceBuf,
+        _u: &DeviceBuf,
+        _sc: &DeviceBuf,
+        _mc: &mut DeviceBuf,
+        _ms: &mut DeviceBuf,
+        _off: usize,
+        _np: usize,
+        _k16: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn nvfp4_grouped_gemm_meta_ptr(_ac: &DeviceBuf, _as: &DeviceBuf, _g: *const c_void, _t: *const c_void, _nt: usize, _o: &mut DeviceBuf, _n: usize, _k16: usize, _oc: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub unsafe fn nvfp4_grouped_gemm_meta_ptr(
+        _ac: &DeviceBuf,
+        _as: &DeviceBuf,
+        _g: *const c_void,
+        _t: *const c_void,
+        _nt: usize,
+        _o: &mut DeviceBuf,
+        _n: usize,
+        _k16: usize,
+        _oc: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn nvfp4_quant_grouped_act_meta_ptr(_x: &DeviceBuf, _idx: *const u32, _sc: *const f32, _ac: &mut DeviceBuf, _as: &mut DeviceBuf, _np: usize, _k16: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub unsafe fn nvfp4_quant_grouped_act_meta_ptr(
+        _x: &DeviceBuf,
+        _idx: *const u32,
+        _sc: *const f32,
+        _ac: &mut DeviceBuf,
+        _as: &mut DeviceBuf,
+        _np: usize,
+        _k16: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn nvfp4_silu_mul_quant_range_meta_ptr(_g: &DeviceBuf, _u: &DeviceBuf, _sc: *const f32, _mc: &mut DeviceBuf, _ms: &mut DeviceBuf, _off: usize, _np: usize, _k16: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub unsafe fn nvfp4_silu_mul_quant_range_meta_ptr(
+        _g: &DeviceBuf,
+        _u: &DeviceBuf,
+        _sc: *const f32,
+        _mc: &mut DeviceBuf,
+        _ms: &mut DeviceBuf,
+        _off: usize,
+        _np: usize,
+        _k16: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn moe_weighted_reduce_meta_ptr(_d: &DeviceBuf, _sl: *const u32, _w: *const f32, _o: &mut DeviceBuf, _nt: usize, _tk: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub unsafe fn moe_weighted_reduce_meta_ptr(
+        _d: &DeviceBuf,
+        _sl: *const u32,
+        _w: *const f32,
+        _o: &mut DeviceBuf,
+        _nt: usize,
+        _tk: usize,
+        _h: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn nvfp4_fused_gate_up_silu_quant_decode_meta_ptr(_agc: &DeviceBuf, _ags: &DeviceBuf, _auc: &DeviceBuf, _aus: &DeviceBuf, _g: *const c_void, _t: *const c_void, _nt: usize, _ds: *const f32, _mc: &mut DeviceBuf, _ms: &mut DeviceBuf, _i: usize, _k: usize, _oc: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub unsafe fn nvfp4_fused_gate_up_silu_quant_decode_meta_ptr(
+        _agc: &DeviceBuf,
+        _ags: &DeviceBuf,
+        _auc: &DeviceBuf,
+        _aus: &DeviceBuf,
+        _g: *const c_void,
+        _t: *const c_void,
+        _nt: usize,
+        _ds: *const f32,
+        _mc: &mut DeviceBuf,
+        _ms: &mut DeviceBuf,
+        _i: usize,
+        _k: usize,
+        _oc: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn nvfp4_grouped_gemm_decode_direct_meta_ptr(_ac: &DeviceBuf, _as: &DeviceBuf, _g: *const c_void, _t: *const c_void, _nt: usize, _o: &mut DeviceBuf, _n: usize, _k: usize, _oc: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub unsafe fn nvfp4_grouped_gemm_decode_direct_meta_ptr(
+        _ac: &DeviceBuf,
+        _as: &DeviceBuf,
+        _g: *const c_void,
+        _t: *const c_void,
+        _nt: usize,
+        _o: &mut DeviceBuf,
+        _n: usize,
+        _k: usize,
+        _oc: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr(_ac: &DeviceBuf, _as: &DeviceBuf, _g: *const c_void, _t: *const c_void, _nt: usize, _ds: *const f32, _mc: &mut DeviceBuf, _ms: &mut DeviceBuf, _i: usize, _k: usize, _oc: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub unsafe fn nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr(
+        _ac: &DeviceBuf,
+        _as: &DeviceBuf,
+        _g: *const c_void,
+        _t: *const c_void,
+        _nt: usize,
+        _ds: *const f32,
+        _mc: &mut DeviceBuf,
+        _ms: &mut DeviceBuf,
+        _i: usize,
+        _k: usize,
+        _oc: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn nvfp4_grouped_gemm_prefill_bm32_meta_ptr(_ac: &DeviceBuf, _as: &DeviceBuf, _g: *const c_void, _t: *const c_void, _nt: usize, _o: &mut DeviceBuf, _n: usize, _k: usize, _oc: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
-    pub fn silu_mul_dev(_g: &DeviceBuf, _u: &DeviceBuf, _o: &mut DeviceBuf, _n: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
-    pub fn embed_repeat_hc_dev(_e: &DeviceBuf, _h: &mut DeviceBuf, _t: usize, _hc: usize, _hd: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
-    pub fn shared_expert_add_dev(_m: &mut DeviceBuf, _sd: &DeviceBuf, _sg: &DeviceBuf, _t: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub unsafe fn nvfp4_grouped_gemm_prefill_bm32_meta_ptr(
+        _ac: &DeviceBuf,
+        _as: &DeviceBuf,
+        _g: *const c_void,
+        _t: *const c_void,
+        _nt: usize,
+        _o: &mut DeviceBuf,
+        _n: usize,
+        _k: usize,
+        _oc: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn silu_mul_dev(
+        _g: &DeviceBuf,
+        _u: &DeviceBuf,
+        _o: &mut DeviceBuf,
+        _n: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn embed_repeat_hc_dev(
+        _e: &DeviceBuf,
+        _h: &mut DeviceBuf,
+        _t: usize,
+        _hc: usize,
+        _hd: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn shared_expert_add_dev(
+        _m: &mut DeviceBuf,
+        _sd: &DeviceBuf,
+        _sg: &DeviceBuf,
+        _t: usize,
+        _h: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub fn shared_expert_gate_up_silu_sgate_dev(_x: &DeviceBuf, _gw: &DeviceBuf, _uw: &DeviceBuf, _sw: &DeviceBuf, _m: &mut DeviceBuf, _so: &mut DeviceBuf, _t: usize, _i: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub fn shared_expert_gate_up_silu_sgate_dev(
+        _x: &DeviceBuf,
+        _gw: &DeviceBuf,
+        _uw: &DeviceBuf,
+        _sw: &DeviceBuf,
+        _m: &mut DeviceBuf,
+        _so: &mut DeviceBuf,
+        _t: usize,
+        _i: usize,
+        _h: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub fn shared_add_hc_combine_bf16_dev(_hi: &DeviceBuf, _nd: &DeviceBuf, _bo: &mut DeviceBuf, _sd: &DeviceBuf, _sg: &DeviceBuf, _bi: &DeviceBuf, _inj: &mut DeviceBuf, _o: &mut DeviceBuf, _t: usize, _hc: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub fn shared_add_hc_combine_bf16_dev(
+        _hi: &DeviceBuf,
+        _nd: &DeviceBuf,
+        _bo: &mut DeviceBuf,
+        _sd: &DeviceBuf,
+        _sg: &DeviceBuf,
+        _bi: &DeviceBuf,
+        _inj: &mut DeviceBuf,
+        _o: &mut DeviceBuf,
+        _t: usize,
+        _hc: usize,
+        _h: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub fn router_topk_softmax_dev(_l: &DeviceBuf, _oi: &mut DeviceBuf, _ow: &mut DeviceBuf, _t: usize, _ne: usize, _tk: usize, _n: bool, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
-    pub fn argmax_top5_dev(_l: &DeviceBuf, _sc: &mut DeviceBuf, _oi: &mut DeviceBuf, _ol: &mut DeviceBuf, _v: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub fn router_topk_softmax_dev(
+        _l: &DeviceBuf,
+        _oi: &mut DeviceBuf,
+        _ow: &mut DeviceBuf,
+        _t: usize,
+        _ne: usize,
+        _tk: usize,
+        _n: bool,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn argmax_top5_dev(
+        _l: &DeviceBuf,
+        _sc: &mut DeviceBuf,
+        _oi: &mut DeviceBuf,
+        _ol: &mut DeviceBuf,
+        _v: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub fn hc_mix_bf16_offset_dev(_hi: &DeviceBuf, _off: usize, _hn: &DeviceBuf, _md: &DeviceBuf, _mu: &DeviceBuf, _nd: &mut DeviceBuf, _gd: &mut DeviceBuf, _gu: &mut DeviceBuf, _mo: &mut DeviceBuf, _t: usize, _hc: usize, _h: usize, _lr: usize, _eps: f32, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub fn hc_mix_bf16_offset_dev(
+        _hi: &DeviceBuf,
+        _off: usize,
+        _hn: &DeviceBuf,
+        _md: &DeviceBuf,
+        _mu: &DeviceBuf,
+        _nd: &mut DeviceBuf,
+        _gd: &mut DeviceBuf,
+        _gu: &mut DeviceBuf,
+        _mo: &mut DeviceBuf,
+        _t: usize,
+        _hc: usize,
+        _h: usize,
+        _lr: usize,
+        _eps: f32,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub fn ple_gate_dev(_k: &DeviceBuf, _v: &DeviceBuf, _h: &DeviceBuf, _nk: &DeviceBuf, _nq: &DeviceBuf, _nc: &DeviceBuf, _g: &mut DeviceBuf, _ci: &mut DeviceBuf, _t: usize, _hc: usize, _hs: usize, _e: f32, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub fn ple_gate_dev(
+        _k: &DeviceBuf,
+        _v: &DeviceBuf,
+        _h: &DeviceBuf,
+        _nk: &DeviceBuf,
+        _nq: &DeviceBuf,
+        _nc: &DeviceBuf,
+        _g: &mut DeviceBuf,
+        _ci: &mut DeviceBuf,
+        _t: usize,
+        _hc: usize,
+        _hs: usize,
+        _e: f32,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     #[allow(clippy::too_many_arguments)]
-    pub fn ple_dilated_conv_dev(_cs: &mut DeviceBuf, _ci: &DeviceBuf, _cw: &DeviceBuf, _g: &DeviceBuf, _or: &DeviceBuf, _o: &mut DeviceBuf, _t: usize, _ch: usize, _kl: usize, _d: usize, _sl: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub fn ple_dilated_conv_dev(
+        _cs: &mut DeviceBuf,
+        _ci: &DeviceBuf,
+        _cw: &DeviceBuf,
+        _g: &DeviceBuf,
+        _or: &DeviceBuf,
+        _o: &mut DeviceBuf,
+        _t: usize,
+        _ch: usize,
+        _kl: usize,
+        _d: usize,
+        _sl: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
 }
 
 pub use cuda::{
-    alloc_bytes, alloc_pinned_bytes, gdn_conv1d_silu_dev, qsa_gqa_dev, qsa_prep_and_kv_append_dev, gdn_recurrence_gated_norm_dev, ple_dilated_conv_row_dev, gdn_conv1d_silu_row_dev, gdn_recurrence_gated_norm_row_dev, qsa_prep_and_kv_append_row_dev, qsa_gqa_row_dev, mem_get_info, alloc_pinned_wc_bytes, copy_d2d_async, copy_d2h_async, copy_h2d_async, create_event, create_stream,
-    download_bytes, download_f32, event_record, CudaGraphExec, graph_launch, stream_begin_capture, stream_end_capture_instantiate, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
-    hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, linear_bf16_w_dev_async, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
-    moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,
-    alloc_pinned_mapped_bytes, moe_weighted_reduce_meta_ptr, nvfp4_fused_gate_up_silu_quant_decode_meta_ptr, nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_meta_ptr, nvfp4_grouped_gemm_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr, nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr, upload_bytes, upload_f32, w4a4_expert_host,
-    argmax_top5_dev, argmax_top5_row_dev, embed_repeat_hc_dev, gdn_conv1d_silu_step_dev, gdn_decode_split_step_dev, gemma_rmsnorm_dev, hc_add_broadcast_dev, hc_mix_bf16_offset_dev, ple_dilated_conv_dev, ple_dilated_conv_step_dev, ple_gate_dev, router_topk_softmax_dev, shared_add_hc_combine_bf16_dev, shared_expert_add_dev, shared_expert_gate_up_silu_sgate_dev, silu_mul_dev,
+    CudaGraphExec, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes,
+    alloc_pinned_wc_bytes, argmax_top5_dev, argmax_top5_row_dev, copy_d2d_async, copy_d2h_async,
+    copy_h2d_async, create_event, create_stream, download_bytes, download_f32, embed_repeat_hc_dev,
+    event_record, gdn_conv1d_silu_dev, gdn_conv1d_silu_row_dev, gdn_conv1d_silu_step_dev,
+    gdn_decode_split_step_dev, gdn_recurrence_gated_norm_dev, gdn_recurrence_gated_norm_row_dev,
+    gemm_f32_host, gemma_rmsnorm_dev, gemma_rmsnorm_host, graph_launch, hc_add_broadcast_dev,
+    hc_combine_bf16_dev, hc_mix_bf16_dev, hc_mix_bf16_offset_dev, hello_inplace, linear_bf16_w_dev,
+    linear_bf16_w_dev_async, mem_get_info, memset_zero_async, moe_weighted_reduce_dev,
+    moe_weighted_reduce_meta_ptr, nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
+    nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_meta_ptr,
+    nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr,
+    nvfp4_mma_tile_test_host, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,
+    nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr,
+    ple_dilated_conv_dev, ple_dilated_conv_row_dev, ple_dilated_conv_step_dev, ple_gate_dev,
+    qsa_gqa_dev, qsa_gqa_row_dev, qsa_prep_and_kv_append_dev, qsa_prep_and_kv_append_row_dev,
+    router_topk_softmax_dev, shared_add_hc_combine_bf16_dev, shared_expert_add_dev,
+    shared_expert_gate_up_silu_sgate_dev, silu_mul_dev, silu_mul_host, stream_begin_capture,
+    stream_end_capture_instantiate, stream_sync, stream_wait_event, sync, upload_bytes, upload_f32,
+    w4a4_expert_host,
 };
 
 #[cfg(test)]
@@ -2678,6 +3334,9 @@ mod tests {
         let (free, total) = mem_get_info().expect("mem_get_info");
         assert!(free > 0, "expected positive free VRAM, got {free}");
         assert!(free <= total, "expected free ({free}) <= total ({total})");
-        assert!(total >= 1024 * 1024 * 1024, "expected >= 1 GiB total VRAM, got {total}");
+        assert!(
+            total >= 1024 * 1024 * 1024,
+            "expected >= 1 GiB total VRAM, got {total}"
+        );
     }
 }

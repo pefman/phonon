@@ -368,11 +368,9 @@ pub fn linear_bf16_gpu_dev(
     phonon_kernels::linear_bf16_w_dev(&a_dev, w_bf16_dev, &mut c_dev, m, n, k)
         .map_err(|e| EngineError::Cuda(e.to_string()))?;
     let mut out = vec![0.0f32; m * n];
-    phonon_kernels::download_f32(&c_dev, &mut out)
-        .map_err(|e| EngineError::Cuda(e.to_string()))?;
+    phonon_kernels::download_f32(&c_dev, &mut out).map_err(|e| EngineError::Cuda(e.to_string()))?;
     Ok(out)
 }
-
 
 /// Persistent GPU scratch workspace for hyper-connection hc_mix and hc_combine (v0.3.0 Task 7b).
 pub struct HcWorkspace {
@@ -393,7 +391,12 @@ pub struct HcWorkspace {
 }
 
 impl HcWorkspace {
-    pub fn new(hc_count: usize, hidden: usize, lowrank: usize, max_chunk_tokens: usize) -> EngineResult<Self> {
+    pub fn new(
+        hc_count: usize,
+        hidden: usize,
+        lowrank: usize,
+        max_chunk_tokens: usize,
+    ) -> EngineResult<Self> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let hdim = hc_count * hidden;
         Ok(Self {
@@ -402,15 +405,24 @@ impl HcWorkspace {
             lowrank,
             max_chunk_tokens,
             stream: phonon_kernels::create_stream().map_err(map_err)?,
-            hyper_in_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hdim * 4).map_err(map_err)?,
-            normed_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hdim * 4).map_err(map_err)?,
-            gate_down_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * lowrank * 4).map_err(map_err)?,
-            gate_up_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hdim * 4).map_err(map_err)?,
-            mixed_out_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hidden * 4).map_err(map_err)?,
-            block_out_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hidden * 4).map_err(map_err)?,
-            inj_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hc_count * 4).map_err(map_err)?,
-            combine_out_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hdim * 4).map_err(map_err)?,
-            pinned_io: phonon_kernels::alloc_pinned_bytes(max_chunk_tokens * hdim * 4).map_err(map_err)?,
+            hyper_in_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hdim * 4)
+                .map_err(map_err)?,
+            normed_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hdim * 4)
+                .map_err(map_err)?,
+            gate_down_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * lowrank * 4)
+                .map_err(map_err)?,
+            gate_up_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hdim * 4)
+                .map_err(map_err)?,
+            mixed_out_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hidden * 4)
+                .map_err(map_err)?,
+            block_out_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hidden * 4)
+                .map_err(map_err)?,
+            inj_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hc_count * 4)
+                .map_err(map_err)?,
+            combine_out_dev: phonon_kernels::alloc_bytes(max_chunk_tokens * hdim * 4)
+                .map_err(map_err)?,
+            pinned_io: phonon_kernels::alloc_pinned_bytes(max_chunk_tokens * hdim * 4)
+                .map_err(map_err)?,
         })
     }
 
@@ -433,9 +445,17 @@ impl HcWorkspace {
         while start < t {
             let ct = (t - start).min(self.max_chunk_tokens);
             let hi = &hyper_input[start * hdim..(start + ct) * hdim];
-            let hi_bytes = unsafe { std::slice::from_raw_parts(hi.as_ptr() as *const u8, std::mem::size_of_val(hi)) };
+            let hi_bytes = unsafe {
+                std::slice::from_raw_parts(hi.as_ptr() as *const u8, std::mem::size_of_val(hi))
+            };
             self.pinned_io.as_mut_slice()[..hi_bytes.len()].copy_from_slice(hi_bytes);
-            phonon_kernels::copy_h2d_async(&mut self.hyper_in_dev, 0, &self.pinned_io.as_slice()[..hi_bytes.len()], &self.stream).map_err(map_err)?;
+            phonon_kernels::copy_h2d_async(
+                &mut self.hyper_in_dev,
+                0,
+                &self.pinned_io.as_slice()[..hi_bytes.len()],
+                &self.stream,
+            )
+            .map_err(map_err)?;
 
             phonon_kernels::hc_mix_bf16_dev(
                 &self.hyper_in_dev,
@@ -452,18 +472,35 @@ impl HcWorkspace {
                 self.lowrank,
                 eps,
                 &self.stream,
-            ).map_err(map_err)?;
+            )
+            .map_err(map_err)?;
 
             let mix_bytes = ct * self.hidden * 4;
-            phonon_kernels::copy_d2h_async(&self.mixed_out_dev, 0, &mut self.pinned_io.as_mut_slice()[..mix_bytes], &self.stream).map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(
+                &self.mixed_out_dev,
+                0,
+                &mut self.pinned_io.as_mut_slice()[..mix_bytes],
+                &self.stream,
+            )
+            .map_err(map_err)?;
             phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
-            let mix_f32 = unsafe { std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, ct * self.hidden) };
+            let mix_f32 = unsafe {
+                std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, ct * self.hidden)
+            };
             mixed_all[start * self.hidden..(start + ct) * self.hidden].copy_from_slice(mix_f32);
 
             let norm_bytes = ct * hdim * 4;
-            phonon_kernels::copy_d2h_async(&self.normed_dev, 0, &mut self.pinned_io.as_mut_slice()[..norm_bytes], &self.stream).map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(
+                &self.normed_dev,
+                0,
+                &mut self.pinned_io.as_mut_slice()[..norm_bytes],
+                &self.stream,
+            )
+            .map_err(map_err)?;
             phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
-            let norm_f32 = unsafe { std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, ct * hdim) };
+            let norm_f32 = unsafe {
+                std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, ct * hdim)
+            };
             normed_all[start * hdim..(start + ct) * hdim].copy_from_slice(norm_f32);
 
             start += ct;
@@ -491,20 +528,44 @@ impl HcWorkspace {
             let hn = &hyper_input_normed[start * hdim..(start + ct) * hdim];
             let bo = &block_output[start * self.hidden..(start + ct) * self.hidden];
 
-            let hi_b = unsafe { std::slice::from_raw_parts(hi.as_ptr() as *const u8, std::mem::size_of_val(hi)) };
-            let hn_b = unsafe { std::slice::from_raw_parts(hn.as_ptr() as *const u8, std::mem::size_of_val(hn)) };
-            let bo_b = unsafe { std::slice::from_raw_parts(bo.as_ptr() as *const u8, std::mem::size_of_val(bo)) };
+            let hi_b = unsafe {
+                std::slice::from_raw_parts(hi.as_ptr() as *const u8, std::mem::size_of_val(hi))
+            };
+            let hn_b = unsafe {
+                std::slice::from_raw_parts(hn.as_ptr() as *const u8, std::mem::size_of_val(hn))
+            };
+            let bo_b = unsafe {
+                std::slice::from_raw_parts(bo.as_ptr() as *const u8, std::mem::size_of_val(bo))
+            };
 
             self.pinned_io.as_mut_slice()[..hi_b.len()].copy_from_slice(hi_b);
-            phonon_kernels::copy_h2d_async(&mut self.hyper_in_dev, 0, &self.pinned_io.as_slice()[..hi_b.len()], &self.stream).map_err(map_err)?;
+            phonon_kernels::copy_h2d_async(
+                &mut self.hyper_in_dev,
+                0,
+                &self.pinned_io.as_slice()[..hi_b.len()],
+                &self.stream,
+            )
+            .map_err(map_err)?;
             phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
 
             self.pinned_io.as_mut_slice()[..hn_b.len()].copy_from_slice(hn_b);
-            phonon_kernels::copy_h2d_async(&mut self.normed_dev, 0, &self.pinned_io.as_slice()[..hn_b.len()], &self.stream).map_err(map_err)?;
+            phonon_kernels::copy_h2d_async(
+                &mut self.normed_dev,
+                0,
+                &self.pinned_io.as_slice()[..hn_b.len()],
+                &self.stream,
+            )
+            .map_err(map_err)?;
             phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
 
             self.pinned_io.as_mut_slice()[..bo_b.len()].copy_from_slice(bo_b);
-            phonon_kernels::copy_h2d_async(&mut self.block_out_dev, 0, &self.pinned_io.as_slice()[..bo_b.len()], &self.stream).map_err(map_err)?;
+            phonon_kernels::copy_h2d_async(
+                &mut self.block_out_dev,
+                0,
+                &self.pinned_io.as_slice()[..bo_b.len()],
+                &self.stream,
+            )
+            .map_err(map_err)?;
 
             phonon_kernels::hc_combine_bf16_dev(
                 &self.hyper_in_dev,
@@ -517,12 +578,21 @@ impl HcWorkspace {
                 self.hc_count,
                 self.hidden,
                 &self.stream,
-            ).map_err(map_err)?;
+            )
+            .map_err(map_err)?;
 
             let out_bytes = ct * hdim * 4;
-            phonon_kernels::copy_d2h_async(&self.combine_out_dev, 0, &mut self.pinned_io.as_mut_slice()[..out_bytes], &self.stream).map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(
+                &self.combine_out_dev,
+                0,
+                &mut self.pinned_io.as_mut_slice()[..out_bytes],
+                &self.stream,
+            )
+            .map_err(map_err)?;
             phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
-            let out_f32 = unsafe { std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, ct * hdim) };
+            let out_f32 = unsafe {
+                std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, ct * hdim)
+            };
             out_all[start * hdim..(start + ct) * hdim].copy_from_slice(out_f32);
 
             start += ct;
@@ -659,9 +729,7 @@ impl HcWorkspace {
         )
         .map_err(map_err)
     }
-
 }
-
 
 /// Persistent GPU scratch workspace for BF16-weight dense linear layers (zero per-call cudaMalloc/cudaFree).
 pub struct LinearWorkspace {
@@ -706,18 +774,36 @@ impl LinearWorkspace {
         }
         let a_slice = unsafe { std::slice::from_raw_parts(a_host.as_ptr() as *const u8, a_bytes) };
         self.pinned_io.as_mut_slice()[..a_bytes].copy_from_slice(a_slice);
-        phonon_kernels::copy_h2d_async(&mut self.a_dev, 0, &self.pinned_io.as_slice()[..a_bytes], &self.stream)
-            .map_err(map_err)?;
-        phonon_kernels::linear_bf16_w_dev_async(&self.a_dev, w_bf16_dev, &mut self.c_dev, m, n, k, &self.stream)
-            .map_err(map_err)?;
-        phonon_kernels::copy_d2h_async(&self.c_dev, 0, &mut self.pinned_io.as_mut_slice()[..c_bytes], &self.stream)
-            .map_err(map_err)?;
+        phonon_kernels::copy_h2d_async(
+            &mut self.a_dev,
+            0,
+            &self.pinned_io.as_slice()[..a_bytes],
+            &self.stream,
+        )
+        .map_err(map_err)?;
+        phonon_kernels::linear_bf16_w_dev_async(
+            &self.a_dev,
+            w_bf16_dev,
+            &mut self.c_dev,
+            m,
+            n,
+            k,
+            &self.stream,
+        )
+        .map_err(map_err)?;
+        phonon_kernels::copy_d2h_async(
+            &self.c_dev,
+            0,
+            &mut self.pinned_io.as_mut_slice()[..c_bytes],
+            &self.stream,
+        )
+        .map_err(map_err)?;
         phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
-        let out_f32 = unsafe { std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, m * n) };
+        let out_f32 =
+            unsafe { std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, m * n) };
         Ok(out_f32.to_vec())
     }
 }
-
 
 /// Persistent unified GPU activation workspace for zero-round-trip chained forward passes (v0.6.0).
 pub struct ChainWorkspace {
@@ -736,11 +822,11 @@ pub struct ChainWorkspace {
     pub ple_gated_dev: phonon_kernels::DeviceBuf,
     pub ple_conv_in_dev: phonon_kernels::DeviceBuf,
     // Attention projection scratch (shared by GDN and QSA)
-    pub attn_qkv_dev: phonon_kernels::DeviceBuf,   // [T, 8192] (GDN qkv or QSA q_gate)
-    pub attn_a_dev: phonon_kernels::DeviceBuf,     // [T, 512]  (GDN a [32] or QSA k [512])
-    pub attn_b_dev: phonon_kernels::DeviceBuf,     // [T, 512]  (GDN b [32] or QSA v [512])
-    pub attn_z_dev: phonon_kernels::DeviceBuf,     // [T, 4096] (GDN z)
-    pub attn_core_dev: phonon_kernels::DeviceBuf,  // [T, 4096] (GDN/QSA core out)
+    pub attn_qkv_dev: phonon_kernels::DeviceBuf, // [T, 8192] (GDN qkv or QSA q_gate)
+    pub attn_a_dev: phonon_kernels::DeviceBuf,   // [T, 512]  (GDN a [32] or QSA k [512])
+    pub attn_b_dev: phonon_kernels::DeviceBuf,   // [T, 512]  (GDN b [32] or QSA v [512])
+    pub attn_z_dev: phonon_kernels::DeviceBuf,   // [T, 4096] (GDN z)
+    pub attn_core_dev: phonon_kernels::DeviceBuf, // [T, 4096] (GDN/QSA core out)
     // Router & shared expert scratch
     pub router_logits_dev: phonon_kernels::DeviceBuf,
     pub routed_ids_dev: phonon_kernels::DeviceBuf,
@@ -821,8 +907,10 @@ impl ChainWorkspace {
             argmax_ids_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
             argmax_lps_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
             pinned_io: phonon_kernels::alloc_pinned_bytes(io_bytes).map_err(map_err)?,
-            pinned_router_ids: phonon_kernels::alloc_pinned_bytes(t * top_k * 4).map_err(map_err)?,
-            pinned_router_weights: phonon_kernels::alloc_pinned_bytes(t * top_k * 4).map_err(map_err)?,
+            pinned_router_ids: phonon_kernels::alloc_pinned_bytes(t * top_k * 4)
+                .map_err(map_err)?,
+            pinned_router_weights: phonon_kernels::alloc_pinned_bytes(t * top_k * 4)
+                .map_err(map_err)?,
             pinned_top5: phonon_kernels::alloc_pinned_bytes(64).map_err(map_err)?,
             cuda_graphs_enabled: std::env::var("PHONON_CUDA_GRAPHS").ok().as_deref() != Some("0"),
             decode_gdn_pre_router: Vec::new(),
@@ -833,7 +921,11 @@ impl ChainWorkspace {
     }
 
     /// Allocate multi-row LM-head output + argmax buffers for continuous batching (max_running > 1).
-    pub fn alloc_batch_buffers(&mut self, max_running: usize, vocab_size: usize) -> EngineResult<usize> {
+    pub fn alloc_batch_buffers(
+        &mut self,
+        max_running: usize,
+        vocab_size: usize,
+    ) -> EngineResult<usize> {
         if max_running <= 1 {
             return Ok(0);
         }
@@ -846,5 +938,4 @@ impl ChainWorkspace {
         self.batch_lps_dev = Some(phonon_kernels::alloc_bytes(lps_bytes).map_err(map_err)?);
         Ok(logits_bytes + ids_bytes + lps_bytes)
     }
-
 }

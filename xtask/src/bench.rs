@@ -73,18 +73,24 @@ pub struct S6PromptResult {
 pub fn s6_fixed_prompts() -> Vec<(&'static str, String, usize)> {
     let short_chat = "Explain in three concise sentences why Blackwell GPUs accelerate NVFP4 matrix multiplication.".to_string();
     let mid_para = "In a Mixture-of-Experts transformer, each token routes to a small subset of feed-forward experts while dense attention and hyper-connection layers run on every token. Keeping expert weights quantized in NVFP4 with per-16-element E4M3 scales reduces memory footprint and PCIe transfer volume by nearly fourfold compared to BF16. ";
-    let mid_chat = format!("Summarize the key systems trade-off described below:
+    let mid_chat = format!(
+        "Summarize the key systems trade-off described below:
 
-{}", mid_para.repeat(31));
+{}",
+        mid_para.repeat(31)
+    );
     let code = "Write a clean, idiomatic Rust function pub fn grouped_prefix_sum(counts: &[usize]) -> Vec<usize> that returns exclusive prefix sums of length counts.len() + 1, plus a unit test covering empty and multi-element slices.
 
 ".to_string();
     let math = "Solve step by step: A GPU transfers 540 MiB of expert weights per decode token over PCIe at 21.87 GB/s. If non-MoE layers take 25 ms per token and MoE compute overlaps completely with PCIe DMA, what is the resulting decode throughput in tokens per second?".to_string();
-    let long_context = format!("Read the technical log below and state the exact bottleneck identified at the end.
+    let long_context = format!(
+        "Read the technical log below and state the exact bottleneck identified at the end.
 
 {}
 Final measurement: PCIe H2D DMA is 25.9 ms per token at 21.87 GB/s.
-Question: What is the exact PCIe H2D DMA time per token?", mid_para.repeat(122));
+Question: What is the exact PCIe H2D DMA time per token?",
+        mid_para.repeat(122)
+    );
     vec![
         ("short-chat", short_chat, 64),
         ("mid-chat", mid_chat, 64),
@@ -102,7 +108,6 @@ pub fn min_max(xs: &[f64]) -> (f64, f64) {
     let hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     (lo, hi)
 }
-
 
 /// Write one phase-0 stub benchmark log entry `<out_dir>/<label>.md`.
 pub fn write_entry(out_dir: &Path, label: &str) -> std::io::Result<PathBuf> {
@@ -255,9 +260,12 @@ pub fn write_engine_entry(
     let mut s6_results = Vec::new();
     let mut sampled_preview = None;
     if full_opts.full_s6 {
-        let tok = phonon_engine::tokenizer::Tok::load(tok_dir).map_err(|e| format!("load tok: {e}"))?;
+        let tok =
+            phonon_engine::tokenizer::Tok::load(tok_dir).map_err(|e| format!("load tok: {e}"))?;
         for (name, text, gen_tok) in s6_fixed_prompts() {
-            let mut pids = tok.encode_ids(&text).map_err(|e| format!("encode {name}: {e}"))?;
+            let mut pids = tok
+                .encode_ids(&text)
+                .map_err(|e| format!("encode {name}: {e}"))?;
             if pids.len() > 7900 {
                 pids.truncate(7900);
             }
@@ -303,7 +311,9 @@ pub fn write_engine_entry(
 
         // 1 fixed-seed sampled run (seed=42, temp=0.7, top_p=0.9) on short-chat
         let (s_name, s_text, _) = &s6_fixed_prompts()[0];
-        let s_pids = tok.encode_ids(s_text).map_err(|e| format!("encode {s_name}: {e}"))?;
+        let s_pids = tok
+            .encode_ids(s_text)
+            .map_err(|e| format!("encode {s_name}: {e}"))?;
         let mut hooks = HookBus::disabled();
         let s_out = engine
             .generate(
@@ -324,7 +334,6 @@ pub fn write_engine_entry(
         let decoded = tok.decode_ids(&s_out.token_ids).unwrap_or_default();
         sampled_preview = Some(decoded.replace("\n", " "));
     }
-
 
     let residency_stats = engine.residency_stats();
     drop(engine);
@@ -392,7 +401,13 @@ pub fn write_engine_entry(
 
     fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     let path = out_dir.join(format!("{label}.md"));
-    let body = render_engine(label, &snapshot(), &metrics, Some(&golden_report), full_opts);
+    let body = render_engine(
+        label,
+        &snapshot(),
+        &metrics,
+        Some(&golden_report),
+        full_opts,
+    );
     fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -469,15 +484,27 @@ pub fn render_engine(
     let (pf_lo, pf_hi) = min_max(&m.per_run_prefill);
     let (dc_lo, dc_hi) = min_max(&m.per_run_decode);
     let d_pf = match full_opts.prev_prefill_tok_s {
-        Some(prev) if prev > 0.0 => format!("{:.2}x vs {}", m.prefill_tok_s / prev, full_opts.prev_label.as_deref().unwrap_or("prev")),
+        Some(prev) if prev > 0.0 => format!(
+            "{:.2}x vs {}",
+            m.prefill_tok_s / prev,
+            full_opts.prev_label.as_deref().unwrap_or("prev")
+        ),
         _ => "baseline".to_string(),
     };
     let d_dc = match full_opts.prev_decode_tok_s {
-        Some(prev) if prev > 0.0 => format!("{:.2}x vs {}", m.decode_tok_s / prev, full_opts.prev_label.as_deref().unwrap_or("prev")),
+        Some(prev) if prev > 0.0 => format!(
+            "{:.2}x vs {}",
+            m.decode_tok_s / prev,
+            full_opts.prev_label.as_deref().unwrap_or("prev")
+        ),
         _ => "baseline".to_string(),
     };
     let d_tt = match full_opts.prev_ttft_ms {
-        Some(prev) if prev > 0.0 => format!("{:.2}x faster vs {}", prev / m.ttft_ms.max(1e-6), full_opts.prev_label.as_deref().unwrap_or("prev")),
+        Some(prev) if prev > 0.0 => format!(
+            "{:.2}x faster vs {}",
+            prev / m.ttft_ms.max(1e-6),
+            full_opts.prev_label.as_deref().unwrap_or("prev")
+        ),
         _ => "baseline".to_string(),
     };
     md.push_str(&format!(
@@ -606,7 +633,9 @@ pub fn render_engine(
         ));
     }
 
-    md.push_str("\nHistory is append-only: `docs/benchmarks/vX.Y.Z-<commit>.md` (PLAN.md §5–§6).\n");
+    md.push_str(
+        "\nHistory is append-only: `docs/benchmarks/vX.Y.Z-<commit>.md` (PLAN.md §5–§6).\n",
+    );
     if let Some(opt) = &full_opts.opt_note {
         md.push_str(&format!("\n- **Linked OPT note:** {opt}\n"));
     }
@@ -617,15 +646,23 @@ pub fn render_engine(
         for r in &m.s6_results {
             md.push_str(&format!(
                 "| {} | {} | {} | {:.2} ({:.2}-{:.2}) | {:.2} ({:.2}-{:.2}) | {:.1} |\n",
-                r.name, r.prompt_tokens, r.gen_tokens,
-                r.prefill_tok_s_med, r.prefill_tok_s_min, r.prefill_tok_s_max,
-                r.decode_tok_s_med, r.decode_tok_s_min, r.decode_tok_s_max,
+                r.name,
+                r.prompt_tokens,
+                r.gen_tokens,
+                r.prefill_tok_s_med,
+                r.prefill_tok_s_min,
+                r.prefill_tok_s_max,
+                r.decode_tok_s_med,
+                r.decode_tok_s_min,
+                r.decode_tok_s_max,
                 r.ttft_ms_med
             ));
         }
     }
     if let Some(preview) = &m.sampled_preview {
-        md.push_str(&format!("\n## Sampled run (seed 42, temp 0.7, top_p 0.9)\n\n> {preview}\n"));
+        md.push_str(&format!(
+            "\n## Sampled run (seed 42, temp 0.7, top_p 0.9)\n\n> {preview}\n"
+        ));
     }
     md
 }
@@ -797,7 +834,7 @@ mod tests {
             per_run_decode: vec![3.2, 3.25, 3.25, 3.3, 3.2],
             per_prompt_prefill_ms: vec![(0, 11, 3100.0), (1, 5, 1400.0), (2, 11, 3000.0)],
             per_prompt_decode_tok_s: vec![(0, 64, 3.20), (1, 64, 3.25), (2, 64, 3.30)],
-                    s6_results: vec![],
+            s6_results: vec![],
             sampled_preview: None,
         };
         let md = render_engine("v0.2.0-deadbee", &snap, &m, None, &FullBenchOpts::default());

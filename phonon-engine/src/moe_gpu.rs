@@ -10,13 +10,15 @@
 use std::collections::BTreeMap;
 
 use phonon_kernels::{
-    alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async,
-    create_event, create_stream, event_record, moe_weighted_reduce_dev, moe_weighted_reduce_meta_ptr,
-    nvfp4_fused_gate_up_silu_quant_decode_meta_ptr, nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr,
-    nvfp4_grouped_gemm_decode_direct_meta_ptr, nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr,
-    nvfp4_grouped_gemm_prefill_bm32_meta_ptr, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,
-    nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_meta_ptr, stream_sync, stream_wait_event, CudaEvent,
-    CudaStream, DeviceBuf, MappedPinnedBuf, Nvfp4GateUpDesc, Nvfp4GroupDesc, Nvfp4TileWork, PinnedBuf,
+    CudaEvent, CudaStream, DeviceBuf, MappedPinnedBuf, Nvfp4GateUpDesc, Nvfp4GroupDesc,
+    Nvfp4TileWork, PinnedBuf, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes,
+    alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
+    event_record, moe_weighted_reduce_dev, moe_weighted_reduce_meta_ptr,
+    nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
+    nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_meta_ptr,
+    nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr,
+    nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr, nvfp4_silu_mul_quant_dev,
+    nvfp4_silu_mul_quant_range_meta_ptr, stream_sync, stream_wait_event,
 };
 
 use crate::expert_pool::{ExpertLoc, ExpertPool};
@@ -44,11 +46,7 @@ pub struct GroupedRouting {
 }
 
 /// Group routed (token, slot) -> expert_id assignments into contiguous per-expert buckets.
-pub fn build_expert_buckets(
-    routed_ids: &[u32],
-    num_tokens: usize,
-    top_k: usize,
-) -> GroupedRouting {
+pub fn build_expert_buckets(routed_ids: &[u32], num_tokens: usize, top_k: usize) -> GroupedRouting {
     assert_eq!(routed_ids.len(), num_tokens * top_k);
     let mut by_expert: BTreeMap<u32, Vec<(u32, usize)>> = BTreeMap::new();
     for tok in 0..num_tokens {
@@ -201,7 +199,11 @@ struct CopyPoolState {
 
 struct CopyPool {
     num_threads: usize,
-    shared: std::sync::Arc<(std::sync::Mutex<CopyPoolState>, std::sync::Condvar, std::sync::Condvar)>,
+    shared: std::sync::Arc<(
+        std::sync::Mutex<CopyPoolState>,
+        std::sync::Condvar,
+        std::sync::Condvar,
+    )>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -252,7 +254,11 @@ impl CopyPool {
                 }
             }));
         }
-        Self { num_threads: n, shared, workers }
+        Self {
+            num_threads: n,
+            shared,
+            workers,
+        }
     }
 
     fn execute(&self, jobs: Vec<CopyJob>) {
@@ -261,7 +267,9 @@ impl CopyPool {
         }
         if self.num_threads <= 1 || jobs.len() <= 1 {
             for j in &jobs {
-                unsafe { std::ptr::copy_nonoverlapping(j.src, j.dst, j.len); }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(j.src, j.dst, j.len);
+                }
             }
             return;
         }
@@ -411,8 +419,10 @@ impl MoeWorkspace {
         let groups_gate_dev = alloc_bytes(max_descs * desc_size).map_err(map_err)?;
         let groups_up_dev = alloc_bytes(max_descs * desc_size).map_err(map_err)?;
         let groups_down_dev = alloc_bytes(max_descs * desc_size).map_err(map_err)?;
-        let tiles_inter_dev = alloc_bytes(max_tiles_inter.max(1024) * tile_size).map_err(map_err)?;
-        let tiles_hidden_dev = alloc_bytes(max_tiles_hidden.max(1024) * tile_size).map_err(map_err)?;
+        let tiles_inter_dev =
+            alloc_bytes(max_tiles_inter.max(1024) * tile_size).map_err(map_err)?;
+        let tiles_hidden_dev =
+            alloc_bytes(max_tiles_hidden.max(1024) * tile_size).map_err(map_err)?;
 
         let pinned_io = alloc_pinned_bytes(legacy_t * hidden * 4).map_err(map_err)?;
         let pinned_meta = alloc_pinned_mapped_bytes(8 * 1024 * 1024).map_err(map_err)?;
@@ -505,17 +515,12 @@ impl MoeWorkspace {
             let chunk_t = (num_tokens - tok_start).min(self.max_chunk_tokens.min(64));
             let in_slice = &mlp_in[tok_start * self.hidden..(tok_start + chunk_t) * self.hidden];
             let id_slice = &routed_ids[tok_start * self.top_k..(tok_start + chunk_t) * self.top_k];
-            let w_slice = &routed_weights[tok_start * self.top_k..(tok_start + chunk_t) * self.top_k];
-            let out_slice = &mut full_out[tok_start * self.hidden..(tok_start + chunk_t) * self.hidden];
+            let w_slice =
+                &routed_weights[tok_start * self.top_k..(tok_start + chunk_t) * self.top_k];
+            let out_slice =
+                &mut full_out[tok_start * self.hidden..(tok_start + chunk_t) * self.hidden];
             self.forward_chunk(
-                weights,
-                pool,
-                layer_idx,
-                in_slice,
-                id_slice,
-                w_slice,
-                chunk_t,
-                out_slice,
+                weights, pool, layer_idx, in_slice, id_slice, w_slice, chunk_t, out_slice,
             )?;
             tok_start += chunk_t;
         }
@@ -548,11 +553,41 @@ impl MoeWorkspace {
             std::slice::from_raw_parts(tw.as_ptr() as *const u8, std::mem::size_of_val(tw))
         };
 
-        copy_h2d_async(&mut self.groups_gate_dev, 0, as_bytes_desc(gate_descs), &self.compute_stream).map_err(map_err)?;
-        copy_h2d_async(&mut self.groups_up_dev, 0, as_bytes_desc(up_descs), &self.compute_stream).map_err(map_err)?;
-        copy_h2d_async(&mut self.groups_down_dev, 0, as_bytes_desc(down_descs), &self.compute_stream).map_err(map_err)?;
-        copy_h2d_async(&mut self.tiles_inter_dev, 0, as_bytes_tile(&tiles_inter), &self.compute_stream).map_err(map_err)?;
-        copy_h2d_async(&mut self.tiles_hidden_dev, 0, as_bytes_tile(&tiles_hidden), &self.compute_stream).map_err(map_err)?;
+        copy_h2d_async(
+            &mut self.groups_gate_dev,
+            0,
+            as_bytes_desc(gate_descs),
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
+        copy_h2d_async(
+            &mut self.groups_up_dev,
+            0,
+            as_bytes_desc(up_descs),
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
+        copy_h2d_async(
+            &mut self.groups_down_dev,
+            0,
+            as_bytes_desc(down_descs),
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
+        copy_h2d_async(
+            &mut self.tiles_inter_dev,
+            0,
+            as_bytes_tile(&tiles_inter),
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
+        copy_h2d_async(
+            &mut self.tiles_hidden_dev,
+            0,
+            as_bytes_tile(&tiles_hidden),
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
 
         nvfp4_grouped_gemm_dev(
             &self.act_gate_codes_dev,
@@ -622,15 +657,21 @@ impl MoeWorkspace {
         layer_idx: usize,
         buckets: &[ExpertBucket],
         base_ptrs: &[*const u8],
-    ) -> EngineResult<(Vec<Nvfp4GroupDesc>, Vec<Nvfp4GroupDesc>, Vec<Nvfp4GroupDesc>)> {
+    ) -> EngineResult<(
+        Vec<Nvfp4GroupDesc>,
+        Vec<Nvfp4GroupDesc>,
+        Vec<Nvfp4GroupDesc>,
+    )> {
         let n = buckets.len();
         let mut gate_descs = Vec::with_capacity(n);
         let mut up_descs = Vec::with_capacity(n);
         let mut down_descs = Vec::with_capacity(n);
         for (b, &e_ptr) in buckets.iter().zip(base_ptrs.iter()) {
-            let erec = weights.expert_record(layer_idx, b.expert_id as usize).ok_or_else(|| {
-                EngineError::Invalid(format!("missing expert ({layer_idx}, {})", b.expert_id))
-            })?;
+            let erec = weights
+                .expert_record(layer_idx, b.expert_id as usize)
+                .ok_or_else(|| {
+                    EngineError::Invalid(format!("missing expert ({layer_idx}, {})", b.expert_id))
+                })?;
             unsafe {
                 gate_descs.push(Nvfp4GroupDesc {
                     w_codes: e_ptr.add(self.layout.gate_codes_off),
@@ -672,7 +713,9 @@ impl MoeWorkspace {
     ) -> EngineResult<()> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let stride = self.layout.stride_bytes;
-        let has_ssd = chunk.iter().any(|(_, loc)| matches!(loc, ExpertLoc::Ssd { .. }));
+        let has_ssd = chunk
+            .iter()
+            .any(|(_, loc)| matches!(loc, ExpertLoc::Ssd { .. }));
 
         if slot_used {
             stream_wait_event(&self.copy_stream, &self.compute_done[s]).map_err(map_err)?;
@@ -684,7 +727,9 @@ impl MoeWorkspace {
 
         if has_ssd {
             let file = weights.pack_file().ok_or_else(|| {
-                EngineError::Invalid("SSD expert requires EngineWeights opened from a file path".into())
+                EngineError::Invalid(
+                    "SSD expert requires EngineWeights opened from a file path".into(),
+                )
             })?;
             let pinned_slice = self.pinned_slots[s].as_mut_slice();
             // Read SSD experts into their slots in pinned_slots[s] (parallel across up to 4 threads if >1 SSD).
@@ -712,7 +757,10 @@ impl MoeWorkspace {
                         let loc = chunk[ei].1;
                         handles.push(scope.spawn(move || -> EngineResult<()> {
                             let dst = unsafe {
-                                std::slice::from_raw_parts_mut((base_ptr + ei * stride) as *mut u8, stride)
+                                std::slice::from_raw_parts_mut(
+                                    (base_ptr + ei * stride) as *mut u8,
+                                    stride,
+                                )
                             };
                             pool.read_ssd_expert_into(loc, file, dst)
                         }));
@@ -791,9 +839,11 @@ impl MoeWorkspace {
         let mut all_gate_up_same = true;
 
         for b in &routing.buckets {
-            let erec = weights.expert_record(layer_idx, b.expert_id as usize).ok_or_else(|| {
-                EngineError::Invalid(format!("missing expert ({layer_idx}, {})", b.expert_id))
-            })?;
+            let erec = weights
+                .expert_record(layer_idx, b.expert_id as usize)
+                .ok_or_else(|| {
+                    EngineError::Invalid(format!("missing expert ({layer_idx}, {})", b.expert_id))
+                })?;
             if (erec.gate.input_scale - erec.up.input_scale).abs() != 0.0 {
                 all_gate_up_same = false;
             }
@@ -824,14 +874,50 @@ impl MoeWorkspace {
             std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
         };
 
-        copy_h2d_async(&mut self.pair_tok_idx_dev, 0, as_bytes_u32(&routing.pair_tok_idx), &self.compute_stream).map_err(map_err)?;
-        copy_h2d_async(&mut self.pair_gate_scale_dev, 0, as_bytes_f32(&gate_in_scales), &self.compute_stream).map_err(map_err)?;
+        copy_h2d_async(
+            &mut self.pair_tok_idx_dev,
+            0,
+            as_bytes_u32(&routing.pair_tok_idx),
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
+        copy_h2d_async(
+            &mut self.pair_gate_scale_dev,
+            0,
+            as_bytes_f32(&gate_in_scales),
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
         if !all_gate_up_same {
-            copy_h2d_async(&mut self.pair_up_scale_dev, 0, as_bytes_f32(&up_in_scales), &self.compute_stream).map_err(map_err)?;
+            copy_h2d_async(
+                &mut self.pair_up_scale_dev,
+                0,
+                as_bytes_f32(&up_in_scales),
+                &self.compute_stream,
+            )
+            .map_err(map_err)?;
         }
-        copy_h2d_async(&mut self.pair_down_scale_dev, 0, as_bytes_f32(&down_in_scales), &self.compute_stream).map_err(map_err)?;
-        copy_h2d_async(&mut self.tok_pair_slots_dev, 0, as_bytes_u32(&routing.tok_pair_slots), &self.compute_stream).map_err(map_err)?;
-        copy_h2d_async(&mut self.tok_weights_dev, 0, as_bytes_f32(routed_weights), &self.compute_stream).map_err(map_err)?;
+        copy_h2d_async(
+            &mut self.pair_down_scale_dev,
+            0,
+            as_bytes_f32(&down_in_scales),
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
+        copy_h2d_async(
+            &mut self.tok_pair_slots_dev,
+            0,
+            as_bytes_u32(&routing.tok_pair_slots),
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
+        copy_h2d_async(
+            &mut self.tok_weights_dev,
+            0,
+            as_bytes_f32(routed_weights),
+            &self.compute_stream,
+        )
+        .map_err(map_err)?;
 
         // Quantize input activations once on GPU for all pairs in this chunk
         nvfp4_quant_grouped_act_dev(
@@ -903,8 +989,16 @@ impl MoeWorkspace {
                     let end = (offset + self.slot_experts).min(vram_buckets.len());
                     let b_slice = &vram_buckets[offset..end];
                     let p_slice = &vram_ptrs[offset..end];
-                    let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, b_slice, p_slice)?;
-                    self.launch_grouped_gemm_batch(b_slice, &gd, &ud, &dd, total_pairs, all_gate_up_same)?;
+                    let (gd, ud, dd) =
+                        self.build_descs_for_ptrs(weights, layer_idx, b_slice, p_slice)?;
+                    self.launch_grouped_gemm_batch(
+                        b_slice,
+                        &gd,
+                        &ud,
+                        &dd,
+                        total_pairs,
+                        all_gate_up_same,
+                    )?;
                     offset = end;
                 }
             }
@@ -916,7 +1010,13 @@ impl MoeWorkspace {
                 // Prefetch next chunk into the other slot while compute_stream processes slot s.
                 if ci + 1 < stream_chunks.len() {
                     let next_s = (ci + 1) & 1;
-                    self.enqueue_stream_chunk(weights, pool, stream_chunks[ci + 1], next_s, slot_used[next_s])?;
+                    self.enqueue_stream_chunk(
+                        weights,
+                        pool,
+                        stream_chunks[ci + 1],
+                        next_s,
+                        slot_used[next_s],
+                    )?;
                 }
 
                 stream_wait_event(&self.compute_stream, &self.h2d_done[s]).map_err(map_err)?;
@@ -927,7 +1027,14 @@ impl MoeWorkspace {
                     .map(|ei| unsafe { vram_base.add(ei * stride) })
                     .collect();
                 let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, &b_only, &ptrs)?;
-                self.launch_grouped_gemm_batch(&b_only, &gd, &ud, &dd, total_pairs, all_gate_up_same)?;
+                self.launch_grouped_gemm_batch(
+                    &b_only,
+                    &gd,
+                    &ud,
+                    &dd,
+                    total_pairs,
+                    all_gate_up_same,
+                )?;
 
                 event_record(&self.compute_done[s], &self.compute_stream).map_err(map_err)?;
                 slot_used[s] = true;
@@ -952,20 +1059,49 @@ impl MoeWorkspace {
                 let mut jobs = Vec::with_capacity(n_exp * 6);
                 let pinned_ptr = pinned_bytes.as_mut_ptr();
                 for (ei, b) in bucket_chunk.iter().enumerate() {
-                    let erec = weights.expert_record(layer_idx, b.expert_id as usize).ok_or_else(|| {
-                        EngineError::Invalid(format!("missing expert ({layer_idx}, {})", b.expert_id))
-                    })?;
+                    let erec = weights
+                        .expert_record(layer_idx, b.expert_id as usize)
+                        .ok_or_else(|| {
+                            EngineError::Invalid(format!(
+                                "missing expert ({layer_idx}, {})",
+                                b.expert_id
+                            ))
+                        })?;
                     let (gc, gs) = weights.expert_slices(&erec.gate)?;
                     let (uc, us) = weights.expert_slices(&erec.up)?;
                     let (dc, ds) = weights.expert_slices(&erec.down)?;
                     let base = ei * stride;
                     unsafe {
-                        jobs.push(CopyJob { src: gc.as_ptr(), dst: pinned_ptr.add(base + self.layout.gate_codes_off), len: gc.len() });
-                        jobs.push(CopyJob { src: gs.as_ptr(), dst: pinned_ptr.add(base + self.layout.gate_scales_off), len: gs.len() });
-                        jobs.push(CopyJob { src: uc.as_ptr(), dst: pinned_ptr.add(base + self.layout.up_codes_off), len: uc.len() });
-                        jobs.push(CopyJob { src: us.as_ptr(), dst: pinned_ptr.add(base + self.layout.up_scales_off), len: us.len() });
-                        jobs.push(CopyJob { src: dc.as_ptr(), dst: pinned_ptr.add(base + self.layout.down_codes_off), len: dc.len() });
-                        jobs.push(CopyJob { src: ds.as_ptr(), dst: pinned_ptr.add(base + self.layout.down_scales_off), len: ds.len() });
+                        jobs.push(CopyJob {
+                            src: gc.as_ptr(),
+                            dst: pinned_ptr.add(base + self.layout.gate_codes_off),
+                            len: gc.len(),
+                        });
+                        jobs.push(CopyJob {
+                            src: gs.as_ptr(),
+                            dst: pinned_ptr.add(base + self.layout.gate_scales_off),
+                            len: gs.len(),
+                        });
+                        jobs.push(CopyJob {
+                            src: uc.as_ptr(),
+                            dst: pinned_ptr.add(base + self.layout.up_codes_off),
+                            len: uc.len(),
+                        });
+                        jobs.push(CopyJob {
+                            src: us.as_ptr(),
+                            dst: pinned_ptr.add(base + self.layout.up_scales_off),
+                            len: us.len(),
+                        });
+                        jobs.push(CopyJob {
+                            src: dc.as_ptr(),
+                            dst: pinned_ptr.add(base + self.layout.down_codes_off),
+                            len: dc.len(),
+                        });
+                        jobs.push(CopyJob {
+                            src: ds.as_ptr(),
+                            dst: pinned_ptr.add(base + self.layout.down_scales_off),
+                            len: ds.len(),
+                        });
                     }
                 }
                 self.copy_pool.execute(jobs);
@@ -983,8 +1119,16 @@ impl MoeWorkspace {
                 let ptrs: Vec<*const u8> = (0..n_exp)
                     .map(|ei| unsafe { vram_base.add(ei * stride) })
                     .collect();
-                let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, bucket_chunk, &ptrs)?;
-                self.launch_grouped_gemm_batch(bucket_chunk, &gd, &ud, &dd, total_pairs, all_gate_up_same)?;
+                let (gd, ud, dd) =
+                    self.build_descs_for_ptrs(weights, layer_idx, bucket_chunk, &ptrs)?;
+                self.launch_grouped_gemm_batch(
+                    bucket_chunk,
+                    &gd,
+                    &ud,
+                    &dd,
+                    total_pairs,
+                    all_gate_up_same,
+                )?;
 
                 event_record(&self.compute_done[s], &self.compute_stream).map_err(map_err)?;
                 slot_used[s] = true;
@@ -1079,7 +1223,13 @@ impl MoeWorkspace {
         let max_m_e = buckets.iter().map(|b| b.m_e).max().unwrap_or(0);
         let dims_aligned = (k16_in % 4 == 0) && (k16_mid % 4 == 0);
 
-        if (max_m_e <= 8 || (max_m_e <= 16 && buckets.iter().map(|b| b.m_e as usize).sum::<usize>() <= 16 * self.top_k)) && dims_aligned && (self.inter % 16 == 0) && (self.hidden % 32 == 0) {
+        if (max_m_e <= 8
+            || (max_m_e <= 16
+                && buckets.iter().map(|b| b.m_e as usize).sum::<usize>() <= 16 * self.top_k))
+            && dims_aligned
+            && (self.inter % 16 == 0)
+            && (self.hidden % 32 == 0)
+        {
             // Decode fast path (P4): fused gate+up+SiLU+NVFP4-quant (BM_N=16, BN_M=8, 2 warps/CTA,
             // zero-smem K-loop) + direct-register down GEMM (BM_N=32, BN_M=8, 2 warps/CTA).
             let gu_descs: Vec<Nvfp4GateUpDesc> = gate_descs
@@ -1099,10 +1249,23 @@ impl MoeWorkspace {
             let tiles_gu = build_tile_work_stride(buckets, self.inter, 16, 8);
             let tiles_down = build_tile_work_stride(buckets, self.hidden, 32, 8);
 
-            let groups_gu_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_gu_desc(&gu_descs))?;
-            let groups_down_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(down_descs))?;
-            let tiles_gu_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_gu))?;
-            let tiles_down_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_down))?;
+            let groups_gu_ptr = Self::stage_mapped_meta(
+                &mut self.pinned_meta,
+                meta_off,
+                as_bytes_gu_desc(&gu_descs),
+            )?;
+            let groups_down_ptr = Self::stage_mapped_meta(
+                &mut self.pinned_meta,
+                meta_off,
+                as_bytes_desc(down_descs),
+            )?;
+            let tiles_gu_ptr =
+                Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_gu))?;
+            let tiles_down_ptr = Self::stage_mapped_meta(
+                &mut self.pinned_meta,
+                meta_off,
+                as_bytes_tile(&tiles_down),
+            )?;
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
             let (up_c, up_s) = if all_gate_up_same {
@@ -1147,7 +1310,12 @@ impl MoeWorkspace {
             return Ok(());
         }
 
-        if max_m_e > 8 && all_gate_up_same && dims_aligned && (self.inter % 32 == 0) && (self.hidden % 64 == 0) {
+        if max_m_e > 8
+            && all_gate_up_same
+            && dims_aligned
+            && (self.inter % 32 == 0)
+            && (self.hidden % 64 == 0)
+        {
             // Prefill fast path (P4): fused gate+up+SiLU+NVFP4-quant (BM_N=32, BN_M=32, 2-stage cp.async)
             // + BN_M=32 2-stage cp.async down GEMM (4x weight reuse & 4x smaller tile list).
             let gu_descs: Vec<Nvfp4GateUpDesc> = gate_descs
@@ -1167,10 +1335,23 @@ impl MoeWorkspace {
             let tiles_gu = build_tile_work_stride(buckets, self.inter, 32, 32);
             let tiles_down = build_tile_work_stride(buckets, self.hidden, 64, 32);
 
-            let groups_gu_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_gu_desc(&gu_descs))?;
-            let groups_down_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(down_descs))?;
-            let tiles_gu_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_gu))?;
-            let tiles_down_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_down))?;
+            let groups_gu_ptr = Self::stage_mapped_meta(
+                &mut self.pinned_meta,
+                meta_off,
+                as_bytes_gu_desc(&gu_descs),
+            )?;
+            let groups_down_ptr = Self::stage_mapped_meta(
+                &mut self.pinned_meta,
+                meta_off,
+                as_bytes_desc(down_descs),
+            )?;
+            let tiles_gu_ptr =
+                Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_gu))?;
+            let tiles_down_ptr = Self::stage_mapped_meta(
+                &mut self.pinned_meta,
+                meta_off,
+                as_bytes_tile(&tiles_down),
+            )?;
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
             unsafe {
@@ -1211,11 +1392,19 @@ impl MoeWorkspace {
         let tiles_inter = build_tile_work(buckets, self.inter);
         let tiles_hidden = build_tile_work(buckets, self.hidden);
 
-        let groups_gate_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(gate_descs))?;
-        let groups_up_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(up_descs))?;
-        let groups_down_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(down_descs))?;
-        let tiles_inter_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_inter))?;
-        let tiles_hidden_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_hidden))?;
+        let groups_gate_ptr =
+            Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(gate_descs))?;
+        let groups_up_ptr =
+            Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(up_descs))?;
+        let groups_down_ptr =
+            Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(down_descs))?;
+        let tiles_inter_ptr =
+            Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_inter))?;
+        let tiles_hidden_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            meta_off,
+            as_bytes_tile(&tiles_hidden),
+        )?;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
         unsafe {
@@ -1299,13 +1488,18 @@ impl MoeWorkspace {
         t: usize,
         compute_stream: &CudaStream,
     ) -> EngineResult<()> {
-        assert!(t <= self.max_chunk_tokens, "MoE chunk {t} > max {}", self.max_chunk_tokens);
+        assert!(
+            t <= self.max_chunk_tokens,
+            "MoE chunk {t} > max {}",
+            self.max_chunk_tokens
+        );
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let total_pairs = t * self.top_k;
         let k16_in = self.hidden / 16;
 
         // Group token-expert pairs with VRAM experts first (contiguous) and streamed experts second (contiguous).
-        let mut by_exp: std::collections::BTreeMap<u32, Vec<(usize, usize)>> = std::collections::BTreeMap::new();
+        let mut by_exp: std::collections::BTreeMap<u32, Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
         for tok in 0..t {
             for slot in 0..self.top_k {
                 let eid = routed_ids[tok * self.top_k + slot];
@@ -1331,7 +1525,9 @@ impl MoeWorkspace {
             for ((eid, pairs), loc) in entries.into_iter().zip(locs.into_iter()) {
                 match loc {
                     ExpertLoc::Vram { ptr, .. } => vram_entries.push((eid, ptr, pairs)),
-                    ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => stream_entries.push((eid, loc, pairs)),
+                    ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => {
+                        stream_entries.push((eid, loc, pairs))
+                    }
                 }
             }
         } else {
@@ -1341,14 +1537,17 @@ impl MoeWorkspace {
             for ((eid, pairs), loc) in entries.into_iter().zip(locs.into_iter()) {
                 match loc {
                     ExpertLoc::Vram { ptr, .. } => vram_entries.push((eid, ptr, pairs)),
-                    ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => stream_entries.push((eid, loc, pairs)),
+                    ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => {
+                        stream_entries.push((eid, loc, pairs))
+                    }
                 }
             }
         }
 
         let mut vram_buckets: Vec<ExpertBucket> = Vec::with_capacity(vram_entries.len());
         let mut vram_ptrs: Vec<*const u8> = Vec::with_capacity(vram_entries.len());
-        let mut stream_buckets: Vec<(ExpertBucket, ExpertLoc)> = Vec::with_capacity(stream_entries.len());
+        let mut stream_buckets: Vec<(ExpertBucket, ExpertLoc)> =
+            Vec::with_capacity(stream_entries.len());
 
         let mut pair_tok_idx = Vec::with_capacity(total_pairs);
         let mut tok_pair_slots = vec![0u32; total_pairs];
@@ -1360,9 +1559,11 @@ impl MoeWorkspace {
 
         for (eid, ptr, pairs) in vram_entries {
             let m_e = pairs.len() as u32;
-            let erec = weights.expert_record(layer_idx, eid as usize).ok_or_else(|| {
-                EngineError::Invalid(format!("missing expert ({layer_idx}, {eid})"))
-            })?;
+            let erec = weights
+                .expert_record(layer_idx, eid as usize)
+                .ok_or_else(|| {
+                    EngineError::Invalid(format!("missing expert ({layer_idx}, {eid})"))
+                })?;
             if (erec.gate.input_scale - erec.up.input_scale).abs() != 0.0 {
                 all_gate_up_same = false;
             }
@@ -1374,7 +1575,11 @@ impl MoeWorkspace {
                 up_in_scales[p] = erec.up.input_scale;
                 down_in_scales[p] = erec.down.input_scale;
             }
-            vram_buckets.push(ExpertBucket { expert_id: eid, x_offset, m_e });
+            vram_buckets.push(ExpertBucket {
+                expert_id: eid,
+                x_offset,
+                m_e,
+            });
             vram_ptrs.push(ptr);
             x_offset += m_e;
         }
@@ -1382,9 +1587,11 @@ impl MoeWorkspace {
 
         for (eid, loc, pairs) in stream_entries {
             let m_e = pairs.len() as u32;
-            let erec = weights.expert_record(layer_idx, eid as usize).ok_or_else(|| {
-                EngineError::Invalid(format!("missing expert ({layer_idx}, {eid})"))
-            })?;
+            let erec = weights
+                .expert_record(layer_idx, eid as usize)
+                .ok_or_else(|| {
+                    EngineError::Invalid(format!("missing expert ({layer_idx}, {eid})"))
+                })?;
             if (erec.gate.input_scale - erec.up.input_scale).abs() != 0.0 {
                 all_gate_up_same = false;
             }
@@ -1396,7 +1603,14 @@ impl MoeWorkspace {
                 up_in_scales[p] = erec.up.input_scale;
                 down_in_scales[p] = erec.down.input_scale;
             }
-            stream_buckets.push((ExpertBucket { expert_id: eid, x_offset, m_e }, loc));
+            stream_buckets.push((
+                ExpertBucket {
+                    expert_id: eid,
+                    x_offset,
+                    m_e,
+                },
+                loc,
+            ));
             x_offset += m_e;
         }
 
@@ -1414,7 +1628,9 @@ impl MoeWorkspace {
                     let vram_base = self.vram_slots[pf_slot].as_ptr() as *const u8;
                     let mut rem_stream = Vec::with_capacity(stream_buckets.len());
                     for (b, loc) in stream_buckets.into_iter() {
-                        if let Some(&(_, sub_idx)) = pf_eids.iter().find(|&&(eid, _)| eid == b.expert_id) {
+                        if let Some(&(_, sub_idx)) =
+                            pf_eids.iter().find(|&&(eid, _)| eid == b.expert_id)
+                        {
                             pf_pairs += b.m_e as usize;
                             pf_buckets.push(b);
                             pf_ptrs.push(unsafe { vram_base.add(sub_idx * stride) });
@@ -1460,16 +1676,40 @@ impl MoeWorkspace {
             std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
         };
 
-        let pair_tok_idx_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_u32(&pair_tok_idx))? as *const u32;
-        let pair_gate_scale_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(&gate_in_scales))? as *const f32;
+        let pair_tok_idx_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            &mut meta_off,
+            as_bytes_u32(&pair_tok_idx),
+        )? as *const u32;
+        let pair_gate_scale_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            &mut meta_off,
+            as_bytes_f32(&gate_in_scales),
+        )? as *const f32;
         let pair_up_scale_ptr = if !all_gate_up_same {
-            Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(&up_in_scales))? as *const f32
+            Self::stage_mapped_meta(
+                &mut self.pinned_meta,
+                &mut meta_off,
+                as_bytes_f32(&up_in_scales),
+            )? as *const f32
         } else {
             pair_gate_scale_ptr
         };
-        let pair_down_scale_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(&down_in_scales))? as *const f32;
-        let tok_pair_slots_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_u32(&tok_pair_slots))? as *const u32;
-        let tok_weights_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(routed_weights))? as *const f32;
+        let pair_down_scale_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            &mut meta_off,
+            as_bytes_f32(&down_in_scales),
+        )? as *const f32;
+        let tok_pair_slots_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            &mut meta_off,
+            as_bytes_u32(&tok_pair_slots),
+        )? as *const u32;
+        let tok_weights_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            &mut meta_off,
+            as_bytes_f32(routed_weights),
+        )? as *const f32;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
         // Quantize input activations directly from mlp_in_dev (zero activation H2D, zero Copy-Engine wait!)
@@ -1505,7 +1745,8 @@ impl MoeWorkspace {
             stream_wait_event(compute_stream, &self.lru_h2d_done).map_err(map_err)?;
         }
         if !vram_buckets.is_empty() {
-            let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, &vram_buckets, &vram_ptrs)?;
+            let (gd, ud, dd) =
+                self.build_descs_for_ptrs(weights, layer_idx, &vram_buckets, &vram_ptrs)?;
             self.launch_grouped_gemm_batch_on(
                 &vram_buckets,
                 &gd,
@@ -1526,7 +1767,8 @@ impl MoeWorkspace {
         if let Some(pf_slot) = pf_slot_opt {
             stream_wait_event(compute_stream, &self.h2d_done[pf_slot]).map_err(map_err)?;
             let pf_pair_off = pf_buckets[0].x_offset as usize;
-            let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, &pf_buckets, &pf_ptrs)?;
+            let (gd, ud, dd) =
+                self.build_descs_for_ptrs(weights, layer_idx, &pf_buckets, &pf_ptrs)?;
             self.launch_grouped_gemm_batch_on(
                 &pf_buckets,
                 &gd,
@@ -1547,10 +1789,20 @@ impl MoeWorkspace {
         // Double-buffered streamed chunks (PinnedRam / Ssd)
         let stride = self.layout.stride_bytes;
         for (ci, chunk) in stream_chunks.iter().enumerate() {
-            let s = if (ci & 1) == 0 { first_stream_slot } else { first_stream_slot ^ 1 };
+            let s = if (ci & 1) == 0 {
+                first_stream_slot
+            } else {
+                first_stream_slot ^ 1
+            };
             if ci + 1 < stream_chunks.len() {
                 let next_s = s ^ 1;
-                self.enqueue_stream_chunk(weights, pool, stream_chunks[ci + 1], next_s, slot_used[next_s])?;
+                self.enqueue_stream_chunk(
+                    weights,
+                    pool,
+                    stream_chunks[ci + 1],
+                    next_s,
+                    slot_used[next_s],
+                )?;
             }
 
             stream_wait_event(compute_stream, &self.h2d_done[s]).map_err(map_err)?;
@@ -1590,13 +1842,19 @@ impl MoeWorkspace {
             if !ram_exps.is_empty() {
                 let pf_slot = last_used_slot ^ 1;
                 if slot_used[pf_slot] {
-                    stream_wait_event(&self.copy_stream, &self.compute_done[pf_slot]).map_err(map_err)?;
+                    stream_wait_event(&self.copy_stream, &self.compute_done[pf_slot])
+                        .map_err(map_err)?;
                 }
                 let mut pf_eids = Vec::with_capacity(ram_exps.len());
                 for (sub_idx, (eid, slab, byte_off)) in ram_exps.into_iter().enumerate() {
                     let src = pool.pinned_slice(slab, byte_off);
-                    copy_h2d_async(&mut self.vram_slots[pf_slot], sub_idx * stride, src, &self.copy_stream)
-                        .map_err(map_err)?;
+                    copy_h2d_async(
+                        &mut self.vram_slots[pf_slot],
+                        sub_idx * stride,
+                        src,
+                        &self.copy_stream,
+                    )
+                    .map_err(map_err)?;
                     pf_eids.push((eid, sub_idx));
                 }
                 event_record(&self.h2d_done[pf_slot], &self.copy_stream).map_err(map_err)?;
@@ -1638,14 +1896,19 @@ impl MoeWorkspace {
         t: usize,
         compute_stream: &CudaStream,
     ) -> EngineResult<()> {
-        assert!(t <= self.max_chunk_tokens, "MTP MoE chunk {t} > max {}", self.max_chunk_tokens);
+        assert!(
+            t <= self.max_chunk_tokens,
+            "MTP MoE chunk {t} > max {}",
+            self.max_chunk_tokens
+        );
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let total_pairs = t * self.top_k;
         let k16_in = self.hidden / 16;
         let stride = self.layout.stride_bytes;
         let vram_base = experts_vram.as_ptr() as *const u8;
 
-        let mut by_exp: std::collections::BTreeMap<u32, Vec<(usize, usize)>> = std::collections::BTreeMap::new();
+        let mut by_exp: std::collections::BTreeMap<u32, Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
         for tok in 0..t {
             for slot in 0..self.top_k {
                 let eid = routed_ids[tok * self.top_k + slot];
@@ -1700,7 +1963,11 @@ impl MoeWorkspace {
                 alpha: dn_alpha,
                 _pad: 0,
             });
-            buckets.push(ExpertBucket { expert_id: eid, x_offset, m_e });
+            buckets.push(ExpertBucket {
+                expert_id: eid,
+                x_offset,
+                m_e,
+            });
             x_offset += m_e;
         }
 
@@ -1711,11 +1978,31 @@ impl MoeWorkspace {
             std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
         };
         let mut meta_off: usize = 0;
-        let pair_tok_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_u32(&pair_tok_idx))? as *const u32;
-        let pair_gate_scale_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(&gate_in_scales))? as *const f32;
-        let pair_down_scale_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(&down_in_scales))? as *const f32;
-        let tok_pair_slots_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_u32(&tok_pair_slots))? as *const u32;
-        let tok_weights_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(&routed_weights[..total_pairs]))? as *const f32;
+        let pair_tok_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            &mut meta_off,
+            as_bytes_u32(&pair_tok_idx),
+        )? as *const u32;
+        let pair_gate_scale_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            &mut meta_off,
+            as_bytes_f32(&gate_in_scales),
+        )? as *const f32;
+        let pair_down_scale_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            &mut meta_off,
+            as_bytes_f32(&down_in_scales),
+        )? as *const f32;
+        let tok_pair_slots_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            &mut meta_off,
+            as_bytes_u32(&tok_pair_slots),
+        )? as *const u32;
+        let tok_weights_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            &mut meta_off,
+            as_bytes_f32(&routed_weights[..total_pairs]),
+        )? as *const f32;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
         unsafe {

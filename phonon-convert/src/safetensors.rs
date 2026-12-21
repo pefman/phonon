@@ -101,9 +101,8 @@ impl SafetensorsDir {
     /// tensor's shape × dtype size against its data extent.
     pub fn open(dir: &Path) -> Result<Self> {
         let index_path = dir.join(INDEX_FILE);
-        let index_bytes = std::fs::read(&index_path).map_err(|e| {
-            PhError::Config(format!("cannot read {}: {e}", index_path.display()))
-        })?;
+        let index_bytes = std::fs::read(&index_path)
+            .map_err(|e| PhError::Config(format!("cannot read {}: {e}", index_path.display())))?;
         let index: serde_json::Value = serde_json::from_slice(&index_bytes)?;
         let weight_map = index["weight_map"]
             .as_object()
@@ -134,8 +133,7 @@ impl SafetensorsDir {
                     what: format!("{shard_name}: file shorter than the 8-byte header length"),
                 });
             }
-            let header_len =
-                u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
+            let header_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
             let data_start = 8 + header_len;
             if data_start > mmap.len() {
                 return Err(PhError::Bounds {
@@ -155,18 +153,12 @@ impl SafetensorsDir {
                 if name == "__metadata__" {
                     continue;
                 }
-                let dtype = dtype_from_name(
-                    entry["dtype"]
-                        .as_str()
-                        .ok_or_else(|| {
-                            PhError::Config(format!("{shard_name}[{name}]: missing dtype"))
-                        })?,
-                )?;
+                let dtype = dtype_from_name(entry["dtype"].as_str().ok_or_else(|| {
+                    PhError::Config(format!("{shard_name}[{name}]: missing dtype"))
+                })?)?;
                 let shape: Vec<usize> = entry["shape"]
                     .as_array()
-                    .ok_or_else(|| {
-                        PhError::Config(format!("{shard_name}[{name}]: missing shape"))
-                    })?
+                    .ok_or_else(|| PhError::Config(format!("{shard_name}[{name}]: missing shape")))?
                     .iter()
                     .map(|v| {
                         v.as_u64()
@@ -177,33 +169,23 @@ impl SafetensorsDir {
                             })
                     })
                     .collect::<Result<_>>()?;
-                let offsets = entry["data_offsets"]
-                    .as_array()
-                    .ok_or_else(|| {
-                        PhError::Config(format!("{shard_name}[{name}]: missing data_offsets"))
-                    })?;
+                let offsets = entry["data_offsets"].as_array().ok_or_else(|| {
+                    PhError::Config(format!("{shard_name}[{name}]: missing data_offsets"))
+                })?;
                 if offsets.len() != 2 {
                     return Err(PhError::Config(format!(
                         "{shard_name}[{name}]: data_offsets must have 2 entries"
                     )));
                 }
-                let start = offsets[0]
-                    .as_u64()
-                    .ok_or_else(|| {
-                        PhError::Config(format!("{shard_name}[{name}]: bad data_offsets start"))
-                    })? as usize;
-                let end = offsets[1]
-                    .as_u64()
-                    .ok_or_else(|| {
-                        PhError::Config(format!("{shard_name}[{name}]: bad data_offsets end"))
-                    })? as usize;
-                let len = end
-                    .checked_sub(start)
-                    .ok_or_else(|| {
-                        PhError::Bounds {
-                            what: format!("{shard_name}[{name}]: data_offsets not ascending"),
-                        }
-                    })?;
+                let start = offsets[0].as_u64().ok_or_else(|| {
+                    PhError::Config(format!("{shard_name}[{name}]: bad data_offsets start"))
+                })? as usize;
+                let end = offsets[1].as_u64().ok_or_else(|| {
+                    PhError::Config(format!("{shard_name}[{name}]: bad data_offsets end"))
+                })? as usize;
+                let len = end.checked_sub(start).ok_or_else(|| PhError::Bounds {
+                    what: format!("{shard_name}[{name}]: data_offsets not ascending"),
+                })?;
                 // Cross-check: shape product × dtype size must equal the extent.
                 let elems: usize = shape.iter().product();
                 if elems * dtype_bytes(dtype) != len {
@@ -234,13 +216,7 @@ impl SafetensorsDir {
                     },
                 ));
             }
-            shards.insert(
-                shard_name.to_string(),
-                ShardData {
-                    mmap,
-                    data_start,
-                },
-            );
+            shards.insert(shard_name.to_string(), ShardData { mmap, data_start });
             shard_tensors.insert(shard_name.to_string(), entries);
         }
 

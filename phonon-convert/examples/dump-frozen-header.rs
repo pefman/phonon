@@ -6,7 +6,7 @@
 
 use phonon_convert::fixture::build_synthetic_model;
 use phonon_convert::model::build_plan;
-use phonon_convert::{convert_plan, parse_quant_config, SafetensorsDir};
+use phonon_convert::{SafetensorsDir, convert_plan, parse_quant_config};
 use phonon_mmap::Pack;
 
 fn main() {
