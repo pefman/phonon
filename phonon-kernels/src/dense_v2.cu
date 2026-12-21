@@ -903,7 +903,7 @@ __global__ void hc_combine_fused_4_fp8_kernel(
     __shared__ float s_inj[4];
     if (tid < 4) {
         float v = smem[tid][0] * inj_scales[tid] * 0.25f;
-        s_inj[tid] = 1.0f / (1.0f + expf(-v));
+        s_inj[tid] = 2.0f / (1.0f + expf(-v));
     }
     __syncthreads();
 

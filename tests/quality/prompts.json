@@ -1,0 +1,156 @@
+{
+  "version": 1,
+  "description": "Fixed teacher-forced quality suite (Gate Q1) covering chat, code, reasoning/math, multilingual (incl. Swedish), and long-context prefill.",
+  "cases": [
+    {
+      "id": "chat_01",
+      "domain": "chat",
+      "prompt": "User: Explain how public-key cryptography works in simple terms.\nAssistant:",
+      "continuation": " Public-key cryptography uses two mathematically linked keys: a public key that anyone can see, and a private key that only you keep secret. When someone wants to send you a private message, they lock it with your public key. Only your matching private key can unlock it, so nobody else can read the message even if they intercept it. The same pair also works in reverse for digital signatures: you sign a document with your private key, and anyone can verify with your public key that it really came from you and was not altered."
+    },
+    {
+      "id": "chat_02",
+      "domain": "chat",
+      "prompt": "User: Give me a short packing checklist for a three-day autumn hiking trip in the mountains.\nAssistant:",
+      "continuation": " Here is a compact checklist for a three-day autumn mountain hike:\n1. Shelter and sleep: lightweight tent, three-season sleeping bag, insulated sleeping pad.\n2. Layers: moisture-wicking base layer, fleece mid-layer, waterproof shell jacket, warm hat, and gloves.\n3. Footwear: broken-in hiking boots and three pairs of wool socks.\n4. Navigation and safety: paper map, compass, headlamp with spare batteries, first-aid kit, and emergency bivy.\n5. Food and water: stove, fuel, three days of calorie-dense meals, water filter, and two liters of capacity."
+    },
+    {
+      "id": "chat_03",
+      "domain": "chat",
+      "prompt": "User: What is the difference between a process and a thread in an operating system?\nAssistant:",
+      "continuation": " A process is an independent program in execution with its own isolated virtual address space, file descriptors, and OS resources. A thread is a lighter unit of execution that lives inside a process and shares that process's memory and open files with sibling threads, while keeping its own stack, registers, and program counter. Because threads share memory, switching between them is faster and communication is cheaper, but bugs like race conditions or a crash in one thread can corrupt or bring down the whole process."
+    },
+    {
+      "id": "chat_04",
+      "domain": "chat",
+      "prompt": "User: Why does bread rise when you bake it with yeast?\nAssistant:",
+      "continuation": " Yeast is a living single-celled fungus that feeds on sugars in the flour and releases carbon dioxide gas and small amounts of ethanol through fermentation. As you knead the dough, proteins in the flour form an elastic network of gluten that traps those tiny gas bubbles. During proofing, the bubbles slowly expand and make the dough double in size. When the loaf enters a hot oven, the trapped gases expand rapidly and water turns to steam, giving a final burst of oven spring before the starch gelatinizes and sets the crumb."
+    },
+    {
+      "id": "chat_05",
+      "domain": "chat",
+      "prompt": "User: Summarize the main causes of the 2008 financial crisis in one concise paragraph.\nAssistant:",
+      "continuation": " The 2008 financial crisis grew out of a prolonged housing bubble fueled by low interest rates, lax mortgage underwriting, and the rapid expansion of subprime lending. Banks bundled these risky mortgages into complex securities that rating agencies often labeled as safe, spreading exposure across global financial institutions that were heavily leveraged with short-term debt. When home prices began falling and defaults surged in 2007, the value of those securities collapsed, freezing interbank credit markets and triggering major bank failures that cascaded into a severe global recession."
+    },
+    {
+      "id": "code_01",
+      "domain": "code",
+      "prompt": "Write a Rust function merge_intervals that merges overlapping [start, end] intervals and returns them sorted.\n```rust\n",
+      "continuation": "pub fn merge_intervals(mut intervals: Vec<[i64; 2]>) -> Vec<[i64; 2]> {\n    if intervals.is_empty() {\n        return Vec::new();\n    }\n    intervals.sort_unstable_by_key(|iv| (iv[0], iv[1]));\n    let mut merged: Vec<[i64; 2]> = Vec::with_capacity(intervals.len());\n    for iv in intervals {\n        if let Some(last) = merged.last_mut() {\n            if iv[0] <= last[1] {\n                last[1] = last[1].max(iv[1]);\n                continue;\n            }\n        }\n        merged.push(iv);\n    }\n    merged\n}\n```"
+    },
+    {
+      "id": "code_02",
+      "domain": "code",
+      "prompt": "Write a Python class LRUCache with get(key) and put(key, value) in O(1) time using collections.OrderedDict.\n```python\n",
+      "continuation": "from collections import OrderedDict\n\nclass LRUCache:\n    def __init__(self, capacity: int) -> None:\n        if capacity <= 0:\n            raise ValueError('capacity must be positive')\n        self.capacity = capacity\n        self._data: OrderedDict[int, int] = OrderedDict()\n\n    def get(self, key: int) -> int:\n        if key not in self._data:\n            return -1\n        self._data.move_to_end(key)\n        return self._data[key]\n\n    def put(self, key: int, value: int) -> None:\n        if key in self._data:\n            self._data.move_to_end(key)\n        self._data[key] = value\n        if len(self._data) > self.capacity:\n            self._data.popitem(last=False)\n```"
+    },
+    {
+      "id": "code_03",
+      "domain": "code",
+      "prompt": "Write a CUDA kernel that computes row-wise softmax over an M x N float matrix using warp shuffle reductions.\n```cpp\n",
+      "continuation": "__global__ void row_softmax_kernel(const float* __restrict__ x, float* __restrict__ y, int m, int n) {\n    int row = blockIdx.x;\n    if (row >= m) return;\n    const float* xr = x + static_cast<size_t>(row) * n;\n    float* yr = y + static_cast<size_t>(row) * n;\n    float local_max = -INFINITY;\n    for (int c = threadIdx.x; c < n; c += blockDim.x) {\n        local_max = fmaxf(local_max, xr[c]);\n    }\n    __shared__ float smem[256];\n    smem[threadIdx.x] = local_max;\n    __syncthreads();\n    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {\n        if (threadIdx.x < s) smem[threadIdx.x] = fmaxf(smem[threadIdx.x], smem[threadIdx.x + s]);\n        __syncthreads();\n    }\n    float row_max = smem[0];\n    float local_sum = 0.0f;\n    for (int c = threadIdx.x; c < n; c += blockDim.x) {\n        local_sum += expf(xr[c] - row_max);\n    }\n    smem[threadIdx.x] = local_sum;\n    __syncthreads();\n    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {\n        if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];\n        __syncthreads();\n    }\n    float inv_sum = 1.0f / smem[0];\n    for (int c = threadIdx.x; c < n; c += blockDim.x) {\n        yr[c] = expf(xr[c] - row_max) * inv_sum;\n    }\n}\n```"
+    },
+    {
+      "id": "code_04",
+      "domain": "code",
+      "prompt": "Write a SQL query to find the top 3 customers by total order amount in 2025, excluding cancelled orders.\n```sql\n",
+      "continuation": "SELECT\n    c.customer_id,\n    c.name,\n    SUM(o.total_amount) AS total_spent\nFROM customers c\nJOIN orders o ON o.customer_id = c.customer_id\nWHERE o.status <> 'cancelled'\n  AND o.created_at >= DATE '2025-01-01'\n  AND o.created_at < DATE '2026-01-01'\nGROUP BY c.customer_id, c.name\nORDER BY total_spent DESC\nLIMIT 3;\n```"
+    },
+    {
+      "id": "code_05",
+      "domain": "code",
+      "prompt": "Write a TypeScript function debounce that delays invoking fn until ms milliseconds have elapsed since the last call.\n```ts\n",
+      "continuation": "export function debounce<T extends (...args: unknown[]) => void>(\n  fn: T,\n  ms: number,\n): (...args: Parameters<T>) => void {\n  let timer: ReturnType<typeof setTimeout> | undefined;\n  return (...args: Parameters<T>) => {\n    if (timer !== undefined) {\n      clearTimeout(timer);\n    }\n    timer = setTimeout(() => {\n      timer = undefined;\n      fn(...args);\n    }, ms);\n  };\n}\n```"
+    },
+    {
+      "id": "math_01",
+      "domain": "reasoning",
+      "prompt": "Problem: A train leaves Station A at 08:00 traveling at 90 km/h. Another train leaves Station B (300 km away) at 09:00 traveling toward Station A at 120 km/h. At what time do they meet?\nSolution:",
+      "continuation": " By 09:00, the first train has traveled for 1 hour at 90 km/h, covering 90 km. The remaining distance between the two trains is 300 - 90 = 210 km. Their combined closing speed is 90 + 120 = 210 km/h. Therefore, they meet in 210 / 210 = 1 hour after 09:00, which is at 10:00."
+    },
+    {
+      "id": "math_02",
+      "domain": "reasoning",
+      "prompt": "Problem: Prove that the square root of 2 is irrational.\nSolution:",
+      "continuation": " Suppose for contradiction that sqrt(2) = p / q where p and q are positive integers with gcd(p, q) = 1. Squaring both sides gives 2 * q^2 = p^2, so p^2 is even, which implies p is even. Write p = 2k for some integer k. Substituting gives 2 * q^2 = 4 * k^2, so q^2 = 2 * k^2, which implies q is also even. This contradicts gcd(p, q) = 1. Therefore sqrt(2) is irrational."
+    },
+    {
+      "id": "math_03",
+      "domain": "reasoning",
+      "prompt": "Problem: How many distinct permutations can be formed from the letters of the word MISSISSIPPI?\nSolution:",
+      "continuation": " The word MISSISSIPPI has 11 letters in total: 1 M, 4 I's, 4 S's, and 2 P's. The number of distinct permutations is 11! / (1! * 4! * 4! * 2!) = 39,916,800 / (1 * 24 * 24 * 2) = 39,916,800 / 1,152 = 34,650."
+    },
+    {
+      "id": "math_04",
+      "domain": "reasoning",
+      "prompt": "Problem: Evaluate the definite integral of x * e^(x^2) dx from x = 0 to x = 1.\nSolution:",
+      "continuation": " Let u = x^2, so du = 2x dx and x dx = du / 2. When x = 0, u = 0; when x = 1, u = 1. The integral becomes (1/2) * integral from 0 to 1 of e^u du = (1/2) * (e^1 - e^0) = (e - 1) / 2."
+    },
+    {
+      "id": "math_05",
+      "domain": "reasoning",
+      "prompt": "Problem: A fair six-sided die is rolled twice. What is the probability that the sum of the two rolls is at least 9?\nSolution:",
+      "continuation": " There are 6 * 6 = 36 equally likely outcomes. The outcomes with sum at least 9 are: sum 9 -> (3,6), (4,5), (5,4), (6,3) (4 outcomes); sum 10 -> (4,6), (5,5), (6,4) (3 outcomes); sum 11 -> (5,6), (6,5) (2 outcomes); sum 12 -> (6,6) (1 outcome). Total favorable outcomes = 4 + 3 + 2 + 1 = 10. Thus the probability is 10 / 36 = 5 / 18."
+    },
+    {
+      "id": "multi_01",
+      "domain": "multilingual",
+      "prompt": "Användare: Förklara kort hur en värmepump fungerar i ett svenskt hus på vintern.\nAssistent:",
+      "continuation": " En värmepump flyttar värme från utomhusluften, marken eller berggrunden in i huset med hjälp av ett köldmedium som cirkulerar i ett slutet kretslopp. Även när det är minusgrader ute finns det värmeenergi som får köldmediet att förångas vid lågt tryck. Kompressorn höjer sedan trycket och temperaturen så att gasen kan avge värme till husets radiatorsystem eller luft, innan den kondenserar tillbaka till vätska och cykeln börjar om."
+    },
+    {
+      "id": "multi_02",
+      "domain": "multilingual",
+      "prompt": "Användare: Ge tre snabba tips för att laga riktigt bra köttbullar hemma.\nAssistent:",
+      "continuation": " Här är tre enkla tips för saftiga och smakrika köttbullar: blanda ströbröd med mjölk eller grädde och låt det svälla ordentligt innan du rör ner färsen så att smeten blir mjuk. Finhacka och bryn löken lätt i smör i förväg för rundare smak utan rå lökskärpa. Stek sedan på medelvärme i en blandning av smör och olja och skaka pannan då och då så att de får jämn fin stekyta runt om."
+    },
+    {
+      "id": "multi_03",
+      "domain": "multilingual",
+      "prompt": "Användare: Vad är skillnaden mellan allemansrätten och vanlig äganderätt i Sverige?\nAssistent:",
+      "continuation": " Äganderätten ger markägaren rätt att bruka, bygga på och dra ekonomisk nytta av sin fastighet, medan allemansrätten ger alla människor rätt att vistas fritt i naturen till fots, på cykel eller i tält under kortare tid, så länge man inte stör eller förstör. Man får till exempel plocka vilda bär och svamp, men man måste alltid respektera hemfridszonen runt bostadshus och undvika odlad mark."
+    },
+    {
+      "id": "multi_04",
+      "domain": "multilingual",
+      "prompt": "Nutzer: Erkläre in drei Sätzen, warum der Himmel tagsüber blau erscheint.\nAssistent:",
+      "continuation": " Sonnenlicht enthält alle Farben des sichtbaren Spektrums mit unterschiedlichen Wellenlängen. Wenn es auf die Moleküle der Erdatmosphäre trifft, wird das kurzwellige blaue Licht durch die Rayleigh-Streuung viel stärker in alle Richtungen gestreut als das langwellige rote Licht. Deshalb sehen wir aus nahezu jeder Blickrichtung vor allem das gestreute blaue Licht am Himmel."
+    },
+    {
+      "id": "multi_05",
+      "domain": "multilingual",
+      "prompt": "Utilisateur: Résume en quelques phrases l'importance de l'imprimerie de Gutenberg.\nAssistant:",
+      "continuation": " L'invention de l'imprimerie à caractères mobiles par Johannes Gutenberg au XVe siècle a radicalement réduit le coût et le temps de production des livres. Elle a permis une diffusion rapide des idées scientifiques, religieuses et philosophiques à travers toute l'Europe. Cette révolution de l'information a joué un rôle décisif dans l'essor de la Renaissance, de la Réforme et de la science moderne."
+    },
+    {
+      "id": "long_01",
+      "domain": "long_context",
+      "prompt": "Below is a system architecture log. Read it carefully and answer the question at the end.\n[Node 1] Region: eu-north-1 | Latency p50: 12ms | Throughput: 4100 req/s | Status: HEALTHY | Version: 4.12.0\n[Node 2] Region: eu-north-1 | Latency p50: 13ms | Throughput: 4137 req/s | Status: HEALTHY | Version: 4.12.1\n[Node 3] Region: eu-north-1 | Latency p50: 14ms | Throughput: 4174 req/s | Status: HEALTHY | Version: 4.12.2\n[Node 4] Region: eu-north-1 | Latency p50: 15ms | Throughput: 4211 req/s | Status: HEALTHY | Version: 4.12.0\n[Node 5] Region: eu-north-1 | Latency p50: 16ms | Throughput: 4248 req/s | Status: HEALTHY | Version: 4.12.1\n[Node 6] Region: eu-north-1 | Latency p50: 12ms | Throughput: 4285 req/s | Status: HEALTHY | Version: 4.12.2\n[Node 7] Region: eu-north-1 | Latency p50: 13ms | Throughput: 4322 req/s | Status: HEALTHY | Version: 4.12.0\n[Node 8] Region: eu-north-1 | Latency p50: 14ms | Throughput: 4359 req/s | Status: HEALTHY | Version: 4.12.1\n[Node 9] Region: eu-north-1 | Latency p50: 15ms | Throughput: 4396 req/s | Status: HEALTHY | Version: 4.12.2\n[Node 10] Region: eu-north-1 | Latency p50: 16ms | Throughput: 4433 req/s | Status: HEALTHY | Version: 4.12.0\n[Node 11] Region: eu-north-1 | Latency p50: 12ms | Throughput: 4470 req/s | Status: HEALTHY | Version: 4.12.1\n[Node 12] Region: eu-north-1 | Latency p50: 13ms | Throughput: 4507 req/s | Status: HEALTHY | Version: 4.12.2\n[Node 13] Region: eu-north-1 | Latency p50: 14ms | Throughput: 4544 req/s | Status: HEALTHY | Version: 4.12.0\n[Node 14] Region: eu-north-1 | Latency p50: 15ms | Throughput: 4581 req/s | Status: HEALTHY | Version: 4.12.1\n[Node 15] Region: eu-north-1 | Latency p50: 16ms | Throughput: 4618 req/s | Status: HEALTHY | Version: 4.12.2\n[Node 16] Region: eu-north-1 | Latency p50: 12ms | Throughput: 4655 req/s | Status: HEALTHY | Version: 4.12.0\n[Node 17] Region: eu-north-1 | Latency p50: 13ms | Throughput: 4692 req/s | Status: HEALTHY | Version: 4.12.1\n[Node 18] Region: eu-north-1 | Latency p50: 14ms | Throughput: 4729 req/s | Status: DEGRADED (disk queue depth 64, nvme0n1) | Version: 4.12.2\n[Node 19] Region: eu-north-1 | Latency p50: 15ms | Throughput: 4766 req/s | Status: HEALTHY | Version: 4.12.0\n[Node 20] Region: eu-north-1 | Latency p50: 16ms | Throughput: 4803 req/s | Status: HEALTHY | Version: 4.12.1\n[Node 21] Region: eu-north-1 | Latency p50: 12ms | Throughput: 4840 req/s | Status: HEALTHY | Version: 4.12.2\n[Node 22] Region: eu-north-1 | Latency p50: 13ms | Throughput: 4877 req/s | Status: HEALTHY | Version: 4.12.0\n[Node 23] Region: eu-north-1 | Latency p50: 14ms | Throughput: 4914 req/s | Status: HEALTHY | Version: 4.12.1\n[Node 24] Region: eu-north-1 | Latency p50: 15ms | Throughput: 4951 req/s | Status: HEALTHY | Version: 4.12.2\nQuestion: Which node is degraded and what is the reported cause?\nAnswer:",
+      "continuation": " Node 18 is reported as DEGRADED, with the cause listed as disk queue depth 64 on nvme0n1."
+    },
+    {
+      "id": "long_02",
+      "domain": "long_context",
+      "prompt": "Below is a multi-module build report. Summarize the failing module and root cause.\nModule mod_00: compiled 18 files in 1.20s, tests=40 passed, 0 skipped, status=OK.\nModule mod_01: compiled 19 files in 1.33s, tests=41 passed, 0 skipped, status=OK.\nModule mod_02: compiled 20 files in 1.46s, tests=42 passed, 0 skipped, status=OK.\nModule mod_03: compiled 21 files in 1.59s, tests=43 passed, 0 skipped, status=OK.\nModule mod_04: compiled 22 files in 1.72s, tests=44 passed, 0 skipped, status=OK.\nModule mod_05: compiled 23 files in 1.85s, tests=45 passed, 0 skipped, status=OK.\nModule mod_06: compiled 24 files in 1.98s, tests=46 passed, 0 skipped, status=OK.\nModule mod_07: compiled 25 files in 2.11s, tests=47 passed, 0 skipped, status=OK.\nModule mod_08: compiled 26 files in 2.24s, tests=48 passed, 0 skipped, status=OK.\nModule mod_09: compiled 27 files in 2.37s, tests=49 passed, 0 skipped, status=OK.\nModule mod_10: compiled 28 files in 2.50s, tests=50 passed, 0 skipped, status=OK.\nModule mod_11: compiled 29 files in 2.63s, tests=51 passed, 0 skipped, status=OK.\nModule mod_12: compiled 30 files in 2.76s, tests=52 passed, 0 skipped, status=OK.\nModule mod_13: compiled 31 files in 2.89s, tests=53 passed, 0 skipped, status=OK.\nModule mod_14: compiled 32 files in 3.02s, tests=54 passed, 0 skipped, status=OK.\nModule mod_15: compiled 33 files in 3.15s, tests=55 passed, 0 skipped, status=OK.\nModule mod_16: compiled 34 files in 3.28s, tests=56 passed, 0 skipped, status=OK.\nModule mod_17: compiled 35 files in 3.41s, tests=57 passed, 0 skipped, status=OK.\nModule mod_18: compiled 36 files in 3.54s, tests=58 passed, 0 skipped, status=OK.\nModule mod_19: compiled 37 files in 3.67s, tests=59 passed, 0 skipped, status=OK.\nModule mod_20: compiled 38 files in 3.80s, tests=60 passed, 0 skipped, status=OK.\nModule mod_21: compiled 39 files in 3.93s, tests=61 passed, 0 skipped, status=FAILED (linker error: undefined symbol init_cache_pool).\nModule mod_22: compiled 40 files in 4.06s, tests=62 passed, 0 skipped, status=OK.\nModule mod_23: compiled 41 files in 4.19s, tests=63 passed, 0 skipped, status=OK.\nModule mod_24: compiled 42 files in 4.32s, tests=64 passed, 0 skipped, status=OK.\nModule mod_25: compiled 43 files in 4.45s, tests=65 passed, 0 skipped, status=OK.\nModule mod_26: compiled 44 files in 4.58s, tests=66 passed, 0 skipped, status=OK.\nModule mod_27: compiled 45 files in 4.71s, tests=67 passed, 0 skipped, status=OK.\nSummary:",
+      "continuation": " All modules passed except mod_21, which failed with a linker error reporting an undefined symbol named init_cache_pool."
+    },
+    {
+      "id": "long_03",
+      "domain": "long_context",
+      "prompt": "Review the following quarterly revenue ledger and report Q2 2025 software revenue.\nEntry #1: Division=Hardware, Quarter=Q1, Year=2022, Revenue=$120M, Margin=24%.\nEntry #2: Division=Software, Quarter=Q2, Year=2022, Revenue=$135M, Margin=25%.\nEntry #3: Division=Hardware, Quarter=Q3, Year=2022, Revenue=$150M, Margin=26%.\nEntry #4: Division=Software, Quarter=Q4, Year=2022, Revenue=$165M, Margin=27%.\nEntry #5: Division=Hardware, Quarter=Q1, Year=2023, Revenue=$180M, Margin=28%.\nEntry #6: Division=Software, Quarter=Q2, Year=2023, Revenue=$195M, Margin=29%.\nEntry #7: Division=Hardware, Quarter=Q3, Year=2023, Revenue=$210M, Margin=30%.\nEntry #8: Division=Software, Quarter=Q4, Year=2023, Revenue=$225M, Margin=24%.\nEntry #9: Division=Hardware, Quarter=Q1, Year=2024, Revenue=$240M, Margin=25%.\nEntry #10: Division=Software, Quarter=Q2, Year=2024, Revenue=$255M, Margin=26%.\nEntry #11: Division=Hardware, Quarter=Q3, Year=2024, Revenue=$270M, Margin=27%.\nEntry #12: Division=Software, Quarter=Q4, Year=2024, Revenue=$285M, Margin=28%.\nEntry #13: Division=Hardware, Quarter=Q1, Year=2025, Revenue=$300M, Margin=29%.\nEntry #14: Division=Software, Quarter=Q2, Year=2025, Revenue=$315M, Margin=30%.\nEntry #15: Division=Hardware, Quarter=Q3, Year=2025, Revenue=$330M, Margin=24%.\nEntry #16: Division=Software, Quarter=Q4, Year=2025, Revenue=$345M, Margin=25%.\nEntry #17: Division=Hardware, Quarter=Q1, Year=2026, Revenue=$360M, Margin=26%.\nEntry #18: Division=Software, Quarter=Q2, Year=2026, Revenue=$375M, Margin=27%.\nEntry #19: Division=Hardware, Quarter=Q3, Year=2026, Revenue=$390M, Margin=28%.\nEntry #20: Division=Software, Quarter=Q4, Year=2026, Revenue=$405M, Margin=29%.\nQuestion: What was the Software division revenue in Q2 2025 (Entry #14)?\nAnswer:",
+      "continuation": " According to Entry #14, the Software division revenue in Q2 2025 was $315M with a margin of 30%."
+    },
+    {
+      "id": "long_04",
+      "domain": "long_context",
+      "prompt": "Analyze the following incident timeline and identify the exact minute service recovered.\n14:10 UTC — Alert fired: elevated 502 error rate on api-gateway.\n14:11 UTC — Monitoring check 1: active connections 830, p99 latency 176ms.\n14:12 UTC — Monitoring check 2: active connections 810, p99 latency 172ms.\n14:13 UTC — Monitoring check 3: active connections 790, p99 latency 168ms.\n14:14 UTC — Monitoring check 4: active connections 770, p99 latency 164ms.\n14:15 UTC — Monitoring check 5: active connections 750, p99 latency 160ms.\n14:16 UTC — Monitoring check 6: active connections 730, p99 latency 156ms.\n14:17 UTC — Root cause identified: connection pool exhaustion after config push v88.\n14:18 UTC — Monitoring check 8: active connections 690, p99 latency 148ms.\n14:19 UTC — Monitoring check 9: active connections 670, p99 latency 144ms.\n14:20 UTC — Monitoring check 10: active connections 650, p99 latency 140ms.\n14:21 UTC — Monitoring check 11: active connections 630, p99 latency 136ms.\n14:22 UTC — Monitoring check 12: active connections 610, p99 latency 132ms.\n14:23 UTC — Monitoring check 13: active connections 590, p99 latency 128ms.\n14:24 UTC — Monitoring check 14: active connections 570, p99 latency 124ms.\n14:25 UTC — Rollback to config v87 completed; error rate dropped to 0.01% and service fully recovered.\n14:26 UTC — Monitoring check 16: active connections 530, p99 latency 116ms.\n14:27 UTC — Monitoring check 17: active connections 510, p99 latency 112ms.\n14:28 UTC — Monitoring check 18: active connections 490, p99 latency 108ms.\n14:29 UTC — Monitoring check 19: active connections 470, p99 latency 104ms.\n14:30 UTC — Monitoring check 20: active connections 450, p99 latency 100ms.\n14:31 UTC — Monitoring check 21: active connections 430, p99 latency 96ms.\nQuestion: What caused the outage and at what exact UTC time did service fully recover?\nAnswer:",
+      "continuation": " The outage was caused by connection pool exhaustion following config push v88. After rolling back to config v87, service fully recovered at 14:25 UTC."
+    },
+    {
+      "id": "long_05",
+      "domain": "long_context",
+      "prompt": "Read the following technical specification excerpts and list the three mandatory alignment constraints.\nSection 1.1: Subsystem S1 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 2.2: Subsystem S2 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 3.3: Subsystem S3 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 4.1: Subsystem S4 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 5.2: Subsystem S5 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. MANDATORY CONSTRAINT 1: Header JSON must be zero-padded to a 4096-byte boundary.\nSection 6.3: Subsystem S6 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 7.1: Subsystem S7 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 8.2: Subsystem S8 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 9.3: Subsystem S9 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 10.1: Subsystem S10 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 11.2: Subsystem S11 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. MANDATORY CONSTRAINT 2: Data sections must begin at 2 MiB-aligned file offsets.\nSection 12.3: Subsystem S12 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 13.1: Subsystem S13 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 14.2: Subsystem S14 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 15.3: Subsystem S15 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 16.1: Subsystem S16 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. MANDATORY CONSTRAINT 3: Per-row scale arrays must be 16-byte aligned.\nSection 17.2: Subsystem S17 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nSection 18.3: Subsystem S18 operates on contiguous little-endian blocks with deterministic serialization. Checksum verification uses BLAKE3 and SHA-256 across payload boundaries. All reserved fields must be zeroed by writers and ignored by forward-compatible readers.\nList the three mandatory alignment constraints:\n",
+      "continuation": "1. Header JSON must be zero-padded to a 4096-byte boundary.\n2. Data sections must begin at 2 MiB-aligned file offsets.\n3. Per-row scale arrays must be 16-byte aligned."
+    }
+  ]
+}

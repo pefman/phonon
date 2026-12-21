@@ -509,6 +509,172 @@ impl HcWorkspace {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_fp8_gpu(
+        &mut self,
+        hyper_input: &[f32],
+        hc_norm_bf16: &phonon_kernels::DeviceBuf,
+        mix_down_fp8: &phonon_kernels::DeviceBuf,
+        mix_down_scales_off: usize,
+        mix_up_fp8: &phonon_kernels::DeviceBuf,
+        mix_up_scales_off: usize,
+        t: usize,
+        eps: f32,
+    ) -> EngineResult<(Vec<f32>, Vec<f32>)> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let hdim = self.hc_count * self.hidden;
+        let mut mixed_all = vec![0.0f32; t * self.hidden];
+        let mut normed_all = vec![0.0f32; t * hdim];
+        let mut start = 0;
+        while start < t {
+            let ct = (t - start).min(self.max_chunk_tokens);
+            let hi = &hyper_input[start * hdim..(start + ct) * hdim];
+            let hi_bytes = unsafe {
+                std::slice::from_raw_parts(hi.as_ptr() as *const u8, std::mem::size_of_val(hi))
+            };
+            self.pinned_io.as_mut_slice()[..hi_bytes.len()].copy_from_slice(hi_bytes);
+            phonon_kernels::copy_h2d_async(
+                &mut self.hyper_in_dev,
+                0,
+                &self.pinned_io.as_slice()[..hi_bytes.len()],
+                &self.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::hc_mix_fp8_row_dev(
+                &self.hyper_in_dev,
+                hc_norm_bf16,
+                mix_down_fp8,
+                mix_down_scales_off,
+                mix_up_fp8,
+                mix_up_scales_off,
+                &mut self.normed_dev,
+                &mut self.gate_down_dev,
+                &mut self.gate_up_dev,
+                &mut self.mixed_out_dev,
+                ct,
+                self.hc_count,
+                self.hidden,
+                self.lowrank,
+                eps,
+                &self.stream,
+            )
+            .map_err(map_err)?;
+            let mix_bytes = ct * self.hidden * 4;
+            phonon_kernels::copy_d2h_async(
+                &self.mixed_out_dev,
+                0,
+                &mut self.pinned_io.as_mut_slice()[..mix_bytes],
+                &self.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
+            let mix_f32 = unsafe {
+                std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, ct * self.hidden)
+            };
+            mixed_all[start * self.hidden..(start + ct) * self.hidden].copy_from_slice(mix_f32);
+            let norm_bytes = ct * hdim * 4;
+            phonon_kernels::copy_d2h_async(
+                &self.normed_dev,
+                0,
+                &mut self.pinned_io.as_mut_slice()[..norm_bytes],
+                &self.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
+            let norm_f32 = unsafe {
+                std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, ct * hdim)
+            };
+            normed_all[start * hdim..(start + ct) * hdim].copy_from_slice(norm_f32);
+            start += ct;
+        }
+        Ok((mixed_all, normed_all))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_fp8_gpu(
+        &mut self,
+        hyper_input: &[f32],
+        hyper_input_normed: &[f32],
+        block_output: &[f32],
+        block_inject_fp8: &phonon_kernels::DeviceBuf,
+        block_inject_scales_off: usize,
+        t: usize,
+    ) -> EngineResult<Vec<f32>> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let hdim = self.hc_count * self.hidden;
+        let mut out_all = vec![0.0f32; t * hdim];
+        let mut start = 0;
+        while start < t {
+            let ct = (t - start).min(self.max_chunk_tokens);
+            let hi = &hyper_input[start * hdim..(start + ct) * hdim];
+            let hn = &hyper_input_normed[start * hdim..(start + ct) * hdim];
+            let bo = &block_output[start * self.hidden..(start + ct) * self.hidden];
+            let hi_b = unsafe {
+                std::slice::from_raw_parts(hi.as_ptr() as *const u8, std::mem::size_of_val(hi))
+            };
+            let hn_b = unsafe {
+                std::slice::from_raw_parts(hn.as_ptr() as *const u8, std::mem::size_of_val(hn))
+            };
+            let bo_b = unsafe {
+                std::slice::from_raw_parts(bo.as_ptr() as *const u8, std::mem::size_of_val(bo))
+            };
+            self.pinned_io.as_mut_slice()[..hi_b.len()].copy_from_slice(hi_b);
+            phonon_kernels::copy_h2d_async(
+                &mut self.hyper_in_dev,
+                0,
+                &self.pinned_io.as_slice()[..hi_b.len()],
+                &self.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
+            self.pinned_io.as_mut_slice()[..hn_b.len()].copy_from_slice(hn_b);
+            phonon_kernels::copy_h2d_async(
+                &mut self.normed_dev,
+                0,
+                &self.pinned_io.as_slice()[..hn_b.len()],
+                &self.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
+            self.pinned_io.as_mut_slice()[..bo_b.len()].copy_from_slice(bo_b);
+            phonon_kernels::copy_h2d_async(
+                &mut self.block_out_dev,
+                0,
+                &self.pinned_io.as_slice()[..bo_b.len()],
+                &self.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::hc_combine_fp8_row_dev(
+                &self.hyper_in_dev,
+                &self.normed_dev,
+                &self.block_out_dev,
+                block_inject_fp8,
+                block_inject_scales_off,
+                &mut self.combine_out_dev,
+                ct,
+                self.hc_count,
+                self.hidden,
+                &self.stream,
+            )
+            .map_err(map_err)?;
+            let out_b = ct * hdim * 4;
+            phonon_kernels::copy_d2h_async(
+                &self.combine_out_dev,
+                0,
+                &mut self.pinned_io.as_mut_slice()[..out_b],
+                &self.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
+            let out_f32 = unsafe {
+                std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, ct * hdim)
+            };
+            out_all[start * hdim..(start + ct) * hdim].copy_from_slice(out_f32);
+            start += ct;
+        }
+        Ok(out_all)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn hc_combine_gpu(
         &mut self,
         hyper_input: &[f32],

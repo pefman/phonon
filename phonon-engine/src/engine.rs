@@ -1059,6 +1059,14 @@ impl Engine {
     }
 
     /// Reset all recurrent (GDN, PLE) and KV-cache states for all slots (and MTP).
+    /// Run a teacher-forced forward pass on token_ids and return the final-token
+    /// full-vocabulary FP32 logits ([vocab_size]).
+    pub fn forward_logits(&mut self, token_ids: &[u32]) -> EngineResult<Vec<f32>> {
+        let mut hooks = HookBus::default();
+        let (logits, _) = self.forward_chunk(token_ids, &mut hooks, false)?;
+        Ok(logits)
+    }
+
     pub fn reset_state(&mut self) {
         for sid in 0..self.slots.len() {
             self.reset_slot(sid);
@@ -1146,6 +1154,25 @@ impl Engine {
         ) {
             return ws.hc_mix_gpu(hyper_input, wn, wd, wu, t, eps);
         }
+        if let (
+            Some(ws),
+            Some(DenseMat::Vram(wn)),
+            Some(DenseMat::VramFp8Row {
+                buf: wd,
+                scales_off: wdo,
+            }),
+            Some(DenseMat::VramFp8Row {
+                buf: wu,
+                scales_off: wuo,
+            }),
+        ) = (
+            self.hc_ws.as_mut(),
+            self.vram_mats.get(hc_norm),
+            self.vram_mats.get(mix_down),
+            self.vram_mats.get(mix_up),
+        ) {
+            return ws.hc_mix_fp8_gpu(hyper_input, wn, wd, *wdo, wu, *wuo, t, eps);
+        }
         Ok(hc_mix_cpu(
             hyper_input,
             self.f32_w(hc_norm),
@@ -1171,6 +1198,23 @@ impl Engine {
             (self.hc_ws.as_mut(), self.vram_mats.get(block_inject))
         {
             return ws.hc_combine_gpu(hyper_input, hyper_input_normed, block_output, wi, t);
+        }
+        if let (
+            Some(ws),
+            Some(DenseMat::VramFp8Row {
+                buf: wi,
+                scales_off: wio,
+            }),
+        ) = (self.hc_ws.as_mut(), self.vram_mats.get(block_inject))
+        {
+            return ws.hc_combine_fp8_gpu(
+                hyper_input,
+                hyper_input_normed,
+                block_output,
+                wi,
+                *wio,
+                t,
+            );
         }
         Ok(hc_combine_cpu(
             hyper_input,
