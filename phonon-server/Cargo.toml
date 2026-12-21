@@ -1,0 +1,17 @@
+[package]
+name = "phonon-server"
+version = "0.5.0"
+edition = "2024"
+description = "OpenAI-compatible HTTP server for Phonon (Qwen4-35B-A3B-NVFP4)"
+
+[[bin]]
+name = "phonon-server"
+path = "src/main.rs"
+
+[dependencies]
+phonon-engine = { path = "../phonon-engine" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "net", "io-util"] }
+tokio-stream = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

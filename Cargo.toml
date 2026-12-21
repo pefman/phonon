@@ -9,5 +9,6 @@ members = [
     "phonon-tool",
     "phonon-engine",
     "phonon-cli",
+    "phonon-server",
 ]
 resolver = "3"
