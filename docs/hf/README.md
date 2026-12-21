@@ -54,10 +54,6 @@ The pack is produced by Phonon's own converter (`ph convert`) directly from NVID
 
 Phonon's output for this pack is validated against a reference run of the source checkpoint in vLLM, with results matching within tight numerical tolerances.
 
-## Performance
-
-About 24 tok/s decode and 57 tok/s prefill on a single RTX 5080 16 GB with current Phonon (v0.5.x). Speculative decoding and further kernel work are on the roadmap.
-
 ## Download and usage
 
 ```bash
