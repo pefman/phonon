@@ -141,6 +141,42 @@ impl PinnedBuf {
     }
 }
 
+/// Page-locked write-combined host buffer mapped into GPU address space (zero-copy).
+/// Host writes sequentially; GPU kernels read directly over PCIe without touching the Copy Engine.
+#[derive(Debug)]
+pub struct MappedPinnedBuf {
+    host_ptr: *mut u8,
+    dev_ptr: *mut c_void,
+    len_bytes: usize,
+}
+
+unsafe impl Send for MappedPinnedBuf {}
+unsafe impl Sync for MappedPinnedBuf {}
+
+impl MappedPinnedBuf {
+    pub fn len_bytes(&self) -> usize {
+        self.len_bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len_bytes == 0
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len_bytes == 0 || self.host_ptr.is_null() {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.host_ptr, self.len_bytes) }
+        }
+    }
+
+    #[inline]
+    pub fn dev_ptr_at(&self, byte_offset: usize) -> *const c_void {
+        debug_assert!(byte_offset <= self.len_bytes);
+        unsafe { (self.dev_ptr as *const u8).add(byte_offset) as *const c_void }
+    }
+}
+
 /// RAII handle to a non-blocking `cudaStream_t`.
 #[derive(Debug)]
 pub struct CudaStream {
@@ -207,6 +243,7 @@ mod cuda {
         fn phonon_cuda_free(ptr: *mut c_void) -> i32;
         fn phonon_cuda_malloc_host(out: *mut *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_malloc_host_wc(out: *mut *mut c_void, bytes: usize) -> i32;
+        fn phonon_cuda_malloc_host_mapped(out_host: *mut *mut c_void, out_dev: *mut *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_free_host(ptr: *mut c_void) -> i32;
         fn phonon_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         fn phonon_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
@@ -523,6 +560,18 @@ mod cuda {
         }
     }
 
+    impl Drop for MappedPinnedBuf {
+        fn drop(&mut self) {
+            if !self.host_ptr.is_null() {
+                unsafe {
+                    let _ = phonon_cuda_free_host(self.host_ptr as *mut c_void);
+                }
+                self.host_ptr = std::ptr::null_mut();
+                self.dev_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
     impl Drop for CudaStream {
         fn drop(&mut self) {
             if !self.raw.is_null() {
@@ -565,6 +614,17 @@ mod cuda {
         check(unsafe { phonon_cuda_malloc_host_wc(&mut ptr, bytes) })?;
         Ok(PinnedBuf {
             ptr: ptr as *mut u8,
+            len_bytes: bytes,
+        })
+    }
+
+    pub fn alloc_pinned_mapped_bytes(bytes: usize) -> Result<MappedPinnedBuf, CudaError> {
+        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        check(unsafe { phonon_cuda_malloc_host_mapped(&mut host_ptr, &mut dev_ptr, bytes) })?;
+        Ok(MappedPinnedBuf {
+            host_ptr: host_ptr as *mut u8,
+            dev_ptr,
             len_bytes: bytes,
         })
     }
@@ -1230,6 +1290,128 @@ mod cuda {
         })
     }
 
+    /// Same as nvfp4_grouped_gemm_dev, taking raw device-accessible pointers (e.g. mapped pinned host memory) for metadata.
+    ///
+    /// # Safety
+    /// groups_ptr and tiles_ptr must remain valid until stream finishes executing the kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvfp4_grouped_gemm_meta_ptr(
+        act_codes_dev: &DeviceBuf,
+        act_scales_dev: &DeviceBuf,
+        groups_ptr: *const c_void,
+        tiles_ptr: *const c_void,
+        num_tiles: usize,
+        out_dev: &mut DeviceBuf,
+        n: usize,
+        k16: usize,
+        out_cols: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_nvfp4_grouped_gemm_dev(
+                act_codes_dev.as_ptr() as *const u8,
+                act_scales_dev.as_ptr() as *const u8,
+                groups_ptr,
+                tiles_ptr,
+                num_tiles as i32,
+                out_dev.as_mut_ptr() as *mut f32,
+                n as i32,
+                k16 as i32,
+                out_cols as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Same as nvfp4_quant_grouped_act_dev, taking raw device-accessible metadata pointers.
+    ///
+    /// # Safety
+    /// pair_tok_idx_ptr and pair_input_scale_ptr must remain valid until stream finishes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvfp4_quant_grouped_act_meta_ptr(
+        x_tok_dev: &DeviceBuf,
+        pair_tok_idx_ptr: *const u32,
+        pair_input_scale_ptr: *const f32,
+        act_codes_dev: &mut DeviceBuf,
+        act_scales_dev: &mut DeviceBuf,
+        num_pairs: usize,
+        k16: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_nvfp4_quant_grouped_act_dev(
+                x_tok_dev.as_ptr() as *const f32,
+                pair_tok_idx_ptr,
+                pair_input_scale_ptr,
+                act_codes_dev.as_mut_ptr() as *mut u8,
+                act_scales_dev.as_mut_ptr() as *mut u8,
+                num_pairs as i32,
+                k16 as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Same as nvfp4_silu_mul_quant_range_dev, taking a raw device-accessible pair_input_scale_ptr.
+    ///
+    /// # Safety
+    /// pair_input_scale_ptr must remain valid until stream finishes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvfp4_silu_mul_quant_range_meta_ptr(
+        gate_dev: &DeviceBuf,
+        up_dev: &DeviceBuf,
+        pair_input_scale_ptr: *const f32,
+        mid_codes_dev: &mut DeviceBuf,
+        mid_scales_dev: &mut DeviceBuf,
+        pair_offset: usize,
+        num_pairs: usize,
+        k16: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_nvfp4_silu_mul_quant_range_dev(
+                gate_dev.as_ptr() as *const f32,
+                up_dev.as_ptr() as *const f32,
+                pair_input_scale_ptr,
+                mid_codes_dev.as_mut_ptr() as *mut u8,
+                mid_scales_dev.as_mut_ptr() as *mut u8,
+                pair_offset as i32,
+                num_pairs as i32,
+                k16 as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Same as moe_weighted_reduce_dev, taking raw device-accessible metadata pointers.
+    ///
+    /// # Safety
+    /// tok_pair_slots_ptr and tok_weights_ptr must remain valid until stream finishes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn moe_weighted_reduce_meta_ptr(
+        down_out_dev: &DeviceBuf,
+        tok_pair_slots_ptr: *const u32,
+        tok_weights_ptr: *const f32,
+        mlp_out_dev: &mut DeviceBuf,
+        num_tokens: usize,
+        top_k: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_moe_weighted_reduce_dev(
+                down_out_dev.as_ptr() as *const f32,
+                tok_pair_slots_ptr,
+                tok_weights_ptr,
+                mlp_out_dev.as_mut_ptr() as *mut f32,
+                num_tokens as i32,
+                top_k as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
+
     pub fn silu_mul_dev(
         gate_dev: &DeviceBuf,
         up_dev: &DeviceBuf,
@@ -1451,6 +1633,9 @@ mod cuda {
     impl Drop for PinnedBuf {
         fn drop(&mut self) {}
     }
+    impl Drop for MappedPinnedBuf {
+        fn drop(&mut self) {}
+    }
     impl Drop for CudaStream {
         fn drop(&mut self) {}
     }
@@ -1465,6 +1650,9 @@ mod cuda {
         Err(CudaError(-1))
     }
     pub fn alloc_pinned_wc_bytes(_bytes: usize) -> Result<PinnedBuf, CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn alloc_pinned_mapped_bytes(_bytes: usize) -> Result<MappedPinnedBuf, CudaError> {
         Err(CudaError(-1))
     }
     pub fn create_stream() -> Result<CudaStream, CudaError> {
@@ -1593,6 +1781,14 @@ mod cuda {
 
     #[allow(clippy::too_many_arguments)]
     pub fn nvfp4_silu_mul_quant_range_dev(_g: &DeviceBuf, _u: &DeviceBuf, _sc: &DeviceBuf, _mc: &mut DeviceBuf, _ms: &mut DeviceBuf, _off: usize, _np: usize, _k16: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvfp4_grouped_gemm_meta_ptr(_ac: &DeviceBuf, _as: &DeviceBuf, _g: *const c_void, _t: *const c_void, _nt: usize, _o: &mut DeviceBuf, _n: usize, _k16: usize, _oc: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvfp4_quant_grouped_act_meta_ptr(_x: &DeviceBuf, _idx: *const u32, _sc: *const f32, _ac: &mut DeviceBuf, _as: &mut DeviceBuf, _np: usize, _k16: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvfp4_silu_mul_quant_range_meta_ptr(_g: &DeviceBuf, _u: &DeviceBuf, _sc: *const f32, _mc: &mut DeviceBuf, _ms: &mut DeviceBuf, _off: usize, _np: usize, _k16: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn moe_weighted_reduce_meta_ptr(_d: &DeviceBuf, _sl: *const u32, _w: *const f32, _o: &mut DeviceBuf, _nt: usize, _tk: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
     pub fn silu_mul_dev(_g: &DeviceBuf, _u: &DeviceBuf, _o: &mut DeviceBuf, _n: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
     pub fn embed_repeat_hc_dev(_e: &DeviceBuf, _h: &mut DeviceBuf, _t: usize, _hc: usize, _hd: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
     pub fn shared_expert_add_dev(_m: &mut DeviceBuf, _sd: &DeviceBuf, _sg: &DeviceBuf, _t: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
@@ -1612,7 +1808,7 @@ pub use cuda::{
     download_bytes, download_f32, event_record, CudaGraphExec, graph_launch, stream_begin_capture, stream_end_capture_instantiate, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
     hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, linear_bf16_w_dev_async, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
     moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,
-    nvfp4_quant_grouped_act_dev, nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_dev, upload_bytes, upload_f32, w4a4_expert_host,
+    alloc_pinned_mapped_bytes, moe_weighted_reduce_meta_ptr, nvfp4_grouped_gemm_meta_ptr, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr, nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr, upload_bytes, upload_f32, w4a4_expert_host,
     argmax_top5_dev, embed_repeat_hc_dev, hc_mix_bf16_offset_dev, ple_dilated_conv_dev, ple_gate_dev, router_topk_softmax_dev, shared_expert_add_dev, silu_mul_dev,
 };
 

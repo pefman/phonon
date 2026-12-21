@@ -28,6 +28,9 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 - GitHub Actions CI (`.github/workflows/ci.yml`). Phonon is CUDA-only; the local test gate is the only gate.
 
 
+### Performance
+- Zero-copy mapped pinned MoE metadata and concurrent LRU H2D overlap with shared-expert compute (no Copy-Engine contention on compute_stream): golden decode 55.70 -> 58.39 tok/s (+4.8%), golden prefill 143.06 -> 160.85 tok/s (+12.4%), long-context decode 62.31 -> 64.86 tok/s (+4.1%). OPT-6.
+
 ## [1.0.0] - 2026-12-21
 
 First stable release. No engine change since 0.6.0.

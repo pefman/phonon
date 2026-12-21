@@ -10,10 +10,11 @@
 use std::collections::BTreeMap;
 
 use phonon_kernels::{
-    alloc_bytes, alloc_pinned_bytes, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
-    event_record, moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_quant_grouped_act_dev,
-    nvfp4_silu_mul_quant_dev, stream_sync, stream_wait_event, CudaEvent, CudaStream, DeviceBuf,
-    Nvfp4GroupDesc, Nvfp4TileWork, PinnedBuf,
+    alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async,
+    create_event, create_stream, event_record, moe_weighted_reduce_dev, moe_weighted_reduce_meta_ptr,
+    nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,
+    nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_meta_ptr, stream_sync, stream_wait_event, CudaEvent,
+    CudaStream, DeviceBuf, MappedPinnedBuf, Nvfp4GroupDesc, Nvfp4TileWork, PinnedBuf,
 };
 
 use crate::expert_pool::{ExpertLoc, ExpertPool};
@@ -276,6 +277,7 @@ pub struct MoeWorkspace {
     copy_stream: CudaStream,
     compute_stream: CudaStream,
     h2d_done: [CudaEvent; 2],
+    lru_h2d_done: CudaEvent,
     compute_done: [CudaEvent; 2],
 
     // Persistent VRAM activation / intermediate / output / metadata scratch
@@ -306,7 +308,7 @@ pub struct MoeWorkspace {
 
     // Small pinned host buffer for mlp_in / mlp_out / metadata
     pinned_io: PinnedBuf,
-    pinned_meta: PinnedBuf,
+    pinned_meta: MappedPinnedBuf,
     copy_pool: CopyPool,
 }
 
@@ -340,6 +342,7 @@ impl MoeWorkspace {
             create_event().map_err(map_err)?,
             create_event().map_err(map_err)?,
         ];
+        let lru_h2d_done = create_event().map_err(map_err)?;
         let compute_done = [
             create_event().map_err(map_err)?,
             create_event().map_err(map_err)?,
@@ -378,7 +381,7 @@ impl MoeWorkspace {
         let tiles_hidden_dev = alloc_bytes(max_tiles_hidden.max(1024) * tile_size).map_err(map_err)?;
 
         let pinned_io = alloc_pinned_bytes(max_chunk_tokens * hidden * 4).map_err(map_err)?;
-        let pinned_meta = alloc_pinned_bytes(4 * 1024 * 1024).map_err(map_err)?;
+        let pinned_meta = alloc_pinned_mapped_bytes(8 * 1024 * 1024).map_err(map_err)?;
         let copy_threads = std::env::var("PHONON_COPY_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -397,6 +400,7 @@ impl MoeWorkspace {
             copy_stream,
             compute_stream,
             h2d_done,
+            lru_h2d_done,
             compute_done,
             x_tok_dev,
             mlp_out_dev,
@@ -983,16 +987,15 @@ impl MoeWorkspace {
         Ok(())
     }
 
-    /// Helper: copy bytes into pinned_meta at current bump offset and enqueue H2D on stream.
-    fn h2d_pinned_meta(
-        pinned_meta: &mut PinnedBuf,
+    /// Helper: copy bytes into mapped write-combined pinned_meta at current bump offset
+    /// and return the GPU-accessible device pointer (zero Copy-Engine H2D!).
+    fn stage_mapped_meta(
+        pinned_meta: &mut MappedPinnedBuf,
         meta_off: &mut usize,
-        dst: &mut DeviceBuf,
         src: &[u8],
-        stream: &CudaStream,
-    ) -> EngineResult<()> {
+    ) -> EngineResult<*const std::ffi::c_void> {
         if src.is_empty() {
-            return Ok(());
+            return Ok(std::ptr::null());
         }
         let align = (*meta_off + 15) & !15;
         let end = align + src.len();
@@ -1005,8 +1008,7 @@ impl MoeWorkspace {
         }
         pinned_meta.as_mut_slice()[align..end].copy_from_slice(src);
         *meta_off = end;
-        copy_h2d_async(dst, 0, &pinned_meta.as_slice()[align..end], stream)
-            .map_err(|e| EngineError::Cuda(e.to_string()))
+        Ok(pinned_meta.dev_ptr_at(align))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1016,6 +1018,7 @@ impl MoeWorkspace {
         gate_descs: &[Nvfp4GroupDesc],
         up_descs: &[Nvfp4GroupDesc],
         down_descs: &[Nvfp4GroupDesc],
+        down_scale_ptr: *const f32,
         pair_offset: usize,
         batch_pairs: usize,
         all_gate_up_same: bool,
@@ -1038,71 +1041,74 @@ impl MoeWorkspace {
             std::slice::from_raw_parts(tw.as_ptr() as *const u8, std::mem::size_of_val(tw))
         };
 
-        Self::h2d_pinned_meta(&mut self.pinned_meta, meta_off, &mut self.groups_gate_dev, as_bytes_desc(gate_descs), stream)?;
-        Self::h2d_pinned_meta(&mut self.pinned_meta, meta_off, &mut self.groups_up_dev, as_bytes_desc(up_descs), stream)?;
-        Self::h2d_pinned_meta(&mut self.pinned_meta, meta_off, &mut self.groups_down_dev, as_bytes_desc(down_descs), stream)?;
-        Self::h2d_pinned_meta(&mut self.pinned_meta, meta_off, &mut self.tiles_inter_dev, as_bytes_tile(&tiles_inter), stream)?;
-        Self::h2d_pinned_meta(&mut self.pinned_meta, meta_off, &mut self.tiles_hidden_dev, as_bytes_tile(&tiles_hidden), stream)?;
+        let groups_gate_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(gate_descs))?;
+        let groups_up_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(up_descs))?;
+        let groups_down_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(down_descs))?;
+        let tiles_inter_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_inter))?;
+        let tiles_hidden_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_hidden))?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-        nvfp4_grouped_gemm_dev(
-            &self.act_gate_codes_dev,
-            &self.act_gate_scales_dev,
-            &self.groups_gate_dev,
-            &self.tiles_inter_dev,
-            tiles_inter.len(),
-            &mut self.gate_out_dev,
-            self.inter,
-            k16_in,
-            out_cols_in,
-            stream,
-        )
-        .map_err(map_err)?;
+        unsafe {
+            nvfp4_grouped_gemm_meta_ptr(
+                &self.act_gate_codes_dev,
+                &self.act_gate_scales_dev,
+                groups_gate_ptr,
+                tiles_inter_ptr,
+                tiles_inter.len(),
+                &mut self.gate_out_dev,
+                self.inter,
+                k16_in,
+                out_cols_in,
+                stream,
+            )
+            .map_err(map_err)?;
 
-        let (up_c, up_s) = if all_gate_up_same {
-            (&self.act_gate_codes_dev, &self.act_gate_scales_dev)
-        } else {
-            (&self.act_up_codes_dev, &self.act_up_scales_dev)
-        };
-        nvfp4_grouped_gemm_dev(
-            up_c,
-            up_s,
-            &self.groups_up_dev,
-            &self.tiles_inter_dev,
-            tiles_inter.len(),
-            &mut self.up_out_dev,
-            self.inter,
-            k16_in,
-            out_cols_in,
-            stream,
-        )
-        .map_err(map_err)?;
+            let (up_c, up_s) = if all_gate_up_same {
+                (&self.act_gate_codes_dev, &self.act_gate_scales_dev)
+            } else {
+                (&self.act_up_codes_dev, &self.act_up_scales_dev)
+            };
+            nvfp4_grouped_gemm_meta_ptr(
+                up_c,
+                up_s,
+                groups_up_ptr,
+                tiles_inter_ptr,
+                tiles_inter.len(),
+                &mut self.up_out_dev,
+                self.inter,
+                k16_in,
+                out_cols_in,
+                stream,
+            )
+            .map_err(map_err)?;
 
-        phonon_kernels::nvfp4_silu_mul_quant_range_dev(
-            &self.gate_out_dev,
-            &self.up_out_dev,
-            &self.pair_down_scale_dev,
-            &mut self.mid_codes_dev,
-            &mut self.mid_scales_dev,
-            pair_offset,
-            batch_pairs,
-            k16_mid,
-            stream,
-        )
-        .map_err(map_err)?;
+            nvfp4_silu_mul_quant_range_meta_ptr(
+                &self.gate_out_dev,
+                &self.up_out_dev,
+                down_scale_ptr,
+                &mut self.mid_codes_dev,
+                &mut self.mid_scales_dev,
+                pair_offset,
+                batch_pairs,
+                k16_mid,
+                stream,
+            )
+            .map_err(map_err)?;
 
-        nvfp4_grouped_gemm_dev(
-            &self.mid_codes_dev,
-            &self.mid_scales_dev,
-            &self.groups_down_dev,
-            &self.tiles_hidden_dev,
-            tiles_hidden.len(),
-            &mut self.down_out_dev,
-            self.hidden,
-            k16_mid,
-            out_cols_mid,
-            stream,
-        )
-        .map_err(map_err)?;
+            nvfp4_grouped_gemm_meta_ptr(
+                &self.mid_codes_dev,
+                &self.mid_scales_dev,
+                groups_down_ptr,
+                tiles_hidden_ptr,
+                tiles_hidden.len(),
+                &mut self.down_out_dev,
+                self.hidden,
+                k16_mid,
+                out_cols_mid,
+                stream,
+            )
+            .map_err(map_err)?;
+        }
 
         Ok(())
     }
@@ -1145,10 +1151,11 @@ impl MoeWorkspace {
             let active_ids: Vec<usize> = entries.iter().map(|(eid, _)| *eid as usize).collect();
             let (transfers, locs) = pool.promote_decode_experts(layer_idx, &active_ids);
             if !transfers.is_empty() {
-                event_record(&self.compute_done[0], compute_stream).map_err(map_err)?;
-                stream_wait_event(&self.copy_stream, &self.compute_done[0]).map_err(map_err)?;
+                // compute_stream already synced at this layer's router D2H, so no prior MoE
+                // kernel can still read this layer's LRU slots; only shared_expert is in flight
+                // on compute_stream, which never touches routed expert slots. Start H2D immediately.
                 pool.copy_lru_transfers_async(&transfers, &self.copy_stream)?;
-                event_record(&self.h2d_done[0], &self.copy_stream).map_err(map_err)?;
+                event_record(&self.lru_h2d_done, &self.copy_stream).map_err(map_err)?;
                 lru_waited = true;
             }
             for ((eid, pairs), loc) in entries.into_iter().zip(locs.into_iter()) {
@@ -1239,7 +1246,7 @@ impl MoeWorkspace {
             self.enqueue_stream_chunk(weights, pool, stream_chunks[0], 0, false)?;
         }
 
-        // Upload routing metadata via pinned_meta (zero pageable H2D syncs!)
+        // Stage routing metadata in mapped write-combined pinned_meta (zero Copy-Engine H2D!)
         let mut meta_off = 0usize;
         let as_bytes_u32 = |s: &[u32]| unsafe {
             std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
@@ -1248,44 +1255,49 @@ impl MoeWorkspace {
             std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
         };
 
-        Self::h2d_pinned_meta(&mut self.pinned_meta, &mut meta_off, &mut self.pair_tok_idx_dev, as_bytes_u32(&pair_tok_idx), compute_stream)?;
-        Self::h2d_pinned_meta(&mut self.pinned_meta, &mut meta_off, &mut self.pair_gate_scale_dev, as_bytes_f32(&gate_in_scales), compute_stream)?;
-        if !all_gate_up_same {
-            Self::h2d_pinned_meta(&mut self.pinned_meta, &mut meta_off, &mut self.pair_up_scale_dev, as_bytes_f32(&up_in_scales), compute_stream)?;
-        }
-        Self::h2d_pinned_meta(&mut self.pinned_meta, &mut meta_off, &mut self.pair_down_scale_dev, as_bytes_f32(&down_in_scales), compute_stream)?;
-        Self::h2d_pinned_meta(&mut self.pinned_meta, &mut meta_off, &mut self.tok_pair_slots_dev, as_bytes_u32(&tok_pair_slots), compute_stream)?;
-        Self::h2d_pinned_meta(&mut self.pinned_meta, &mut meta_off, &mut self.tok_weights_dev, as_bytes_f32(routed_weights), compute_stream)?;
+        let pair_tok_idx_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_u32(&pair_tok_idx))? as *const u32;
+        let pair_gate_scale_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(&gate_in_scales))? as *const f32;
+        let pair_up_scale_ptr = if !all_gate_up_same {
+            Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(&up_in_scales))? as *const f32
+        } else {
+            pair_gate_scale_ptr
+        };
+        let pair_down_scale_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(&down_in_scales))? as *const f32;
+        let tok_pair_slots_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_u32(&tok_pair_slots))? as *const u32;
+        let tok_weights_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(routed_weights))? as *const f32;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-        // Quantize input activations directly from mlp_in_dev (zero activation H2D!)
-        nvfp4_quant_grouped_act_dev(
-            mlp_in_dev,
-            &self.pair_tok_idx_dev,
-            &self.pair_gate_scale_dev,
-            &mut self.act_gate_codes_dev,
-            &mut self.act_gate_scales_dev,
-            total_pairs,
-            k16_in,
-            compute_stream,
-        )
-        .map_err(map_err)?;
-        if !all_gate_up_same {
-            nvfp4_quant_grouped_act_dev(
+        // Quantize input activations directly from mlp_in_dev (zero activation H2D, zero Copy-Engine wait!)
+        unsafe {
+            nvfp4_quant_grouped_act_meta_ptr(
                 mlp_in_dev,
-                &self.pair_tok_idx_dev,
-                &self.pair_up_scale_dev,
-                &mut self.act_up_codes_dev,
-                &mut self.act_up_scales_dev,
+                pair_tok_idx_ptr,
+                pair_gate_scale_ptr,
+                &mut self.act_gate_codes_dev,
+                &mut self.act_gate_scales_dev,
                 total_pairs,
                 k16_in,
                 compute_stream,
             )
             .map_err(map_err)?;
+            if !all_gate_up_same {
+                nvfp4_quant_grouped_act_meta_ptr(
+                    mlp_in_dev,
+                    pair_tok_idx_ptr,
+                    pair_up_scale_ptr,
+                    &mut self.act_up_codes_dev,
+                    &mut self.act_up_scales_dev,
+                    total_pairs,
+                    k16_in,
+                    compute_stream,
+                )
+                .map_err(map_err)?;
+            }
         }
 
         // Launch ALL VRAM-resident experts in ONE single grouped GEMM batch!
         if lru_waited {
-            stream_wait_event(compute_stream, &self.h2d_done[0]).map_err(map_err)?;
+            stream_wait_event(compute_stream, &self.lru_h2d_done).map_err(map_err)?;
         }
         if !vram_buckets.is_empty() {
             let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, &vram_buckets, &vram_ptrs)?;
@@ -1294,6 +1306,7 @@ impl MoeWorkspace {
                 &gd,
                 &ud,
                 &dd,
+                pair_down_scale_ptr,
                 0,
                 vram_pairs,
                 all_gate_up_same,
@@ -1326,6 +1339,7 @@ impl MoeWorkspace {
                 &gd,
                 &ud,
                 &dd,
+                pair_down_scale_ptr,
                 chunk_pair_off,
                 chunk_pairs,
                 all_gate_up_same,
@@ -1338,17 +1352,19 @@ impl MoeWorkspace {
         }
 
         // Deterministic 8-slot weighted reduction directly into caller's mlp_out_dev (zero D2H, zero sync!)
-        moe_weighted_reduce_dev(
-            &self.down_out_dev,
-            &self.tok_pair_slots_dev,
-            &self.tok_weights_dev,
-            mlp_out_dev,
-            t,
-            self.top_k,
-            self.hidden,
-            compute_stream,
-        )
-        .map_err(map_err)?;
+        unsafe {
+            moe_weighted_reduce_meta_ptr(
+                &self.down_out_dev,
+                tok_pair_slots_ptr,
+                tok_weights_ptr,
+                mlp_out_dev,
+                t,
+                self.top_k,
+                self.hidden,
+                compute_stream,
+            )
+            .map_err(map_err)?;
+        }
 
         Ok(())
     }

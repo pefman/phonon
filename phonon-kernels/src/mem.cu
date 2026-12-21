@@ -28,6 +28,22 @@ extern "C" int phonon_cuda_malloc_host_wc(void** out, size_t bytes) {
     return static_cast<int>(cudaHostAlloc(out, bytes, cudaHostAllocWriteCombined));
 }
 
+extern "C" int phonon_cuda_malloc_host_mapped(void** out_host, void** out_dev, size_t bytes) {
+    if (out_host == nullptr || out_dev == nullptr) return 1;
+    *out_host = nullptr;
+    *out_dev = nullptr;
+    if (bytes == 0) return 0;
+    cudaError_t err = cudaHostAlloc(out_host, bytes, cudaHostAllocMapped | cudaHostAllocWriteCombined);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    err = cudaHostGetDevicePointer(out_dev, *out_host, 0);
+    if (err != cudaSuccess) {
+        cudaFreeHost(*out_host);
+        *out_host = nullptr;
+        return static_cast<int>(err);
+    }
+    return 0;
+}
+
 extern "C" int phonon_cuda_free_host(void* ptr) {
     if (ptr == nullptr) return 0;
     return static_cast<int>(cudaFreeHost(ptr));
