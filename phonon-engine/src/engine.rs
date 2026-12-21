@@ -16,6 +16,7 @@ use crate::hooks::HookBus;
 use crate::kv::KvCache;
 use crate::loader::{EngineWeights, KvMode, PlacementOpts};
 use crate::moe::{eval_w4a4_expert, topk_softmax, ExpertProjView};
+use crate::moe_gpu::MoeWorkspace;
 use crate::ple::{
     compute_ngram_ids, lookup_ngram_embeddings, ple_dilated_conv_seq, ple_gate_cpu, PleState,
 };
@@ -96,6 +97,7 @@ pub struct Engine {
     gdn_states: Vec<Option<GdnState>>,
     kv_caches: Vec<Option<KvCache>>,
     ple_state: PleState,
+    moe_ws: Option<MoeWorkspace>,
     pos_cursor: usize,
 }
 
@@ -171,6 +173,18 @@ impl Engine {
             reg.dims.eos_token_id,
         );
 
+        let moe_ws = if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+            Some(MoeWorkspace::new(
+                reg.dims.hidden_size,
+                reg.dims.moe_intermediate_size,
+                reg.dims.num_experts_per_tok,
+                512, // max_chunk_tokens
+                8,   // slot_experts (2 slots x 8 experts = 27 MiB VRAM + 27 MiB pinned)
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             reg,
             weights,
@@ -181,6 +195,7 @@ impl Engine {
             gdn_states,
             kv_caches,
             ple_state,
+            moe_ws,
             pos_cursor: 0,
         })
     }
@@ -466,56 +481,78 @@ impl Engine {
                 );
             }
 
-            // Routed W4A4 experts.
-            let mut mlp_out = vec![0.0f32; t * h];
+            // Routed W4A4 experts (sm_120a NVFP4 grouped GEMM when CUDA is enabled, CPU oracle otherwise).
             let inter = self.reg.dims.moe_intermediate_size;
+            let top_k = self.reg.dims.num_experts_per_tok;
+            let mut routed_ids_flat = Vec::with_capacity(t * top_k);
+            let mut routed_weights_flat = Vec::with_capacity(t * top_k);
             for tok in 0..t {
                 let row_logits = &rlogits
                     [tok * self.reg.dims.num_experts..(tok + 1) * self.reg.dims.num_experts];
-                let (eids, eweights) = topk_softmax(row_logits, self.reg.dims.num_experts_per_tok, true);
+                let (eids, eweights) = topk_softmax(row_logits, top_k, true);
                 if record_routed {
                     routed_chunk[tok][li] = eids.clone();
                 }
-                let x_tok = &mlp_in[tok * h..(tok + 1) * h];
-                let out_tok = &mut mlp_out[tok * h..(tok + 1) * h];
-                for (&eid, &ew) in eids.iter().zip(eweights.iter()) {
-                    let erec = self
-                        .weights
-                        .expert_record(li, eid as usize)
-                        .ok_or_else(|| {
-                            EngineError::Invalid(format!("missing expert ({li}, {eid})"))
-                        })?;
-                    let (gc, gs) = self.weights.expert_slices(&erec.gate)?;
-                    let (uc, us) = self.weights.expert_slices(&erec.up)?;
-                    let (dc, ds) = self.weights.expert_slices(&erec.down)?;
-                    let e_out = eval_w4a4_expert(
-                        x_tok,
-                        &ExpertProjView {
-                            codes: gc,
-                            scales_tiled: gs,
-                            scale2: erec.gate.scale2,
-                            input_scale: erec.gate.input_scale,
-                        },
-                        &ExpertProjView {
-                            codes: uc,
-                            scales_tiled: us,
-                            scale2: erec.up.scale2,
-                            input_scale: erec.up.input_scale,
-                        },
-                        &ExpertProjView {
-                            codes: dc,
-                            scales_tiled: ds,
-                            scale2: erec.down.scale2,
-                            input_scale: erec.down.input_scale,
-                        },
-                        h,
-                        inter,
-                    )?;
-                    for i in 0..h {
-                        out_tok[i] += ew * e_out[i];
+                routed_ids_flat.extend_from_slice(&eids);
+                routed_weights_flat.extend_from_slice(&eweights);
+            }
+
+            let mut mlp_out = if let Some(ws) = self.moe_ws.as_mut() {
+                ws.forward_layer(
+                    &self.weights,
+                    li,
+                    &mlp_in,
+                    &routed_ids_flat,
+                    &routed_weights_flat,
+                    t,
+                )?
+            } else {
+                let mut out = vec![0.0f32; t * h];
+                for tok in 0..t {
+                    let x_tok = &mlp_in[tok * h..(tok + 1) * h];
+                    let out_tok = &mut out[tok * h..(tok + 1) * h];
+                    for slot in 0..top_k {
+                        let eid = routed_ids_flat[tok * top_k + slot];
+                        let ew = routed_weights_flat[tok * top_k + slot];
+                        let erec = self
+                            .weights
+                            .expert_record(li, eid as usize)
+                            .ok_or_else(|| {
+                                EngineError::Invalid(format!("missing expert ({li}, {eid})"))
+                            })?;
+                        let (gc, gs) = self.weights.expert_slices(&erec.gate)?;
+                        let (uc, us) = self.weights.expert_slices(&erec.up)?;
+                        let (dc, ds) = self.weights.expert_slices(&erec.down)?;
+                        let e_out = eval_w4a4_expert(
+                            x_tok,
+                            &ExpertProjView {
+                                codes: gc,
+                                scales_tiled: gs,
+                                scale2: erec.gate.scale2,
+                                input_scale: erec.gate.input_scale,
+                            },
+                            &ExpertProjView {
+                                codes: uc,
+                                scales_tiled: us,
+                                scale2: erec.up.scale2,
+                                input_scale: erec.up.input_scale,
+                            },
+                            &ExpertProjView {
+                                codes: dc,
+                                scales_tiled: ds,
+                                scale2: erec.down.scale2,
+                                input_scale: erec.down.input_scale,
+                            },
+                            h,
+                            inter,
+                        )?;
+                        for i in 0..h {
+                            out_tok[i] += ew * e_out[i];
+                        }
                     }
                 }
-            }
+                out
+            };
 
             // Shared expert (VRAM BF16 linear) + sigmoid scalar gate.
             let sh_inter = self.reg.dims.shared_expert_intermediate_size;
