@@ -86,3 +86,59 @@ fn ple_shapes_match_manifest() {
     assert_eq!(seen["ple_ple_embedding"], (4, 2048));
     assert_eq!(seen["ple_kv_proj"], (4, 10240));
 }
+
+#[test]
+fn ngram_ssd_lru_matches_ram_bit_for_bit() {
+    use phonon_engine::ple::NgramStore;
+
+    let num_shards = 4usize;
+    let shard_rows = 32usize;
+    let head_dim = 128usize;
+    let weight_scale = 0.375f32;
+
+    // Create deterministic FP8 shards on disk.
+    let mut shards = Vec::with_capacity(num_shards);
+    let mut file_bytes = Vec::new();
+    let mut shard_offsets = Vec::with_capacity(num_shards);
+    for s in 0..num_shards {
+        shard_offsets.push(file_bytes.len() as u64);
+        let mut sh = vec![0u8; shard_rows * head_dim];
+        for r in 0..shard_rows {
+            for d in 0..head_dim {
+                let v = (((s * 31 + r * 17 + d * 13) % 29) as f32 - 14.0) * 0.25;
+                sh[r * head_dim + d] = f32_to_e4m3(v);
+            }
+        }
+        file_bytes.extend_from_slice(&sh);
+        shards.push(sh);
+    }
+
+    let tmp = std::env::temp_dir().join(format!("phonon_ngram_ssd_{}.bin", std::process::id()));
+    std::fs::write(&tmp, &file_bytes).expect("write temp ngram file");
+    let file = std::fs::File::open(&tmp).expect("open temp ngram file");
+
+    // 16 KiB cache holds 128 rows? Wait: 4 * 32 = 128 rows total, so use 4 KiB (32 rows) to force evictions!
+    let store = NgramStore::new_ssd_with_bytes(shard_offsets, shard_rows, head_dim, 4 * 1024, true);
+
+    // 64 lookups across all 128 rows, including repeats (hits) and evictions.
+    let mut ids: Vec<u64> = (0..80)
+        .map(|i| ((i * 37 + 11) % (num_shards * shard_rows)) as u64)
+        .collect();
+    // Repeat the most recent 16 IDs (guaranteed in the 32-row LRU cache) to exercise hits.
+    let recent: Vec<u64> = ids[64..80].to_vec();
+    ids.extend_from_slice(&recent);
+
+    let ram_out = lookup_ngram_embeddings(&ids, 16, shard_rows, head_dim, weight_scale, |s| &shards[s]);
+    let ssd_out = store
+        .lookup_ssd_from_file(&ids, 16, weight_scale, &file)
+        .expect("ssd lookup");
+
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(ram_out.len(), ssd_out.len());
+    for (i, (&a, &b)) in ram_out.iter().zip(ssd_out.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at index {i}: {a} vs {b}");
+    }
+    let (hits, misses) = store.cache_stats();
+    assert!(misses > 32, "expected evictions/misses > 32, got {misses}");
+    assert!(hits > 0, "expected some LRU hits, got {hits}");
+}

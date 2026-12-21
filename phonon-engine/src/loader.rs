@@ -8,6 +8,7 @@
 //! - `mtp` (`mtp.*` records, 31 tensors): parsed in header, **never mapped** (§9.1).
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::Path;
 
 use phonon_core::header::{ExpertRecord, NgramInfo, ProjectionRecord, TensorRecord};
@@ -37,7 +38,7 @@ impl Default for PlacementOpts {
     fn default() -> Self {
         Self {
             kv_mode: KvMode::Nvfp4,
-            mlock_host: true,
+            mlock_host: false,
         }
     }
 }
@@ -56,8 +57,11 @@ pub enum Placement {
 /// Loaded PP1 pack with placement table and fast expert/tensor accessors.
 pub struct EngineWeights {
     pack: Pack,
+    pack_file: Option<File>,
     placements: BTreeMap<String, Placement>,
     experts_section_pack_offset: usize,
+    ngram_section_pack_offset: usize,
+    ngram_section_bytes: usize,
     /// `expert_index[layer][expert]` -> index into `pack.header().experts_layout`.
     expert_index: Vec<Vec<Option<usize>>>,
     mlocked_experts_bytes: usize,
@@ -69,7 +73,10 @@ impl EngineWeights {
     /// Open a PP1 pack from `path` and apply the fixed placement policy.
     pub fn open(path: &Path, opts: &PlacementOpts) -> EngineResult<Self> {
         let pack = Pack::open(path)?;
-        Self::from_pack(pack, opts)
+        let file = File::open(path)?;
+        let mut w = Self::from_pack(pack, opts)?;
+        w.pack_file = Some(file);
+        Ok(w)
     }
 
     /// Build `EngineWeights` from an already-opened `Pack`.
@@ -109,6 +116,10 @@ impl EngineWeights {
             .get("experts")
             .map(|(_, off, _)| *off)
             .unwrap_or(0);
+        let (ngram_section_pack_offset, ngram_section_bytes) = section_meta
+            .get("ngram")
+            .map(|(_, off, sz)| (*off, *sz))
+            .unwrap_or((0, 0));
 
         // Build (layer, expert) -> layout index lookup table.
         let max_layer = header
@@ -149,8 +160,11 @@ impl EngineWeights {
 
         Ok(Self {
             pack,
+            pack_file: None,
             placements,
             experts_section_pack_offset,
+            ngram_section_pack_offset,
+            ngram_section_bytes,
             expert_index,
             mlocked_experts_bytes,
             mlocked_ngram_bytes,
@@ -160,6 +174,58 @@ impl EngineWeights {
 
     pub fn pack(&self) -> &Pack {
         &self.pack
+    }
+
+    pub fn pack_file(&self) -> Option<&File> {
+        self.pack_file.as_ref()
+    }
+
+    pub fn experts_section_pack_offset(&self) -> usize {
+        self.experts_section_pack_offset
+    }
+
+    pub fn ngram_section_pack_offset(&self) -> usize {
+        self.ngram_section_pack_offset
+    }
+
+    pub fn ngram_section_bytes(&self) -> usize {
+        self.ngram_section_bytes
+    }
+
+    /// Hint to the OS to drop file-backed page cache for the experts mmap section.
+    pub fn advise_dontneed_experts(&self) {
+        if self.mlocked_experts_bytes > 0 {
+            return;
+        }
+        if let Ok(sec) = self.pack.section("experts") {
+            if !sec.is_empty() {
+                unsafe {
+                    libc::madvise(
+                        sec.as_ptr() as *mut libc::c_void,
+                        sec.len(),
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Hint to the OS to drop file-backed page cache for the ngram mmap section.
+    pub fn advise_dontneed_ngram(&self) {
+        if self.mlocked_ngram_bytes > 0 {
+            return;
+        }
+        if let Ok(sec) = self.pack.section("ngram") {
+            if !sec.is_empty() {
+                unsafe {
+                    libc::madvise(
+                        sec.as_ptr() as *mut libc::c_void,
+                        sec.len(),
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+        }
     }
 
     pub fn opts(&self) -> &PlacementOpts {

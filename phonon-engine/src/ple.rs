@@ -278,3 +278,304 @@ pub fn ple_dilated_conv_seq(
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Tiered N-gram store (v0.4.0): RAM mmap or SSD pread + bounded LRU row cache
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
+use std::sync::Mutex;
+
+use crate::loader::EngineWeights;
+use crate::tiering::{NgramMode, MIB};
+use crate::{EngineError, EngineResult};
+
+struct LruSlot {
+    key: u64,
+    prev: usize,
+    next: usize,
+    data_off: usize,
+}
+
+const NONE_IDX: usize = usize::MAX;
+
+/// Bounded O(1) LRU cache storing fixed-width FP8 n-gram rows in one contiguous byte slab.
+struct NgramRowLru {
+    head_dim: usize,
+    max_rows: usize,
+    map: HashMap<u64, usize>,
+    slots: Vec<LruSlot>,
+    data: Vec<u8>,
+    head: usize, // MRU
+    tail: usize, // LRU
+    hits: u64,
+    misses: u64,
+}
+
+impl NgramRowLru {
+    fn new(head_dim: usize, max_bytes: usize) -> Self {
+        let max_rows = (max_bytes / head_dim.max(1)).max(16);
+        Self {
+            head_dim,
+            max_rows,
+            map: HashMap::with_capacity(max_rows.min(65536)),
+            slots: Vec::with_capacity(max_rows.min(65536)),
+            data: Vec::with_capacity(max_rows.min(65536) * head_dim),
+            head: NONE_IDX,
+            tail: NONE_IDX,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let prev = self.slots[idx].prev;
+        let next = self.slots[idx].next;
+        if prev != NONE_IDX {
+            self.slots[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NONE_IDX {
+            self.slots[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.slots[idx].prev = NONE_IDX;
+        self.slots[idx].next = NONE_IDX;
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        self.slots[idx].prev = NONE_IDX;
+        self.slots[idx].next = self.head;
+        if self.head != NONE_IDX {
+            self.slots[self.head].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    fn get_copy(&mut self, key: u64, dst: &mut [u8]) -> bool {
+        if let Some(&idx) = self.map.get(&key) {
+            self.hits += 1;
+            if idx != self.head {
+                self.detach(idx);
+                self.push_front(idx);
+            }
+            let off = self.slots[idx].data_off;
+            dst.copy_from_slice(&self.data[off..off + self.head_dim]);
+            true
+        } else {
+            self.misses += 1;
+            false
+        }
+    }
+
+    fn insert(&mut self, key: u64, row: &[u8]) {
+        debug_assert_eq!(row.len(), self.head_dim);
+        if let Some(&idx) = self.map.get(&key) {
+            let off = self.slots[idx].data_off;
+            self.data[off..off + self.head_dim].copy_from_slice(row);
+            if idx != self.head {
+                self.detach(idx);
+                self.push_front(idx);
+            }
+            return;
+        }
+        if self.slots.len() < self.max_rows {
+            let idx = self.slots.len();
+            let data_off = self.data.len();
+            self.data.extend_from_slice(row);
+            self.slots.push(LruSlot {
+                key,
+                prev: NONE_IDX,
+                next: NONE_IDX,
+                data_off,
+            });
+            self.map.insert(key, idx);
+            self.push_front(idx);
+        } else {
+            // Evict LRU tail slot and reuse its byte slice in place.
+            let victim = self.tail;
+            debug_assert_ne!(victim, NONE_IDX);
+            let old_key = self.slots[victim].key;
+            self.map.remove(&old_key);
+            self.detach(victim);
+            self.slots[victim].key = key;
+            let off = self.slots[victim].data_off;
+            self.data[off..off + self.head_dim].copy_from_slice(row);
+            self.map.insert(key, victim);
+            self.push_front(victim);
+        }
+    }
+}
+
+/// Tiered n-gram lookup backend: either direct mmap (Ram) or pread + bounded LRU cache (Ssd).
+enum NgramStoreInner {
+    Ram,
+    Ssd {
+        shard_pack_offsets: Vec<u64>,
+        shard_rows: usize,
+        head_dim: usize,
+        advise_dontneed: bool,
+        cache: Mutex<NgramRowLru>,
+    },
+}
+
+pub struct NgramStore {
+    inner: NgramStoreInner,
+}
+
+impl NgramStore {
+    /// Construct an NgramStore from EngineWeights and the chosen NgramMode.
+    pub fn from_weights(
+        weights: &EngineWeights,
+        shard_names: &[String],
+        shard_rows: usize,
+        head_dim: usize,
+        mode: NgramMode,
+        cache_mib: usize,
+        advise_dontneed: bool,
+    ) -> EngineResult<Self> {
+        match mode {
+            NgramMode::Ram => Ok(Self { inner: NgramStoreInner::Ram }),
+            NgramMode::Ssd => {
+                if weights.pack_file().is_none() {
+                    return Err(EngineError::Invalid(
+                        "NgramStore::Ssd requires EngineWeights opened from a file path".into(),
+                    ));
+                }
+                let base = weights.ngram_section_pack_offset();
+                let mut shard_pack_offsets = Vec::with_capacity(shard_names.len());
+                for name in shard_names {
+                    let rec = weights.pack().tensor(name)?;
+                    shard_pack_offsets.push((base + rec.offset) as u64);
+                }
+                weights.advise_dontneed_ngram();
+                let cache_bytes = cache_mib.max(1) * MIB;
+                Ok(Self { inner: NgramStoreInner::Ssd {
+                    shard_pack_offsets,
+                    shard_rows,
+                    head_dim,
+                    advise_dontneed,
+                    cache: Mutex::new(NgramRowLru::new(head_dim, cache_bytes)),
+                } })
+            }
+        }
+    }
+
+    /// Construct an SSD NgramStore directly from explicit shard offsets and byte cache limit (for unit tests).
+    pub fn new_ssd_with_bytes(
+        shard_pack_offsets: Vec<u64>,
+        shard_rows: usize,
+        head_dim: usize,
+        cache_bytes: usize,
+        advise_dontneed: bool,
+    ) -> Self {
+        Self { inner: NgramStoreInner::Ssd {
+            shard_pack_offsets,
+            shard_rows,
+            head_dim,
+            advise_dontneed,
+            cache: Mutex::new(NgramRowLru::new(head_dim, cache_bytes)),
+        } }
+    }
+
+    pub fn mode(&self) -> NgramMode {
+        match &self.inner {
+            NgramStoreInner::Ram => NgramMode::Ram,
+            NgramStoreInner::Ssd { .. } => NgramMode::Ssd,
+        }
+    }
+
+    /// Look up FP8 E4M3 n-gram embeddings for ids and dequantize by weight_scale.
+    pub fn lookup(
+        &self,
+        ids: &[u64],
+        num_heads: usize,
+        shard_rows: usize,
+        head_dim: usize,
+        weight_scale: f32,
+        weights: &EngineWeights,
+        shard_names: &[String],
+    ) -> EngineResult<Vec<f32>> {
+        match &self.inner {
+            NgramStoreInner::Ram => Ok(lookup_ngram_embeddings(
+                ids,
+                num_heads,
+                shard_rows,
+                head_dim,
+                weight_scale,
+                |s| weights.tensor_bytes(&shard_names[s]).expect("ngram shard").1,
+            )),
+            NgramStoreInner::Ssd { .. } => {
+                let file = weights.pack_file().ok_or_else(|| {
+                    EngineError::Invalid("missing pack File handle for SSD ngram lookup".into())
+                })?;
+                self.lookup_ssd_from_file(ids, num_heads, weight_scale, file)
+            }
+        }
+    }
+
+    /// Perform SSD lookup directly against file (used by lookup and unit tests).
+    pub fn lookup_ssd_from_file(
+        &self,
+        ids: &[u64],
+        num_heads: usize,
+        weight_scale: f32,
+        file: &File,
+    ) -> EngineResult<Vec<f32>> {
+        let NgramStoreInner::Ssd {
+            shard_pack_offsets,
+            shard_rows,
+            head_dim,
+            advise_dontneed,
+            cache,
+        } = &self.inner
+        else {
+            return Err(EngineError::Invalid("lookup_ssd_from_file called on Ram store".into()));
+        };
+        assert_eq!(ids.len() % num_heads, 0);
+        let hdim = *head_dim;
+        let srows = *shard_rows;
+        let mut out = vec![0.0f32; ids.len() * hdim];
+        let mut row_buf = vec![0u8; hdim];
+        let mut guard = cache.lock().unwrap();
+        let fd = file.as_raw_fd();
+
+        for (idx, &gid) in ids.iter().enumerate() {
+            if !guard.get_copy(gid, &mut row_buf) {
+                let shard_idx = (gid as usize) / srows;
+                let row_in_shard = (gid as usize) % srows;
+                let file_off = shard_pack_offsets[shard_idx] + (row_in_shard * hdim) as u64;
+                file.read_exact_at(&mut row_buf, file_off)?;
+                if *advise_dontneed {
+                    let page_off = (file_off & !4095) as libc::off_t;
+                    unsafe {
+                        libc::posix_fadvise(fd, page_off, 4096, libc::POSIX_FADV_DONTNEED);
+                    }
+                }
+                guard.insert(gid, &row_buf);
+            }
+            let dst = &mut out[idx * hdim..(idx + 1) * hdim];
+            for i in 0..hdim {
+                dst[i] = e4m3_to_f32(row_buf[i]) * weight_scale;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn cache_stats(&self) -> (u64, u64) {
+        match &self.inner {
+            NgramStoreInner::Ram => (0, 0),
+            NgramStoreInner::Ssd { cache, .. } => {
+                let g = cache.lock().unwrap();
+                (g.hits, g.misses)
+            }
+        }
+    }
+}
