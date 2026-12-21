@@ -2,6 +2,7 @@
 
 pub mod registry;
 pub mod dense;
+pub mod expert_pool;
 pub mod experts;
 pub mod engine;
 pub mod gdn;
