@@ -680,6 +680,22 @@ impl ExpertPool {
         experts.iter().map(|&e| st.locs[layer][e]).collect()
     }
 
+    /// Return up to max_count PinnedRam experts (expert_id, slab, byte_off) for layer,
+    /// used for cross-layer async prefill prefetch on copy_stream.
+    pub fn ram_experts_for_layer(&self, layer: usize, max_count: usize) -> Vec<(u32, usize, usize)> {
+        let st = self.lru.lock().unwrap();
+        let mut out = Vec::with_capacity(max_count);
+        for (eid, loc) in st.locs[layer].iter().enumerate() {
+            if let ExpertLoc::PinnedRam { slab, byte_off } = *loc {
+                out.push((eid as u32, slab, byte_off));
+                if out.len() >= max_count {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// Promote any PinnedRam experts in active_experts into this layer's VRAM LRU cache.
     pub fn promote_decode_experts(
         &self,

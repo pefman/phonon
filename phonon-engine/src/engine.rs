@@ -163,6 +163,7 @@ pub struct Engine {
     tier_plan: TierPlan,
     observed_profile: ExpertProfile,
     pos_cursor: usize,
+    prefill_chunk: usize,
 }
 
 impl Engine {
@@ -235,13 +236,26 @@ impl Engine {
         let mut gdn_states_gpu = Vec::with_capacity(reg.dims.num_layers);
         let mut gdn_weights_gpu = Vec::with_capacity(reg.dims.num_layers);
         let mut qsa_weights_gpu = Vec::with_capacity(reg.dims.num_layers);
+        let prefill_chunk = if let Ok(v) = std::env::var("PHONON_PREFILL_CHUNK") {
+            v.parse::<usize>().unwrap_or(1024).clamp(64, 2048)
+        } else if use_gpu_attn {
+            let (_, vram_total_init) = phonon_kernels::mem_get_info().unwrap_or((0, 0));
+            let effective_vram_mib = opts.tier.max_vram_mib.unwrap_or(vram_total_init / MIB);
+            if effective_vram_mib >= 14 * 1024 {
+                2048
+            } else {
+                1024
+            }
+        } else {
+            1024
+        };
         let gdn_ws = if use_gpu_attn {
-            Some(GdnGpuWorkspace::new(gdn_cfg, 1024)?)
+            Some(GdnGpuWorkspace::new(gdn_cfg, prefill_chunk)?)
         } else {
             None
         };
         let qsa_ws = if use_gpu_attn {
-            Some(QsaGpuWorkspace::new(qsa_cfg, 1024)?)
+            Some(QsaGpuWorkspace::new(qsa_cfg, prefill_chunk)?)
         } else {
             None
         };
@@ -320,7 +334,7 @@ impl Engine {
                 reg.dims.hidden_size,
                 reg.dims.moe_intermediate_size,
                 reg.dims.num_experts_per_tok,
-                1024, // max_chunk_tokens
+                prefill_chunk,
                 16,  // slot_experts (2 slots x 16 experts = 54 MiB VRAM + 54 MiB pinned)
             )?)
         } else {
@@ -332,7 +346,7 @@ impl Engine {
                 reg.dims.hc_count,
                 reg.dims.hidden_size,
                 reg.dims.hc_lowrank,
-                1024,
+                prefill_chunk,
             )?)
         } else {
             None
@@ -349,7 +363,7 @@ impl Engine {
 
         let chain_ws = if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
             Some(ChainWorkspace::new(
-                1024,
+                prefill_chunk,
                 reg.dims.hc_count,
                 reg.dims.hidden_size,
                 reg.dims.num_experts,
@@ -410,7 +424,8 @@ impl Engine {
             (0, 0)
         };
         // Phonon's own VRAM baseline: uploaded dense + GDN GPU state (~63 MiB) + workspaces (~290 MiB) + ~260 MiB CUDA ctx.
-        let phonon_vram_used = dense_vram_bytes + attn_vram_bytes + (290 + 260) * MIB;
+        let ws_mib = if prefill_chunk > 1024 { 720 } else { 290 };
+        let phonon_vram_used = dense_vram_bytes + attn_vram_bytes + (ws_mib + 260) * MIB;
         let probe = SystemMemoryProbe::probe_linux(vram_free, vram_total, phonon_vram_used);
 
         // Allocate GPU KV caches AFTER mem_get_info() so plan_tiers reserves kv_vram_budget_bytes once.
@@ -489,6 +504,7 @@ impl Engine {
             tier_plan: dummy_plan,
             observed_profile: ExpertProfile::new(dims.num_layers, dims.experts_per_layer),
             pos_cursor: 0,
+            prefill_chunk,
         };
 
         // Optional --calibrate startup pass (prefill-only on ~40 mixed tokens before allocating slabs).
@@ -1740,11 +1756,10 @@ impl Engine {
             && !hooks.is_enabled() && std::env::var("PHONON_NO_FAST_GREEDY").is_err()
             && gen_opts.sampling.is_none();
 
-        // Chunked prefill (<= 512 tokens per chunk to match GPU workspace capacities).
-        const PREFILL_CHUNK: usize = 1024;
+        // Chunked prefill sized to GPU workspace capacity (2048 on >=14 GiB VRAM, 1024 on 12 GiB floor).
         let t0 = Instant::now();
         let mut last_out = ForwardOut::Logits(Vec::new());
-        let chunks: Vec<&[u32]> = prompt_ids.chunks(PREFILL_CHUNK).collect();
+        let chunks: Vec<&[u32]> = prompt_ids.chunks(self.prefill_chunk).collect();
         for (ci, chunk) in chunks.iter().enumerate() {
             let is_last = ci + 1 == chunks.len();
             if use_fast_greedy {

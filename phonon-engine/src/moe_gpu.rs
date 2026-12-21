@@ -337,6 +337,8 @@ pub struct MoeWorkspace {
     pinned_io: PinnedBuf,
     pinned_meta: MappedPinnedBuf,
     copy_pool: CopyPool,
+    /// Cross-layer prefill prefetch state: (target_layer, vram_slot_idx, vec of (expert_id, sub_idx)).
+    prefetched: Option<(usize, usize, Vec<(u32, usize)>)>,
 }
 
 impl MoeWorkspace {
@@ -375,25 +377,30 @@ impl MoeWorkspace {
             create_event().map_err(map_err)?,
         ];
 
-        let max_row_tiles = 256 + max_pairs.div_ceil(8);
+        // Legacy non-dev & unfused-fallback buffers: cap initial allocation at 64 tokens
+        // (forward_layer_tiered_dev uses mapped pinned metadata and fused gate+up+SiLU+quant,
+        // so this reclaims ~112 MiB VRAM at max_chunk_tokens=2048 for extra VRAM experts).
+        let legacy_t = max_chunk_tokens.min(64);
+        let legacy_pairs = legacy_t * top_k;
+        let max_row_tiles = 256 + legacy_pairs.div_ceil(8);
         let max_tiles_inter = max_row_tiles * inter.div_ceil(64);
         let max_tiles_hidden = max_row_tiles * hidden.div_ceil(64);
 
-        let x_tok_dev = alloc_bytes(max_chunk_tokens * hidden * 4).map_err(map_err)?;
-        let mlp_out_dev = alloc_bytes(max_chunk_tokens * hidden * 4).map_err(map_err)?;
-        let pair_tok_idx_dev = alloc_bytes(max_pairs * 4).map_err(map_err)?;
-        let pair_gate_scale_dev = alloc_bytes(max_pairs * 4).map_err(map_err)?;
-        let pair_up_scale_dev = alloc_bytes(max_pairs * 4).map_err(map_err)?;
-        let pair_down_scale_dev = alloc_bytes(max_pairs * 4).map_err(map_err)?;
-        let tok_pair_slots_dev = alloc_bytes(max_pairs * 4).map_err(map_err)?;
-        let tok_weights_dev = alloc_bytes(max_pairs * 4).map_err(map_err)?;
+        let x_tok_dev = alloc_bytes(legacy_t * hidden * 4).map_err(map_err)?;
+        let mlp_out_dev = alloc_bytes(legacy_t * hidden * 4).map_err(map_err)?;
+        let pair_tok_idx_dev = alloc_bytes(legacy_pairs * 4).map_err(map_err)?;
+        let pair_gate_scale_dev = alloc_bytes(legacy_pairs * 4).map_err(map_err)?;
+        let pair_up_scale_dev = alloc_bytes(legacy_pairs * 4).map_err(map_err)?;
+        let pair_down_scale_dev = alloc_bytes(legacy_pairs * 4).map_err(map_err)?;
+        let tok_pair_slots_dev = alloc_bytes(legacy_pairs * 4).map_err(map_err)?;
+        let tok_weights_dev = alloc_bytes(legacy_pairs * 4).map_err(map_err)?;
 
         let act_gate_codes_dev = alloc_bytes(max_pairs * k16_in * 8).map_err(map_err)?;
         let act_gate_scales_dev = alloc_bytes(max_pairs * k16_in).map_err(map_err)?;
-        let act_up_codes_dev = alloc_bytes(max_pairs * k16_in * 8).map_err(map_err)?;
-        let act_up_scales_dev = alloc_bytes(max_pairs * k16_in).map_err(map_err)?;
-        let gate_out_dev = alloc_bytes(max_pairs * inter * 4).map_err(map_err)?;
-        let up_out_dev = alloc_bytes(max_pairs * inter * 4).map_err(map_err)?;
+        let act_up_codes_dev = alloc_bytes(legacy_pairs * k16_in * 8).map_err(map_err)?;
+        let act_up_scales_dev = alloc_bytes(legacy_pairs * k16_in).map_err(map_err)?;
+        let gate_out_dev = alloc_bytes(legacy_pairs * inter * 4).map_err(map_err)?;
+        let up_out_dev = alloc_bytes(legacy_pairs * inter * 4).map_err(map_err)?;
         let mid_codes_dev = alloc_bytes(max_pairs * k16_mid * 8).map_err(map_err)?;
         let mid_scales_dev = alloc_bytes(max_pairs * k16_mid).map_err(map_err)?;
         let down_out_dev = alloc_bytes(max_pairs * hidden * 4).map_err(map_err)?;
@@ -407,7 +414,7 @@ impl MoeWorkspace {
         let tiles_inter_dev = alloc_bytes(max_tiles_inter.max(1024) * tile_size).map_err(map_err)?;
         let tiles_hidden_dev = alloc_bytes(max_tiles_hidden.max(1024) * tile_size).map_err(map_err)?;
 
-        let pinned_io = alloc_pinned_bytes(max_chunk_tokens * hidden * 4).map_err(map_err)?;
+        let pinned_io = alloc_pinned_bytes(legacy_t * hidden * 4).map_err(map_err)?;
         let pinned_meta = alloc_pinned_mapped_bytes(8 * 1024 * 1024).map_err(map_err)?;
         let copy_threads = std::env::var("PHONON_COPY_THREADS")
             .ok()
@@ -454,6 +461,7 @@ impl MoeWorkspace {
             pinned_io,
             pinned_meta,
             copy_pool,
+            prefetched: None,
         })
     }
 
@@ -494,7 +502,7 @@ impl MoeWorkspace {
         let mut full_out = vec![0.0f32; num_tokens * self.hidden];
         let mut tok_start = 0;
         while tok_start < num_tokens {
-            let chunk_t = (num_tokens - tok_start).min(self.max_chunk_tokens);
+            let chunk_t = (num_tokens - tok_start).min(self.max_chunk_tokens.min(64));
             let in_slice = &mlp_in[tok_start * self.hidden..(tok_start + chunk_t) * self.hidden];
             let id_slice = &routed_ids[tok_start * self.top_k..(tok_start + chunk_t) * self.top_k];
             let w_slice = &routed_weights[tok_start * self.top_k..(tok_start + chunk_t) * self.top_k];
@@ -1392,7 +1400,38 @@ impl MoeWorkspace {
             x_offset += m_e;
         }
 
-        // Kick off first streamed chunk H2D on copy_stream IMMEDIATELY (overlaps with metadata upload + act quant + VRAM compute!)
+        // Check if cross-layer prefill prefetch already populated one vram_slot for this layer.
+        let active_prefetch = self.prefetched.take();
+        let mut pf_slot_opt: Option<usize> = None;
+        let mut pf_buckets: Vec<ExpertBucket> = Vec::new();
+        let mut pf_ptrs: Vec<*const u8> = Vec::new();
+        let mut pf_pairs: usize = 0;
+
+        if t > 4 {
+            if let Some((pf_layer, pf_slot, pf_eids)) = active_prefetch {
+                if pf_layer == layer_idx && !pf_eids.is_empty() {
+                    let stride = self.layout.stride_bytes;
+                    let vram_base = self.vram_slots[pf_slot].as_ptr() as *const u8;
+                    let mut rem_stream = Vec::with_capacity(stream_buckets.len());
+                    for (b, loc) in stream_buckets.into_iter() {
+                        if let Some(&(_, sub_idx)) = pf_eids.iter().find(|&&(eid, _)| eid == b.expert_id) {
+                            pf_pairs += b.m_e as usize;
+                            pf_buckets.push(b);
+                            pf_ptrs.push(unsafe { vram_base.add(sub_idx * stride) });
+                        } else {
+                            rem_stream.push((b, loc));
+                        }
+                    }
+                    stream_buckets = rem_stream;
+                    if !pf_buckets.is_empty() {
+                        pf_slot_opt = Some(pf_slot);
+                    }
+                }
+            }
+        }
+
+        // Kick off first remaining streamed chunk H2D on copy_stream IMMEDIATELY
+        // (overlaps with metadata staging + act quant + VRAM compute + prefetched compute!).
         let stream_chunk_experts = if stream_buckets.len() <= 8 {
             4.min(self.slot_experts)
         } else {
@@ -1403,9 +1442,13 @@ impl MoeWorkspace {
         } else {
             stream_buckets.chunks(stream_chunk_experts).collect()
         };
+        let first_stream_slot = match pf_slot_opt {
+            Some(pfs) => pfs ^ 1,
+            None => 0,
+        };
         let mut slot_used = [false, false];
         if !stream_chunks.is_empty() {
-            self.enqueue_stream_chunk(weights, pool, stream_chunks[0], 0, false)?;
+            self.enqueue_stream_chunk(weights, pool, stream_chunks[0], first_stream_slot, false)?;
         }
 
         // Stage routing metadata in mapped write-combined pinned_meta (zero Copy-Engine H2D!)
@@ -1477,12 +1520,36 @@ impl MoeWorkspace {
             )?;
         }
 
+        let mut last_used_slot: usize = 0;
+
+        // Run cross-layer prefetched chunk (already resident in vram_slots[pf_slot]!).
+        if let Some(pf_slot) = pf_slot_opt {
+            stream_wait_event(compute_stream, &self.h2d_done[pf_slot]).map_err(map_err)?;
+            let pf_pair_off = pf_buckets[0].x_offset as usize;
+            let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, &pf_buckets, &pf_ptrs)?;
+            self.launch_grouped_gemm_batch_on(
+                &pf_buckets,
+                &gd,
+                &ud,
+                &dd,
+                pair_down_scale_ptr,
+                pf_pair_off,
+                pf_pairs,
+                all_gate_up_same,
+                &mut meta_off,
+                compute_stream,
+            )?;
+            event_record(&self.compute_done[pf_slot], compute_stream).map_err(map_err)?;
+            slot_used[pf_slot] = true;
+            last_used_slot = pf_slot;
+        }
+
         // Double-buffered streamed chunks (PinnedRam / Ssd)
         let stride = self.layout.stride_bytes;
         for (ci, chunk) in stream_chunks.iter().enumerate() {
-            let s = ci & 1;
+            let s = if (ci & 1) == 0 { first_stream_slot } else { first_stream_slot ^ 1 };
             if ci + 1 < stream_chunks.len() {
-                let next_s = (ci + 1) & 1;
+                let next_s = s ^ 1;
                 self.enqueue_stream_chunk(weights, pool, stream_chunks[ci + 1], next_s, slot_used[next_s])?;
             }
 
@@ -1511,6 +1578,30 @@ impl MoeWorkspace {
 
             event_record(&self.compute_done[s], compute_stream).map_err(map_err)?;
             slot_used[s] = true;
+            last_used_slot = s;
+        }
+
+        // Cross-layer async expert prefetch for large prefill chunks (t >= 512):
+        // overlap the first slot_experts PinnedRam experts of layer_idx + 1 on copy_stream
+        // with this layer's reduce/hc_combine and next layer's GDN/QSA + router + shared_expert.
+        if t >= 512 && layer_idx + 1 < pool.num_layers() {
+            let next_layer = layer_idx + 1;
+            let ram_exps = pool.ram_experts_for_layer(next_layer, self.slot_experts);
+            if !ram_exps.is_empty() {
+                let pf_slot = last_used_slot ^ 1;
+                if slot_used[pf_slot] {
+                    stream_wait_event(&self.copy_stream, &self.compute_done[pf_slot]).map_err(map_err)?;
+                }
+                let mut pf_eids = Vec::with_capacity(ram_exps.len());
+                for (sub_idx, (eid, slab, byte_off)) in ram_exps.into_iter().enumerate() {
+                    let src = pool.pinned_slice(slab, byte_off);
+                    copy_h2d_async(&mut self.vram_slots[pf_slot], sub_idx * stride, src, &self.copy_stream)
+                        .map_err(map_err)?;
+                    pf_eids.push((eid, sub_idx));
+                }
+                event_record(&self.h2d_done[pf_slot], &self.copy_stream).map_err(map_err)?;
+                self.prefetched = Some((next_layer, pf_slot, pf_eids));
+            }
         }
 
         // Deterministic 8-slot weighted reduction directly into caller's mlp_out_dev (zero D2H, zero sync!)
