@@ -45,12 +45,21 @@ impl Default for EngineOpts {
     }
 }
 
+/// Optional stochastic sampling options (PLAN.md §6 sampled benchmark run).
+#[derive(Debug, Clone, Copy)]
+pub struct SamplingOpts {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: u64,
+}
+
 /// Generation options.
 #[derive(Debug, Clone, Copy)]
 pub struct GenerateOpts {
     pub max_tokens: usize,
     pub stop_on_eos: bool,
     pub record_routed_experts: bool,
+    pub sampling: Option<SamplingOpts>,
 }
 
 impl Default for GenerateOpts {
@@ -59,6 +68,7 @@ impl Default for GenerateOpts {
             max_tokens: 64,
             stop_on_eos: false,
             record_routed_experts: false,
+            sampling: None,
         }
     }
 }
@@ -685,9 +695,16 @@ impl Engine {
             routed_experts.append(&mut rchunk);
         }
 
+        let mut rng_state = gen_opts.sampling.map(|s| s.seed.max(1)).unwrap_or(1);
         let t_dec = Instant::now();
         for step in 0..gen_opts.max_tokens {
-            let (next_id, lp, t5) = sample_greedy_top5(&logits);
+            let (next_id, lp, t5) = if let Some(s) = gen_opts.sampling {
+                let (sid, slp) = sample_top_p(&logits, s.temperature, s.top_p, &mut rng_state);
+                let (_, _, gt5) = sample_greedy_top5(&logits);
+                (sid, slp, gt5)
+            } else {
+                sample_greedy_top5(&logits)
+            };
             token_ids.push(next_id);
             logprobs.push(lp);
             top5.push(t5);
@@ -972,4 +989,68 @@ pub fn sample_greedy_top5(logits: &[f32]) -> (u32, f32, Vec<(u32, f32)>) {
         .collect();
     let (best_id, best_lp) = top5[0];
     (best_id, best_lp, top5)
+}
+
+
+/// Deterministic fixed-seed top-p (nucleus) + temperature sampler (PLAN.md §6 sampled run).
+pub fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u64) -> (u32, f32) {
+    let temp = temperature.max(1e-5);
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut pairs: Vec<(u32, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i as u32, ((v - max_l) / temp).exp()))
+        .collect();
+    let sum: f32 = pairs.iter().map(|(_, p)| *p).sum();
+    let inv = if sum > 0.0 { 1.0 / sum } else { 1.0 };
+    for (_, p) in &mut pairs {
+        *p *= inv;
+    }
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut cdf = 0.0f32;
+    let mut cutoff = pairs.len().min(1);
+    for (idx, (_, p)) in pairs.iter().enumerate() {
+        cdf += *p;
+        cutoff = idx + 1;
+        if cdf >= top_p {
+            break;
+        }
+    }
+    let slice = &pairs[..cutoff];
+    let norm: f32 = slice.iter().map(|(_, p)| *p).sum();
+
+    // xorshift64*
+    let mut x = *rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *rng_state = x;
+    let u = ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u32 << 24) as f32);
+    let target = u * norm;
+
+    let mut acc = 0.0f32;
+    for &(id, p) in slice {
+        acc += p;
+        if acc >= target {
+            return (id, (p.max(1e-30)).ln());
+        }
+    }
+    let (id, p) = slice[slice.len() - 1];
+    (id, (p.max(1e-30)).ln())
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::sample_top_p;
+
+    #[test]
+    fn sample_top_p_is_deterministic_for_fixed_seed() {
+        let logits = vec![0.1f32, 2.5, 2.4, -1.0, 1.8, 0.0];
+        let mut s1 = 42u64;
+        let mut s2 = 42u64;
+        let seq1: Vec<u32> = (0..8).map(|_| sample_top_p(&logits, 0.7, 0.9, &mut s1).0).collect();
+        let seq2: Vec<u32> = (0..8).map(|_| sample_top_p(&logits, 0.7, 0.9, &mut s2).0).collect();
+        assert_eq!(seq1, seq2);
+    }
 }

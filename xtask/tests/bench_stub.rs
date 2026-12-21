@@ -61,3 +61,18 @@ fn bench_label_selects_the_file_name() {
 
     fs::remove_dir_all(&out).ok();
 }
+
+
+#[test]
+fn xtask_bench_accepts_full_flag_in_stub_mode() {
+    let dir = std::env::temp_dir().join(format!("phonon-xtask-s6-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["bench", "--out"])
+        .arg(&dir)
+        .args(["--label", "s6-check", "--full", "--prev-label", "v0.2.0", "--prev-decode", "3.25", "--opt-note", "docs/notes/OPT-1-nvfp4-grouped-gemm.md"])
+        .status()
+        .expect("run xtask bench");
+    assert!(status.success());
+    assert!(dir.join("s6-check.md").is_file());
+}

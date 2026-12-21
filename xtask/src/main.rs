@@ -57,6 +57,7 @@ fn bench_cmd(args: &[String]) -> ExitCode {
     let mut kv_mode = KvMode::Nvfp4;
     let mut warmups = 3usize;
     let mut runs = 5usize;
+    let mut full_opts = bench::FullBenchOpts::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -64,6 +65,30 @@ fn bench_cmd(args: &[String]) -> ExitCode {
             ("--engine", _) => {
                 engine_mode = true;
                 i += 1;
+            }
+            ("--full", _) => {
+                full_opts.full_s6 = true;
+                i += 1;
+            }
+            ("--prev-label", Some(v)) => {
+                full_opts.prev_label = Some(v.clone());
+                i += 2;
+            }
+            ("--prev-prefill", Some(v)) => {
+                full_opts.prev_prefill_tok_s = v.parse().ok();
+                i += 2;
+            }
+            ("--prev-decode", Some(v)) => {
+                full_opts.prev_decode_tok_s = v.parse().ok();
+                i += 2;
+            }
+            ("--prev-ttft", Some(v)) => {
+                full_opts.prev_ttft_ms = v.parse().ok();
+                i += 2;
+            }
+            ("--opt-note", Some(v)) => {
+                full_opts.opt_note = Some(v.clone());
+                i += 2;
             }
             ("--out", Some(value)) => {
                 out = Some(PathBuf::from(value));
@@ -135,6 +160,7 @@ fn bench_cmd(args: &[String]) -> ExitCode {
             kv_mode,
             warmups,
             runs,
+            &full_opts,
         )
     } else {
         bench::write_entry(&out, &label).map_err(|e| e.to_string())

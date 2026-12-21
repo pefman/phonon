@@ -14,7 +14,7 @@ use std::{
 };
 
 use phonon_engine::{
-    engine::{Engine, EngineOpts, GenerateOpts},
+    engine::{Engine, EngineOpts, GenerateOpts, SamplingOpts},
     hooks::HookBus,
     loader::KvMode,
 };
@@ -39,7 +39,70 @@ pub struct EngineBenchMetrics {
     pub per_run_decode: Vec<f64>,
     pub per_prompt_prefill_ms: Vec<(usize, usize, f64)>,
     pub per_prompt_decode_tok_s: Vec<(usize, usize, f64)>,
+    pub s6_results: Vec<S6PromptResult>,
+    pub sampled_preview: Option<String>,
 }
+
+/// Optional PLAN.md §6 full-suite & delta comparison configuration (v0.3.0+).
+#[derive(Debug, Clone, Default)]
+pub struct FullBenchOpts {
+    pub full_s6: bool,
+    pub prev_label: Option<String>,
+    pub prev_prefill_tok_s: Option<f64>,
+    pub prev_decode_tok_s: Option<f64>,
+    pub prev_ttft_ms: Option<f64>,
+    pub opt_note: Option<String>,
+}
+
+/// Measured result for one PLAN.md §6 fixed prompt category.
+#[derive(Debug, Clone)]
+pub struct S6PromptResult {
+    pub name: String,
+    pub prompt_tokens: usize,
+    pub gen_tokens: usize,
+    pub prefill_tok_s_med: f64,
+    pub prefill_tok_s_min: f64,
+    pub prefill_tok_s_max: f64,
+    pub decode_tok_s_med: f64,
+    pub decode_tok_s_min: f64,
+    pub decode_tok_s_max: f64,
+    pub ttft_ms_med: f64,
+}
+
+/// Versioned PLAN.md §6 fixed prompt set (short chat, mid chat ~2K, code, math, long context ~8K).
+pub fn s6_fixed_prompts() -> Vec<(&'static str, String, usize)> {
+    let short_chat = "Explain in three concise sentences why Blackwell GPUs accelerate NVFP4 matrix multiplication.".to_string();
+    let mid_para = "In a Mixture-of-Experts transformer, each token routes to a small subset of feed-forward experts while dense attention and hyper-connection layers run on every token. Keeping expert weights quantized in NVFP4 with per-16-element E4M3 scales reduces memory footprint and PCIe transfer volume by nearly fourfold compared to BF16. ";
+    let mid_chat = format!("Summarize the key systems trade-off described below:
+
+{}", mid_para.repeat(32));
+    let code = "Write a clean, idiomatic Rust function pub fn grouped_prefix_sum(counts: &[usize]) -> Vec<usize> that returns exclusive prefix sums of length counts.len() + 1, plus a unit test covering empty and multi-element slices.
+
+".to_string();
+    let math = "Solve step by step: A GPU transfers 540 MiB of expert weights per decode token over PCIe at 21.87 GB/s. If non-MoE layers take 25 ms per token and MoE compute overlaps completely with PCIe DMA, what is the resulting decode throughput in tokens per second?".to_string();
+    let long_context = format!("Read the technical log below and state the exact bottleneck identified at the end.
+
+{}
+Final measurement: PCIe H2D DMA is 25.9 ms per token at 21.87 GB/s.
+Question: What is the exact PCIe H2D DMA time per token?", mid_para.repeat(110));
+    vec![
+        ("short-chat", short_chat, 64),
+        ("mid-chat", mid_chat, 64),
+        ("code", code, 128),
+        ("math", math, 128),
+        ("long-context", long_context, 32),
+    ]
+}
+
+pub fn min_max(xs: &[f64]) -> (f64, f64) {
+    if xs.is_empty() {
+        return (0.0, 0.0);
+    }
+    let lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (lo, hi)
+}
+
 
 /// Write one phase-0 stub benchmark log entry `<out_dir>/<label>.md`.
 pub fn write_entry(out_dir: &Path, label: &str) -> std::io::Result<PathBuf> {
@@ -62,6 +125,7 @@ pub fn write_engine_entry(
     kv_mode: KvMode,
     warmups: usize,
     runs: usize,
+    full_opts: &FullBenchOpts,
 ) -> Result<PathBuf, String> {
     let trace_path = trace_dir.join("trace.json");
     let trace_raw = fs::read_to_string(&trace_path)
@@ -113,6 +177,7 @@ pub fn write_engine_entry(
                         max_tokens: *max_tok,
                         stop_on_eos: false,
                         record_routed_experts: false,
+                        sampling: None,
                     },
                     &mut hooks,
                 )
@@ -147,6 +212,7 @@ pub fn write_engine_entry(
                         max_tokens: *max_tok,
                         stop_on_eos: false,
                         record_routed_experts: false,
+                        sampling: None,
                     },
                     &mut hooks,
                 )
@@ -184,6 +250,81 @@ pub fn write_engine_entry(
 
     let ram_hwm_gib = query_ram_used_gib().unwrap_or(0.0);
     // Drop the benchmark engine before running golden so VRAM/RAM aren't doubled.
+    // Optional PLAN.md §6 full prompt set + 1 fixed-seed sampled run (v0.3.0+).
+    let mut s6_results = Vec::new();
+    let mut sampled_preview = None;
+    if full_opts.full_s6 {
+        let tok = phonon_engine::tokenizer::Tok::load(tok_dir).map_err(|e| format!("load tok: {e}"))?;
+        for (name, text, gen_tok) in s6_fixed_prompts() {
+            let mut pids = tok.encode_ids(&text).map_err(|e| format!("encode {name}: {e}"))?;
+            if pids.len() > 7900 {
+                pids.truncate(7900);
+            }
+            let p_len = pids.len();
+            eprintln!("bench §6 [{name}]: prompt={p_len} tok, gen={gen_tok} tok...");
+            let mut pf_s = Vec::with_capacity(runs);
+            let mut dc_s = Vec::with_capacity(runs);
+            let mut tt_s = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let mut hooks = HookBus::disabled();
+                let out = engine
+                    .generate(
+                        &pids,
+                        GenerateOpts {
+                            max_tokens: gen_tok,
+                            stop_on_eos: false,
+                            record_routed_experts: false,
+                            sampling: None,
+                        },
+                        &mut hooks,
+                    )
+                    .map_err(|e| format!("§6 {name}: {e}"))?;
+                pf_s.push(p_len as f64 / (out.prefill_ms / 1000.0).max(1e-9));
+                dc_s.push(out.token_ids.len() as f64 / (out.decode_ms / 1000.0).max(1e-9));
+                tt_s.push(out.prefill_ms);
+            }
+            let (pf_min, pf_max) = min_max(&pf_s);
+            let (dc_min, dc_max) = min_max(&dc_s);
+            s6_results.push(S6PromptResult {
+                name: name.to_string(),
+                prompt_tokens: p_len,
+                gen_tokens: gen_tok,
+                prefill_tok_s_med: median(&pf_s),
+                prefill_tok_s_min: pf_min,
+                prefill_tok_s_max: pf_max,
+                decode_tok_s_med: median(&dc_s),
+                decode_tok_s_min: dc_min,
+                decode_tok_s_max: dc_max,
+                ttft_ms_med: median(&tt_s),
+            });
+            vram_hwm_mib = vram_hwm_mib.max(query_vram_used_mib().unwrap_or(0));
+        }
+
+        // 1 fixed-seed sampled run (seed=42, temp=0.7, top_p=0.9) on short-chat
+        let (s_name, s_text, _) = &s6_fixed_prompts()[0];
+        let s_pids = tok.encode_ids(s_text).map_err(|e| format!("encode {s_name}: {e}"))?;
+        let mut hooks = HookBus::disabled();
+        let s_out = engine
+            .generate(
+                &s_pids,
+                GenerateOpts {
+                    max_tokens: 48,
+                    stop_on_eos: true,
+                    record_routed_experts: false,
+                    sampling: Some(SamplingOpts {
+                        temperature: 0.7,
+                        top_p: 0.9,
+                        seed: 42,
+                    }),
+                },
+                &mut hooks,
+            )
+            .map_err(|e| format!("sampled run: {e}"))?;
+        let decoded = tok.decode_ids(&s_out.token_ids).unwrap_or_default();
+        sampled_preview = Some(decoded.replace("\n", " "));
+    }
+
+
     drop(engine);
 
     eprintln!("bench: collecting observed golden gate margins...");
@@ -233,11 +374,13 @@ pub fn write_engine_entry(
         per_run_decode,
         per_prompt_prefill_ms,
         per_prompt_decode_tok_s,
+        s6_results,
+        sampled_preview,
     };
 
     fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     let path = out_dir.join(format!("{label}.md"));
-    let body = render_engine(label, &snapshot(), &metrics, Some(&golden_report));
+    let body = render_engine(label, &snapshot(), &metrics, Some(&golden_report), full_opts);
     fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -296,6 +439,7 @@ pub fn render_engine(
     snap: &[(&str, String)],
     m: &EngineBenchMetrics,
     golden: Option<&GoldenReport>,
+    full_opts: &FullBenchOpts,
 ) -> String {
     let mut md = String::new();
     md.push_str(&format!("# Benchmark log — {label} (baseline)\n\n"));
@@ -310,17 +454,31 @@ pub fn render_engine(
     }
     md.push_str(&format!("\n## Entry — {label} (baseline)\n\n"));
     md.push_str("| Metric | Value | Delta vs previous |\n|---|---|---|\n");
+    let (pf_lo, pf_hi) = min_max(&m.per_run_prefill);
+    let (dc_lo, dc_hi) = min_max(&m.per_run_decode);
+    let d_pf = match full_opts.prev_prefill_tok_s {
+        Some(prev) if prev > 0.0 => format!("{:.2}x vs {}", m.prefill_tok_s / prev, full_opts.prev_label.as_deref().unwrap_or("prev")),
+        _ => "baseline".to_string(),
+    };
+    let d_dc = match full_opts.prev_decode_tok_s {
+        Some(prev) if prev > 0.0 => format!("{:.2}x vs {}", m.decode_tok_s / prev, full_opts.prev_label.as_deref().unwrap_or("prev")),
+        _ => "baseline".to_string(),
+    };
+    let d_tt = match full_opts.prev_ttft_ms {
+        Some(prev) if prev > 0.0 => format!("{:.2}x faster vs {}", prev / m.ttft_ms.max(1e-6), full_opts.prev_label.as_deref().unwrap_or("prev")),
+        _ => "baseline".to_string(),
+    };
     md.push_str(&format!(
-        "| prefill tok/s | {:.2} tok/s | baseline |\n",
-        m.prefill_tok_s
+        "| prefill tok/s | {:.2} tok/s (spread {:.2}-{:.2}) | {} |\n",
+        m.prefill_tok_s, pf_lo, pf_hi, d_pf
     ));
     md.push_str(&format!(
-        "| decode tok/s (batch 1) | {:.2} tok/s | baseline |\n",
-        m.decode_tok_s
+        "| decode tok/s (batch 1) | {:.2} tok/s (spread {:.2}-{:.2}) | {} |\n",
+        m.decode_tok_s, dc_lo, dc_hi, d_dc
     ));
     md.push_str(&format!(
-        "| time-to-first-token | {:.1} ms (mean across 3 prompts) | baseline |\n",
-        m.ttft_ms
+        "| time-to-first-token | {:.1} ms (mean across 3 prompts) | {} |\n",
+        m.ttft_ms, d_tt
     ));
     md.push_str(&format!(
         "| load→first-token | {:.1} ms ({:.2} s) | baseline |\n",
@@ -437,6 +595,26 @@ pub fn render_engine(
     }
 
     md.push_str("\nHistory is append-only: `docs/benchmarks/vX.Y.Z-<commit>.md` (PLAN.md §5–§6).\n");
+    if let Some(opt) = &full_opts.opt_note {
+        md.push_str(&format!("\n- **Linked OPT note:** {opt}\n"));
+    }
+    if !m.s6_results.is_empty() {
+        md.push_str("\n## Full PLAN.md §6 prompt suite (median and spread of 5)\n\n");
+        md.push_str("| Category | Prompt tok | Gen tok | Prefill tok/s (min-max) | Decode tok/s (min-max) | TTFT (ms) |\n");
+        md.push_str("|---|---:|---:|---:|---:|---:|\n");
+        for r in &m.s6_results {
+            md.push_str(&format!(
+                "| {} | {} | {} | {:.2} ({:.2}-{:.2}) | {:.2} ({:.2}-{:.2}) | {:.1} |\n",
+                r.name, r.prompt_tokens, r.gen_tokens,
+                r.prefill_tok_s_med, r.prefill_tok_s_min, r.prefill_tok_s_max,
+                r.decode_tok_s_med, r.decode_tok_s_min, r.decode_tok_s_max,
+                r.ttft_ms_med
+            ));
+        }
+    }
+    if let Some(preview) = &m.sampled_preview {
+        md.push_str(&format!("\n## Sampled run (seed 42, temp 0.7, top_p 0.9)\n\n> {preview}\n"));
+    }
     md
 }
 
@@ -607,8 +785,10 @@ mod tests {
             per_run_decode: vec![3.2, 3.25, 3.25, 3.3, 3.2],
             per_prompt_prefill_ms: vec![(0, 11, 3100.0), (1, 5, 1400.0), (2, 11, 3000.0)],
             per_prompt_decode_tok_s: vec![(0, 64, 3.20), (1, 64, 3.25), (2, 64, 3.30)],
+                    s6_results: vec![],
+            sampled_preview: None,
         };
-        let md = render_engine("v0.2.0-deadbee", &snap, &m, None);
+        let md = render_engine("v0.2.0-deadbee", &snap, &m, None, &FullBenchOpts::default());
         assert!(md.contains("Hardware snapshot (PLAN.md §6)"));
         assert!(md.contains("baseline"));
         for row in [
