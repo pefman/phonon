@@ -169,3 +169,70 @@ fn hc_mix_and_combine_gpu_match_cpu() {
         assert!(rel(&gpu_comb, &cpu_comb) <= 1e-5, "hc_combine T={t} mismatch");
     }
 }
+
+#[test]
+fn router_topk_softmax_and_chaining_ops_gpu_match_cpu() {
+    if !phonon_kernels::has_cuda() {
+        return;
+    }
+    use phonon_engine::moe::topk_softmax;
+    let t = 8usize;
+    let ne = 256usize;
+    let tk = 8usize;
+    let logits: Vec<f32> = (0..t * ne).map(|i| ((i * 53 % 200) as f32 - 100.0) * 0.05).collect();
+    let stream = phonon_kernels::create_stream().unwrap();
+    let l_dev = phonon_kernels::upload_f32(&logits).unwrap();
+    let mut ids_dev = phonon_kernels::alloc_bytes(t * tk * 4).unwrap();
+    let mut w_dev = phonon_kernels::alloc_bytes(t * tk * 4).unwrap();
+    phonon_kernels::router_topk_softmax_dev(&l_dev, &mut ids_dev, &mut w_dev, t, ne, tk, true, &stream).unwrap();
+    phonon_kernels::stream_sync(&stream).unwrap();
+    let mut ids_gpu = vec![0u8; t * tk * 4];
+    phonon_kernels::download_bytes(&ids_dev, &mut ids_gpu).unwrap();
+    let ids_u32: Vec<u32> = ids_gpu.chunks_exact(4).map(|c| u32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect();
+    let mut w_gpu = vec![0.0f32; t * tk];
+    phonon_kernels::download_f32(&w_dev, &mut w_gpu).unwrap();
+    for tok in 0..t {
+        let (c_ids, c_w) = topk_softmax(&logits[tok*ne..(tok+1)*ne], tk, true);
+        assert_eq!(&ids_u32[tok*tk..(tok+1)*tk], &c_ids[..], "tok {tok} ids mismatch");
+        for k in 0..tk {
+            assert!((w_gpu[tok*tk + k] - c_w[k]).abs() < 1e-6, "tok {tok} k {k} weight mismatch");
+        }
+    }
+}
+
+#[test]
+fn linear_bf16_warp_and_cublas_parity() {
+    if !phonon_kernels::has_cuda() {
+        return;
+    }
+    use phonon_engine::dense::linear_bf16_cpu;
+    for &(m, n, k) in &[(1usize, 64usize, 2048usize), (5, 32, 2048), (11, 64, 512), (32, 128, 2048)] {
+        let a: Vec<f32> = (0..m * k).map(|i| ((i * 31 % 100) as f32 - 50.0) * 0.01).collect();
+        let w_f32: Vec<f32> = (0..n * k).map(|i| ((i * 17 % 100) as f32 - 50.0) * 0.01).collect();
+        let mut w_bf16 = Vec::with_capacity(n * k * 2);
+        for &v in &w_f32 {
+            let bits = (v.to_bits() >> 16) as u16;
+            w_bf16.extend_from_slice(&bits.to_le_bytes());
+        }
+        let c_cpu = linear_bf16_cpu(&a, &w_bf16, m, n, k);
+        let a_dev = phonon_kernels::upload_f32(&a).unwrap();
+        let w_dev = phonon_kernels::upload_bytes(&w_bf16).unwrap();
+        let mut c_dev = phonon_kernels::alloc_bytes(m * n * 4).unwrap();
+        let st = phonon_kernels::create_stream().unwrap();
+        phonon_kernels::linear_bf16_w_dev_async(&a_dev, &w_dev, &mut c_dev, m, n, k, &st).unwrap();
+        phonon_kernels::stream_sync(&st).unwrap();
+        let mut c_gpu = vec![0.0f32; m * n];
+        phonon_kernels::download_f32(&c_dev, &mut c_gpu).unwrap();
+        let mut dsq = 0.0f64;
+        let mut rsq = 0.0f64;
+        for (x, y) in c_cpu.iter().zip(c_gpu.iter()) {
+            let d = (*x - *y) as f64;
+            dsq += d * d;
+            rsq += (*x as f64) * (*x as f64);
+        }
+        let rel = (dsq / rsq.max(1e-12)).sqrt();
+        eprintln!("linear_bf16 ({m}x{n}x{k}): rel_l2={rel:.6e}");
+        let limit = if m >= 16 { 5e-3 } else { 1e-5 };
+        assert!(rel < limit, "({m}x{n}x{k}) rel_l2={rel} >= {limit}");
+    }
+}

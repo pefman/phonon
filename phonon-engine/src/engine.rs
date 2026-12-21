@@ -10,7 +10,7 @@ use phonon_kernels::DeviceBuf;
 use crate::expert_pool::ExpertPool;
 use crate::dense::{
     bf16_slice_to_f32, hc_combine_cpu, hc_mix_cpu, linear_bf16_cpu, linear_bf16_gpu_dev, sigmoid,
-    silu_and_mul_cpu, HcWorkspace, LinearWorkspace,
+    silu_and_mul_cpu, ChainWorkspace, HcWorkspace, LinearWorkspace,
 };
 use crate::gdn::{
     gdn_core_seq, GdnConfig, GdnGpuWorkspace, GdnState, GdnStateGpu, GdnWeights, GdnWeightsGpu,
@@ -21,7 +21,7 @@ use crate::loader::{EngineWeights, KvMode, PlacementOpts};
 use crate::moe::{eval_w4a4_expert, topk_softmax, ExpertProjView};
 use crate::moe_gpu::{ExpertSlotLayout, MoeWorkspace};
 use crate::ple::{
-    compute_ngram_ids, ple_dilated_conv_seq, ple_gate_cpu, NgramStore, PleState,
+    compute_ngram_ids, ple_dilated_conv_seq, ple_gate_cpu, NgramStore, PleState, PleStateGpu,
 };
 use crate::qsa::{qsa_core_forward, QsaConfig, QsaGpuWorkspace, QsaWeightsGpu};
 use crate::registry::{LayerKind, Registry};
@@ -128,6 +128,11 @@ enum DenseMat {
     HostOnly,
 }
 
+enum ForwardOut {
+    Logits(Vec<f32>),
+    GreedyTop5(u32, f32, Vec<(u32, f32)>),
+}
+
 /// Loaded Qwen4-35B-A3B-NVFP4 inference engine.
 pub struct Engine {
     reg: Registry,
@@ -148,6 +153,8 @@ pub struct Engine {
     qsa_weights_gpu: Vec<Option<QsaWeightsGpu>>,
     qsa_ws: Option<QsaGpuWorkspace>,
     ple_state: PleState,
+    ple_state_gpu: Option<PleStateGpu>,
+    chain_ws: Option<ChainWorkspace>,
     moe_ws: Option<MoeWorkspace>,
     hc_ws: Option<HcWorkspace>,
     linear_ws: Option<std::cell::RefCell<LinearWorkspace>>,
@@ -204,8 +211,8 @@ impl Engine {
             }
             let (rec, bytes) = weights.tensor_bytes(name)?;
             let is_hc_inject = name.ends_with("block_inject_weight.weight");
-            let is_hc = name.contains("hyper_connection") && !is_hc_inject;
-            let use_gpu_hc = is_hc && opts.upload_dense_to_vram && phonon_kernels::has_cuda();
+            let is_hc = name.contains("hyper_connection");
+            let use_gpu_hc = (is_hc || is_hc_inject) && opts.upload_dense_to_vram && phonon_kernels::has_cuda();
             let is_small_f32 = (!use_gpu_hc)
                 && (rec.shape.len() <= 1 || name.ends_with(".conv1d.weight") || is_hc || is_hc_inject);
             if is_small_f32 {
@@ -314,7 +321,7 @@ impl Engine {
                 reg.dims.moe_intermediate_size,
                 reg.dims.num_experts_per_tok,
                 512, // max_chunk_tokens
-                8,   // slot_experts (2 slots x 8 experts = 27 MiB VRAM + 27 MiB pinned)
+                16,  // slot_experts (2 slots x 16 experts = 54 MiB VRAM + 54 MiB pinned)
             )?)
         } else {
             None
@@ -340,6 +347,20 @@ impl Engine {
             None
         };
 
+        let chain_ws = if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+            Some(ChainWorkspace::new(
+                512,
+                reg.dims.hc_count,
+                reg.dims.hidden_size,
+                reg.dims.num_experts,
+                reg.dims.num_experts_per_tok,
+                reg.dims.shared_expert_intermediate_size,
+                reg.dims.vocab_size,
+            )?)
+        } else {
+            None
+        };
+
         let layout = ExpertSlotLayout::for_dims(
             reg.dims.hidden_size,
             reg.dims.moe_intermediate_size,
@@ -349,6 +370,22 @@ impl Engine {
             .iter()
             .find_map(|l| l.ple.as_ref())
             .ok_or_else(|| EngineError::Invalid("missing PLE layer in registry".into()))?;
+        let ple_state_gpu = if let Some(ref cws) = chain_ws {
+            let pg = PleStateGpu::new(
+                reg.dims.hc_count * reg.dims.hidden_size,
+                reg.dims.ple_conv_kernel_size,
+                reg.dims.ngram_size,
+                f32_weights.get(&ple_layer.norm_key).unwrap(),
+                f32_weights.get(&ple_layer.norm_query).unwrap(),
+                f32_weights.get(&ple_layer.norm_conv).unwrap(),
+                f32_weights.get(&ple_layer.conv1d_weight).unwrap(),
+                &cws.stream,
+            )?;
+            phonon_kernels::stream_sync(&cws.stream).map_err(|e| EngineError::Cuda(e.to_string()))?;
+            Some(pg)
+        } else {
+            None
+        };
         let ngram_info = weights
             .ngram_info()
             .ok_or_else(|| EngineError::Invalid("missing ngram header info".into()))?
@@ -442,6 +479,8 @@ impl Engine {
             qsa_weights_gpu,
             qsa_ws,
             ple_state,
+            ple_state_gpu,
+            chain_ws,
             moe_ws,
             hc_ws,
             linear_ws,
@@ -618,6 +657,10 @@ impl Engine {
         for kv in self.kv_caches_gpu.iter_mut().flatten() {
             kv.reset();
         }
+        if let (Some(cws), Some(pg)) = (&self.chain_ws, &mut self.ple_state_gpu) {
+            let _ = pg.reset(&cws.stream);
+            let _ = phonon_kernels::stream_sync(&cws.stream);
+        }
         self.ple_state.reset();
         self.pos_cursor = 0;
     }
@@ -719,12 +762,537 @@ impl Engine {
     /// Run one forward step over `token_ids` (prefill: `t = prompt_len`, decode: `t = 1`).
     /// Returns the vocab logits `[vocab_size]` for the **last** token in `token_ids`,
     /// plus optional routed expert IDs `[t][40][8]`.
+
+    /// Helper: copy a device f32 buffer to host for HookBus when hooks are enabled.
+    fn download_dev_f32_for_hook(
+        dev: &DeviceBuf,
+        pinned: &mut phonon_kernels::PinnedBuf,
+        elems: usize,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<Vec<f32>> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let bytes = elems * 4;
+        phonon_kernels::copy_d2h_async(dev, 0, &mut pinned.as_mut_slice()[..bytes], stream)
+            .map_err(map_err)?;
+        phonon_kernels::stream_sync(stream).map_err(map_err)?;
+        let slice = unsafe { std::slice::from_raw_parts(pinned.as_ptr() as *const f32, elems) };
+        Ok(slice.to_vec())
+    }
+
+    /// Fully GPU-chained forward pass (v0.6.0): keeps activations resident on a single
+    /// compute_stream from embedding upload through lm_head, reducing syncs from 635 -> 41/chunk.
+    fn forward_chunk_chained(
+        &mut self,
+        token_ids: &[u32],
+        hooks: &mut HookBus,
+        record_routed: bool,
+        fast_greedy: bool,
+    ) -> EngineResult<(ForwardOut, Vec<Vec<Vec<u32>>>)> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let t = token_ids.len();
+        let h = self.reg.dims.hidden_size;
+        let hc = self.reg.dims.hc_count;
+        let hdim = hc * h;
+        let eps = self.reg.dims.rms_norm_eps;
+        let num_layers = self.reg.dims.num_layers;
+        let num_experts = self.reg.dims.num_experts;
+        let top_k = self.reg.dims.num_experts_per_tok;
+        let sh_inter = self.reg.dims.shared_expert_intermediate_size;
+        let vocab_size = self.reg.dims.vocab_size;
+
+        let emb = self.embed(token_ids)?;
+        hooks.record("embed", &[t, h], &emb);
+
+        let mut routed_chunk = if record_routed {
+            vec![vec![Vec::new(); num_layers]; t]
+        } else {
+            Vec::new()
+        };
+
+        let layer_dump_set = [0usize, 1, 2, 3, 39];
+        let qsa_cfg = QsaConfig::qwen4_default();
+
+        // Borrow disjoint fields of self cleanly
+        let chain = self.chain_ws.as_mut().expect("chain_ws");
+        let hc_ws = self.hc_ws.as_mut().expect("hc_ws");
+        let gdn_ws = self.gdn_ws.as_mut().expect("gdn_ws");
+        let qsa_ws = self.qsa_ws.as_mut().expect("qsa_ws");
+        let moe_ws = self.moe_ws.as_mut().expect("moe_ws");
+        let pool = self.expert_pool.as_ref().expect("expert_pool");
+        let ple_gpu = self.ple_state_gpu.as_mut().expect("ple_state_gpu");
+        let vram_mats = &self.vram_mats;
+
+        let get_vram = |name: &str| -> EngineResult<&DeviceBuf> {
+            match vram_mats.get(name) {
+                Some(DenseMat::Vram(b)) => Ok(b),
+                _ => Err(EngineError::Invalid(format!("missing VRAM mat {name}"))),
+            }
+        };
+
+        // 1. Upload emb [t, h] once via pinned_io -> repeat x4 across HC streams into hidden_a_dev
+        let emb_bytes = t * h * 4;
+        let emb_u8 = unsafe { std::slice::from_raw_parts(emb.as_ptr() as *const u8, emb_bytes) };
+        chain.pinned_io.as_mut_slice()[..emb_bytes].copy_from_slice(emb_u8);
+        phonon_kernels::copy_h2d_async(
+            &mut chain.emb_dev,
+            0,
+            &chain.pinned_io.as_slice()[..emb_bytes],
+            &chain.stream,
+        )
+        .map_err(map_err)?;
+        phonon_kernels::embed_repeat_hc_dev(
+            &chain.emb_dev,
+            &mut chain.hidden_a_dev,
+            t,
+            hc,
+            h,
+            &chain.stream,
+        )
+        .map_err(map_err)?;
+
+        let mut cur_is_a = true;
+
+        // 2. 40 decoder layers — all activations stay resident on GPU
+        for li in 0..num_layers {
+            let layer = &self.reg.layers[li];
+
+            // Layer 1 PLE injection (n-gram lookup on CPU, projections + gate + dilated conv on GPU)
+            if let Some(ple) = &layer.ple {
+                let ngram_info = self
+                    .weights
+                    .ngram_info()
+                    .ok_or_else(|| EngineError::Invalid("missing ngram header info".into()))?
+                    .clone();
+                let ids = compute_ngram_ids(
+                    token_ids,
+                    &self.ple_state.ngram_context,
+                    self.reg.dims.eos_token_id,
+                    self.reg.dims.heads_per_ngram,
+                    &ngram_info.layer_multipliers,
+                    &ngram_info.heads_vocab_sizes,
+                    &ngram_info.heads_offsets,
+                );
+                let num_heads = (self.reg.dims.ngram_size - 1) * self.reg.dims.heads_per_ngram;
+                let shard_rows = ngram_info.shard_shape[0];
+                let head_dim = ngram_info.shard_shape[1];
+                let ple_emb = self.ngram_store.lookup(
+                    &ids,
+                    num_heads,
+                    shard_rows,
+                    head_dim,
+                    ngram_info.embedding_weight_scale,
+                    &self.weights,
+                    &ple.ngram_shards,
+                )?;
+                hooks.record("ple_ple_embedding", &[t, h], &ple_emb);
+
+                let ple_bytes = t * h * 4;
+                let ple_u8 = unsafe {
+                    std::slice::from_raw_parts(ple_emb.as_ptr() as *const u8, ple_bytes)
+                };
+                // Safe to use pinned_io: layer 0 router sync already drained emb_dev H2D.
+                chain.pinned_io.as_mut_slice()[..ple_bytes].copy_from_slice(ple_u8);
+                phonon_kernels::copy_h2d_async(
+                    &mut chain.ple_emb_dev,
+                    0,
+                    &chain.pinned_io.as_slice()[..ple_bytes],
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+
+                phonon_kernels::linear_bf16_w_dev_async(
+                    &chain.ple_emb_dev,
+                    get_vram(&ple.key_proj)?,
+                    &mut chain.ple_key_dev,
+                    t,
+                    hdim,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::linear_bf16_w_dev_async(
+                    &chain.ple_emb_dev,
+                    get_vram(&ple.value_proj)?,
+                    &mut chain.ple_val_dev,
+                    t,
+                    h,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+
+                if hooks.is_enabled() {
+                    let key_h = Self::download_dev_f32_for_hook(&chain.ple_key_dev, &mut chain.pinned_io, t * hdim, &chain.stream)?;
+                    let val_h = Self::download_dev_f32_for_hook(&chain.ple_val_dev, &mut chain.pinned_io, t * h, &chain.stream)?;
+                    let mut kv_cat = Vec::with_capacity(t * (hdim + h));
+                    for tok in 0..t {
+                        kv_cat.extend_from_slice(&key_h[tok * hdim..(tok + 1) * hdim]);
+                        kv_cat.extend_from_slice(&val_h[tok * h..(tok + 1) * h]);
+                    }
+                    hooks.record("ple_kv_proj", &[t, hdim + h], &kv_cat);
+                }
+
+                let (h_cur, h_nxt) = if cur_is_a {
+                    (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
+                } else {
+                    (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
+                };
+                phonon_kernels::ple_gate_dev(
+                    &chain.ple_key_dev,
+                    &chain.ple_val_dev,
+                    h_cur,
+                    &ple_gpu.norm_key_w,
+                    &ple_gpu.norm_query_w,
+                    &ple_gpu.norm_conv_w,
+                    &mut chain.ple_gated_dev,
+                    &mut chain.ple_conv_in_dev,
+                    t,
+                    hc,
+                    h,
+                    eps,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::ple_dilated_conv_dev(
+                    &mut ple_gpu.conv_state,
+                    &chain.ple_conv_in_dev,
+                    &ple_gpu.conv1d_weight,
+                    &chain.ple_gated_dev,
+                    h_cur,
+                    h_nxt,
+                    t,
+                    ple_gpu.hc_hidden_size,
+                    ple_gpu.conv_kernel,
+                    ple_gpu.dilation,
+                    ple_gpu.conv_state_len,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                cur_is_a = !cur_is_a;
+                self.ple_state.advance_ngram_context(token_ids);
+
+                if hooks.is_enabled() {
+                    let h_now = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
+                    let ple_h = Self::download_dev_f32_for_hook(h_now, &mut chain.pinned_io, t * hdim, &chain.stream)?;
+                    hooks.record("ple_ple", &[t, hdim], &ple_h);
+                }
+            }
+
+            // Attention HC mix (GPU -> block_in_dev, normed_dev)
+            {
+                let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
+                hc_ws.hc_mix_dev(
+                    h_cur,
+                    get_vram(&layer.attn_hc.hc_norm)?,
+                    get_vram(&layer.attn_hc.input_mix_weight_down)?,
+                    get_vram(&layer.attn_hc.input_mix_weight_up)?,
+                    &mut chain.normed_dev,
+                    &mut chain.block_in_dev,
+                    t,
+                    eps,
+                    &chain.stream,
+                )?;
+            }
+
+            // Attention block: GDN or QSA (all on chain.stream)
+            match layer.kind {
+                LayerKind::Gdn => {
+                    let g = layer.gdn.as_ref().unwrap();
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_qkv)?, &mut chain.attn_qkv_dev, t, 8192, h, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_a)?, &mut chain.attn_a_dev, t, 32, h, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_b)?, &mut chain.attn_b_dev, t, 32, h, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&g.in_proj_z)?, &mut chain.attn_z_dev, t, 4096, h, &chain.stream).map_err(map_err)?;
+                    gdn_ws.forward_seq_dev(
+                        self.gdn_states_gpu[li].as_mut().unwrap(),
+                        self.gdn_weights_gpu[li].as_ref().unwrap(),
+                        &chain.attn_qkv_dev,
+                        &chain.attn_a_dev,
+                        &chain.attn_b_dev,
+                        &chain.attn_z_dev,
+                        &mut chain.attn_core_dev,
+                        t,
+                        &chain.stream,
+                    )?;
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.attn_core_dev, get_vram(&g.out_proj)?, &mut chain.block_out_dev, t, h, 4096, &chain.stream).map_err(map_err)?;
+                }
+                LayerKind::Qsa => {
+                    let q = layer.qsa.as_ref().unwrap();
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&q.q_proj)?, &mut chain.attn_qkv_dev, t, 8192, h, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&q.k_proj)?, &mut chain.attn_a_dev, t, 512, h, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&q.v_proj)?, &mut chain.attn_b_dev, t, 512, h, &chain.stream).map_err(map_err)?;
+                    qsa_ws.forward_chunk_dev(
+                        &qsa_cfg,
+                        self.kv_caches_gpu[li].as_mut().unwrap(),
+                        self.qsa_weights_gpu[li].as_ref().unwrap(),
+                        &chain.attn_qkv_dev,
+                        &chain.attn_a_dev,
+                        &chain.attn_b_dev,
+                        &mut chain.attn_core_dev,
+                        self.pos_cursor,
+                        t,
+                        &chain.stream,
+                    )?;
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.attn_core_dev, get_vram(&q.o_proj)?, &mut chain.block_out_dev, t, h, 4096, &chain.stream).map_err(map_err)?;
+                }
+            }
+
+            // Attention HC combine (GPU, ping-pong hidden_a <-> hidden_b)
+            {
+                let (h_cur, h_nxt) = if cur_is_a {
+                    (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
+                } else {
+                    (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
+                };
+                hc_ws.hc_combine_dev(
+                    h_cur,
+                    &chain.normed_dev,
+                    &chain.block_out_dev,
+                    get_vram(layer.attn_hc.block_inject_weight.as_ref().unwrap())?,
+                    h_nxt,
+                    t,
+                    &chain.stream,
+                )?;
+                cur_is_a = !cur_is_a;
+            }
+
+            if hooks.is_enabled() && layer_dump_set.contains(&li) {
+                let h_now = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
+                let dump = Self::download_dev_f32_for_hook(h_now, &mut chain.pinned_io, t * hdim, &chain.stream)?;
+                hooks.record(&format!("l{li:03}_out"), &[t, hdim], &dump);
+            }
+
+            // MLP HC mix (GPU -> block_in_dev, normed_dev)
+            {
+                let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
+                hc_ws.hc_mix_dev(
+                    h_cur,
+                    get_vram(&layer.mlp_hc.hc_norm)?,
+                    get_vram(&layer.mlp_hc.input_mix_weight_down)?,
+                    get_vram(&layer.mlp_hc.input_mix_weight_up)?,
+                    &mut chain.normed_dev,
+                    &mut chain.block_in_dev,
+                    t,
+                    eps,
+                    &chain.stream,
+                )?;
+            }
+
+            // Router gate + GPU topk_softmax (16x smaller D2H: [t, 8] u32 + [t, 8] f32)
+            phonon_kernels::linear_bf16_w_dev_async(
+                &chain.block_in_dev,
+                get_vram(&layer.moe_dense.router_gate)?,
+                &mut chain.router_logits_dev,
+                t,
+                num_experts,
+                h,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+
+            if hooks.is_enabled() {
+                let rdump = Self::download_dev_f32_for_hook(&chain.router_logits_dev, &mut chain.pinned_io, t * num_experts, &chain.stream)?;
+                hooks.record(&format!("router_l{li:03}"), &[t, num_experts], &rdump);
+            }
+
+            phonon_kernels::router_topk_softmax_dev(
+                &chain.router_logits_dev,
+                &mut chain.routed_ids_dev,
+                &mut chain.routed_weights_dev,
+                t,
+                num_experts,
+                top_k,
+                true,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+
+            let rbytes = t * top_k * 4;
+            phonon_kernels::copy_d2h_async(
+                &chain.routed_ids_dev,
+                0,
+                &mut chain.pinned_router_ids.as_mut_slice()[..rbytes],
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(
+                &chain.routed_weights_dev,
+                0,
+                &mut chain.pinned_router_weights.as_mut_slice()[..rbytes],
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+
+            // The ONE host sync per layer: read top-8 expert IDs so ExpertPool can schedule tiered H2D.
+            phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+
+            let routed_ids_slice = unsafe {
+                std::slice::from_raw_parts(chain.pinned_router_ids.as_ptr() as *const u32, t * top_k)
+            };
+            let routed_weights_slice = unsafe {
+                std::slice::from_raw_parts(chain.pinned_router_weights.as_ptr() as *const f32, t * top_k)
+            };
+
+            // Immediately enqueue shared-expert BF16 projections on chain.stream so they OVERLAP
+            // with host ExpertPool bucketing and copy_stream RAM-expert H2D!
+            phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_gate_proj)?, &mut chain.shared_gate_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
+            phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_up_proj)?, &mut chain.shared_up_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
+            phonon_kernels::silu_mul_dev(&chain.shared_gate_dev, &chain.shared_up_dev, &mut chain.shared_mid_dev, t * sh_inter, &chain.stream).map_err(map_err)?;
+            phonon_kernels::linear_bf16_w_dev_async(&chain.shared_mid_dev, get_vram(&layer.moe_dense.shared_down_proj)?, &mut chain.shared_down_dev, t, h, sh_inter, &chain.stream).map_err(map_err)?;
+            phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_expert_gate)?, &mut chain.shared_sgate_dev, t, 1, h, &chain.stream).map_err(map_err)?;
+
+            for tok in 0..t {
+                let row_ids = &routed_ids_slice[tok * top_k..(tok + 1) * top_k];
+                for &eid in row_ids {
+                    self.observed_profile.record(li, eid as usize, 1);
+                }
+                if record_routed {
+                    routed_chunk[tok][li] = row_ids.to_vec();
+                }
+            }
+
+            // Routed W4A4 experts (all on chain.stream, overlapped with copy_stream)
+            moe_ws.forward_layer_tiered_dev(
+                &self.weights,
+                pool,
+                li,
+                &chain.block_in_dev,
+                routed_ids_slice,
+                routed_weights_slice,
+                &mut chain.block_out_dev,
+                t,
+                &chain.stream,
+            )?;
+
+            // Add sigmoid(sgate) * shared_down into block_out_dev on GPU
+            phonon_kernels::shared_expert_add_dev(
+                &mut chain.block_out_dev,
+                &chain.shared_down_dev,
+                &chain.shared_sgate_dev,
+                t,
+                h,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+
+            // MLP HC combine (GPU, ping-pong)
+            {
+                let (h_cur, h_nxt) = if cur_is_a {
+                    (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
+                } else {
+                    (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
+                };
+                hc_ws.hc_combine_dev(
+                    h_cur,
+                    &chain.normed_dev,
+                    &chain.block_out_dev,
+                    get_vram(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?,
+                    h_nxt,
+                    t,
+                    &chain.stream,
+                )?;
+                cur_is_a = !cur_is_a;
+            }
+        }
+
+        // 3. Final hyper_connection_mixer (last token only, zero copy via offset)
+        {
+            let h_cur = if cur_is_a { &chain.hidden_a_dev } else { &chain.hidden_b_dev };
+            hc_ws.hc_mix_offset_dev(
+                h_cur,
+                (t - 1) * hdim,
+                get_vram(&self.reg.final_hc_mixer.hc_norm)?,
+                get_vram(&self.reg.final_hc_mixer.input_mix_weight_down)?,
+                get_vram(&self.reg.final_hc_mixer.input_mix_weight_up)?,
+                &mut chain.normed_dev,
+                &mut chain.block_in_dev,
+                1,
+                eps,
+                &chain.stream,
+            )?;
+        }
+
+        // 4. LM head -> vocab logits [248320]
+        phonon_kernels::linear_bf16_w_dev_async(
+            &chain.block_in_dev,
+            get_vram(&self.reg.lm_head)?,
+            &mut chain.logits_dev,
+            1,
+            vocab_size,
+            h,
+            &chain.stream,
+        )
+        .map_err(map_err)?;
+
+        self.pos_cursor += t;
+
+        if fast_greedy {
+            phonon_kernels::argmax_top5_dev(
+                &chain.logits_dev,
+                &mut chain.argmax_scratch_dev,
+                &mut chain.argmax_ids_dev,
+                &mut chain.argmax_lps_dev,
+                vocab_size,
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(
+                &chain.argmax_ids_dev,
+                0,
+                &mut chain.pinned_top5.as_mut_slice()[0..20],
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::copy_d2h_async(
+                &chain.argmax_lps_dev,
+                0,
+                &mut chain.pinned_top5.as_mut_slice()[20..40],
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+
+            let ids = unsafe { std::slice::from_raw_parts(chain.pinned_top5.as_ptr() as *const u32, 5) };
+            let lps = unsafe { std::slice::from_raw_parts(chain.pinned_top5.as_ptr().add(20) as *const f32, 5) };
+            let top5: Vec<(u32, f32)> = (0..5).map(|i| (ids[i], lps[i])).collect();
+            Ok((ForwardOut::GreedyTop5(ids[0], lps[0], top5), routed_chunk))
+        } else {
+            let lbytes = vocab_size * 4;
+            phonon_kernels::copy_d2h_async(
+                &chain.logits_dev,
+                0,
+                &mut chain.pinned_io.as_mut_slice()[..lbytes],
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+            let lslice = unsafe {
+                std::slice::from_raw_parts(chain.pinned_io.as_ptr() as *const f32, vocab_size)
+            };
+            Ok((ForwardOut::Logits(lslice.to_vec()), routed_chunk))
+        }
+    }
+
     fn forward_chunk(
         &mut self,
         token_ids: &[u32],
         hooks: &mut HookBus,
         record_routed: bool,
     ) -> EngineResult<(Vec<f32>, Vec<Vec<Vec<u32>>>)> {
+        if std::env::var("PHONON_NO_CHAIN").is_err() && self.chain_ws.is_some()
+            && self.expert_pool.is_some()
+            && self.ple_state_gpu.is_some()
+            && self.gdn_ws.is_some()
+            && self.qsa_ws.is_some()
+            && self.moe_ws.is_some()
+            && self.hc_ws.is_some()
+        {
+            let (out, rc) = self.forward_chunk_chained(token_ids, hooks, record_routed, false)?;
+            let logits = match out {
+                ForwardOut::Logits(v) => v,
+                ForwardOut::GreedyTop5(..) => unreachable!(),
+            };
+            return Ok((logits, rc));
+        }
         let t = token_ids.len();
         let h = self.reg.dims.hidden_size;
         let hc = self.reg.dims.hc_count;
@@ -1107,16 +1675,41 @@ impl Engine {
         let mut top5 = Vec::with_capacity(gen_opts.max_tokens);
         let mut routed_experts = Vec::new();
 
+        let use_fast_greedy = std::env::var("PHONON_NO_CHAIN").is_err() && self.chain_ws.is_some()
+            && self.expert_pool.is_some()
+            && self.ple_state_gpu.is_some()
+            && self.gdn_ws.is_some()
+            && self.qsa_ws.is_some()
+            && self.moe_ws.is_some()
+            && self.hc_ws.is_some()
+            && !hooks.is_enabled() && std::env::var("PHONON_NO_FAST_GREEDY").is_err()
+            && gen_opts.sampling.is_none();
+
         // Chunked prefill (<= 512 tokens per chunk to match GPU workspace capacities).
         const PREFILL_CHUNK: usize = 512;
         let t0 = Instant::now();
-        let mut logits = Vec::new();
-        for chunk in prompt_ids.chunks(PREFILL_CHUNK) {
-            let (chunk_logits, mut rchunk) =
-                self.forward_chunk(chunk, hooks, gen_opts.record_routed_experts)?;
-            logits = chunk_logits;
-            if gen_opts.record_routed_experts {
-                routed_experts.append(&mut rchunk);
+        let mut last_out = ForwardOut::Logits(Vec::new());
+        let chunks: Vec<&[u32]> = prompt_ids.chunks(PREFILL_CHUNK).collect();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            let is_last = ci + 1 == chunks.len();
+            if use_fast_greedy {
+                let (out, mut rchunk) = self.forward_chunk_chained(
+                    chunk,
+                    hooks,
+                    gen_opts.record_routed_experts,
+                    is_last,
+                )?;
+                last_out = out;
+                if gen_opts.record_routed_experts {
+                    routed_experts.append(&mut rchunk);
+                }
+            } else {
+                let (chunk_logits, mut rchunk) =
+                    self.forward_chunk(chunk, hooks, gen_opts.record_routed_experts)?;
+                last_out = ForwardOut::Logits(chunk_logits);
+                if gen_opts.record_routed_experts {
+                    routed_experts.append(&mut rchunk);
+                }
             }
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1124,12 +1717,17 @@ impl Engine {
         let mut rng_state = gen_opts.sampling.map(|s| s.seed.max(1)).unwrap_or(1);
         let t_dec = Instant::now();
         for step in 0..gen_opts.max_tokens {
-            let (next_id, lp, t5) = if let Some(s) = gen_opts.sampling {
-                let (sid, slp) = sample_top_p(&logits, s.temperature, s.top_p, &mut rng_state);
-                let (_, _, gt5) = sample_greedy_top5(&logits);
-                (sid, slp, gt5)
-            } else {
-                sample_greedy_top5(&logits)
+            let (next_id, lp, t5) = match &last_out {
+                ForwardOut::GreedyTop5(id, lp, gt5) => (*id, *lp, gt5.clone()),
+                ForwardOut::Logits(logits) => {
+                    if let Some(s) = gen_opts.sampling {
+                        let (sid, slp) = sample_top_p(logits, s.temperature, s.top_p, &mut rng_state);
+                        let (_, _, gt5) = sample_greedy_top5(logits);
+                        (sid, slp, gt5)
+                    } else {
+                        sample_greedy_top5(logits)
+                    }
+                }
             };
             token_ids.push(next_id);
             logprobs.push(lp);
@@ -1146,11 +1744,24 @@ impl Engine {
                 if self.pos_cursor >= self.opts.max_seq_len {
                     break;
                 }
-                let (next_logits, mut rc) =
-                    self.forward_chunk(&[next_id], hooks, gen_opts.record_routed_experts)?;
-                logits = next_logits;
-                if gen_opts.record_routed_experts {
-                    routed_experts.append(&mut rc);
+                if use_fast_greedy {
+                    let (out, mut rc) = self.forward_chunk_chained(
+                        &[next_id],
+                        hooks,
+                        gen_opts.record_routed_experts,
+                        true,
+                    )?;
+                    last_out = out;
+                    if gen_opts.record_routed_experts {
+                        routed_experts.append(&mut rc);
+                    }
+                } else {
+                    let (next_logits, mut rc) =
+                        self.forward_chunk(&[next_id], hooks, gen_opts.record_routed_experts)?;
+                    last_out = ForwardOut::Logits(next_logits);
+                    if gen_opts.record_routed_experts {
+                        routed_experts.append(&mut rc);
+                    }
                 }
             }
         }

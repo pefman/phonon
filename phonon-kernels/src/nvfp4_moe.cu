@@ -551,6 +551,40 @@ extern "C" int phonon_nvfp4_silu_mul_quant_dev(
     return static_cast<int>(cudaGetLastError());
 }
 
+
+extern "C" int phonon_nvfp4_silu_mul_quant_range_dev(
+    const float* gate_dev,
+    const float* up_dev,
+    const float* pair_input_scale_dev,
+    uint8_t* mid_codes_dev,
+    uint8_t* mid_scales_dev,
+    int pair_offset,
+    int num_pairs,
+    int k16,
+    void* stream
+) {
+    if (num_pairs <= 0) return 0;
+    if (!gate_dev || !up_dev || !pair_input_scale_dev || !mid_codes_dev || !mid_scales_dev || pair_offset < 0 || k16 <= 0) {
+        return 1;
+    }
+    const size_t off_f32 = static_cast<size_t>(pair_offset) * static_cast<size_t>(k16) * 16ULL;
+    const size_t off_c = static_cast<size_t>(pair_offset) * static_cast<size_t>(k16) * 8ULL;
+    const size_t off_s = static_cast<size_t>(pair_offset) * static_cast<size_t>(k16);
+    const int total = num_pairs * k16;
+    const int block = 256;
+    const int grid = (total + block - 1) / block;
+    nvfp4_silu_mul_quant_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
+        gate_dev + off_f32,
+        up_dev + off_f32,
+        pair_input_scale_dev + pair_offset,
+        mid_codes_dev + off_c,
+        mid_scales_dev + off_s,
+        num_pairs,
+        k16
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
 extern "C" int phonon_moe_weighted_reduce_dev(
     const float* down_out_dev,
     const uint32_t* tok_pair_slots_dev,

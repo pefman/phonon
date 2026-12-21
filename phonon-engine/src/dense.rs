@@ -529,6 +529,105 @@ impl HcWorkspace {
         }
         Ok(out_all)
     }
+
+    /// Device-to-device hc_mix on caller-supplied stream (zero H2D/D2H/sync).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_dev(
+        &mut self,
+        hyper_in_dev: &phonon_kernels::DeviceBuf,
+        hc_norm_bf16: &phonon_kernels::DeviceBuf,
+        mix_down_bf16: &phonon_kernels::DeviceBuf,
+        mix_up_bf16: &phonon_kernels::DeviceBuf,
+        normed_dev: &mut phonon_kernels::DeviceBuf,
+        mixed_out_dev: &mut phonon_kernels::DeviceBuf,
+        t: usize,
+        eps: f32,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        phonon_kernels::hc_mix_bf16_dev(
+            hyper_in_dev,
+            hc_norm_bf16,
+            mix_down_bf16,
+            mix_up_bf16,
+            normed_dev,
+            &mut self.gate_down_dev,
+            &mut self.gate_up_dev,
+            mixed_out_dev,
+            t,
+            self.hc_count,
+            self.hidden,
+            self.lowrank,
+            eps,
+            stream,
+        )
+        .map_err(map_err)
+    }
+
+    /// Device-to-device hc_mix reading from an element offset in hyper_in_dev (e.g. final_hc_mixer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_offset_dev(
+        &mut self,
+        hyper_in_dev: &phonon_kernels::DeviceBuf,
+        hyper_in_elem_offset: usize,
+        hc_norm_bf16: &phonon_kernels::DeviceBuf,
+        mix_down_bf16: &phonon_kernels::DeviceBuf,
+        mix_up_bf16: &phonon_kernels::DeviceBuf,
+        normed_dev: &mut phonon_kernels::DeviceBuf,
+        mixed_out_dev: &mut phonon_kernels::DeviceBuf,
+        t: usize,
+        eps: f32,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        phonon_kernels::hc_mix_bf16_offset_dev(
+            hyper_in_dev,
+            hyper_in_elem_offset,
+            hc_norm_bf16,
+            mix_down_bf16,
+            mix_up_bf16,
+            normed_dev,
+            &mut self.gate_down_dev,
+            &mut self.gate_up_dev,
+            mixed_out_dev,
+            t,
+            self.hc_count,
+            self.hidden,
+            self.lowrank,
+            eps,
+            stream,
+        )
+        .map_err(map_err)
+    }
+
+    /// Device-to-device hc_combine on caller-supplied stream (zero H2D/D2H/sync).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_dev(
+        &mut self,
+        hyper_in_dev: &phonon_kernels::DeviceBuf,
+        normed_dev: &phonon_kernels::DeviceBuf,
+        block_out_dev: &phonon_kernels::DeviceBuf,
+        block_inject_bf16: &phonon_kernels::DeviceBuf,
+        out_dev: &mut phonon_kernels::DeviceBuf,
+        t: usize,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        phonon_kernels::hc_combine_bf16_dev(
+            hyper_in_dev,
+            normed_dev,
+            block_out_dev,
+            block_inject_bf16,
+            &mut self.inj_dev,
+            out_dev,
+            t,
+            self.hc_count,
+            self.hidden,
+            stream,
+        )
+        .map_err(map_err)
+    }
+
 }
 
 
@@ -584,5 +683,103 @@ impl LinearWorkspace {
         phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
         let out_f32 = unsafe { std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, m * n) };
         Ok(out_f32.to_vec())
+    }
+}
+
+
+/// Persistent unified GPU activation workspace for zero-round-trip chained forward passes (v0.6.0).
+pub struct ChainWorkspace {
+    pub max_chunk_tokens: usize,
+    pub stream: phonon_kernels::CudaStream,
+    pub emb_dev: phonon_kernels::DeviceBuf,
+    pub hidden_a_dev: phonon_kernels::DeviceBuf,
+    pub hidden_b_dev: phonon_kernels::DeviceBuf,
+    pub normed_dev: phonon_kernels::DeviceBuf,
+    pub block_in_dev: phonon_kernels::DeviceBuf,
+    pub block_out_dev: phonon_kernels::DeviceBuf,
+    // PLE scratch (layer 1)
+    pub ple_emb_dev: phonon_kernels::DeviceBuf,
+    pub ple_key_dev: phonon_kernels::DeviceBuf,
+    pub ple_val_dev: phonon_kernels::DeviceBuf,
+    pub ple_gated_dev: phonon_kernels::DeviceBuf,
+    pub ple_conv_in_dev: phonon_kernels::DeviceBuf,
+    // Attention projection scratch (shared by GDN and QSA)
+    pub attn_qkv_dev: phonon_kernels::DeviceBuf,   // [T, 8192] (GDN qkv or QSA q_gate)
+    pub attn_a_dev: phonon_kernels::DeviceBuf,     // [T, 512]  (GDN a [32] or QSA k [512])
+    pub attn_b_dev: phonon_kernels::DeviceBuf,     // [T, 512]  (GDN b [32] or QSA v [512])
+    pub attn_z_dev: phonon_kernels::DeviceBuf,     // [T, 4096] (GDN z)
+    pub attn_core_dev: phonon_kernels::DeviceBuf,  // [T, 4096] (GDN/QSA core out)
+    // Router & shared expert scratch
+    pub router_logits_dev: phonon_kernels::DeviceBuf,
+    pub routed_ids_dev: phonon_kernels::DeviceBuf,
+    pub routed_weights_dev: phonon_kernels::DeviceBuf,
+    pub shared_gate_dev: phonon_kernels::DeviceBuf,
+    pub shared_up_dev: phonon_kernels::DeviceBuf,
+    pub shared_mid_dev: phonon_kernels::DeviceBuf,
+    pub shared_down_dev: phonon_kernels::DeviceBuf,
+    pub shared_sgate_dev: phonon_kernels::DeviceBuf,
+    // Final logits & greedy top-5
+    pub logits_dev: phonon_kernels::DeviceBuf,
+    pub argmax_scratch_dev: phonon_kernels::DeviceBuf,
+    pub argmax_ids_dev: phonon_kernels::DeviceBuf,
+    pub argmax_lps_dev: phonon_kernels::DeviceBuf,
+    // Pinned host staging buffers
+    pub pinned_io: phonon_kernels::PinnedBuf,
+    pub pinned_router_ids: phonon_kernels::PinnedBuf,
+    pub pinned_router_weights: phonon_kernels::PinnedBuf,
+    pub pinned_top5: phonon_kernels::PinnedBuf,
+}
+
+impl ChainWorkspace {
+    pub fn new(
+        max_chunk_tokens: usize,
+        hc_count: usize,
+        hidden: usize,
+        num_experts: usize,
+        top_k: usize,
+        shared_inter: usize,
+        vocab_size: usize,
+    ) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let hdim = hc_count * hidden;
+        let t = max_chunk_tokens;
+        let io_bytes = (t * hdim * 4).max(vocab_size * 4);
+        // Top5Partial in dense.cu: 2 floats + 5 u32 + 5 floats = 48 bytes; 64 blocks = 3072 bytes (alloc 4096)
+        Ok(Self {
+            max_chunk_tokens: t,
+            stream: phonon_kernels::create_stream().map_err(map_err)?,
+            emb_dev: phonon_kernels::alloc_bytes(t * hidden * 4).map_err(map_err)?,
+            hidden_a_dev: phonon_kernels::alloc_bytes(t * hdim * 4).map_err(map_err)?,
+            hidden_b_dev: phonon_kernels::alloc_bytes(t * hdim * 4).map_err(map_err)?,
+            normed_dev: phonon_kernels::alloc_bytes(t * hdim * 4).map_err(map_err)?,
+            block_in_dev: phonon_kernels::alloc_bytes(t * hidden * 4).map_err(map_err)?,
+            block_out_dev: phonon_kernels::alloc_bytes(t * hidden * 4).map_err(map_err)?,
+            ple_emb_dev: phonon_kernels::alloc_bytes(t * hidden * 4).map_err(map_err)?,
+            ple_key_dev: phonon_kernels::alloc_bytes(t * hdim * 4).map_err(map_err)?,
+            ple_val_dev: phonon_kernels::alloc_bytes(t * hidden * 4).map_err(map_err)?,
+            ple_gated_dev: phonon_kernels::alloc_bytes(t * hdim * 4).map_err(map_err)?,
+            ple_conv_in_dev: phonon_kernels::alloc_bytes(t * hdim * 4).map_err(map_err)?,
+            attn_qkv_dev: phonon_kernels::alloc_bytes(t * 8192 * 4).map_err(map_err)?,
+            attn_a_dev: phonon_kernels::alloc_bytes(t * 512 * 4).map_err(map_err)?,
+            attn_b_dev: phonon_kernels::alloc_bytes(t * 512 * 4).map_err(map_err)?,
+            attn_z_dev: phonon_kernels::alloc_bytes(t * 4096 * 4).map_err(map_err)?,
+            attn_core_dev: phonon_kernels::alloc_bytes(t * 4096 * 4).map_err(map_err)?,
+            router_logits_dev: phonon_kernels::alloc_bytes(t * num_experts * 4).map_err(map_err)?,
+            routed_ids_dev: phonon_kernels::alloc_bytes(t * top_k * 4).map_err(map_err)?,
+            routed_weights_dev: phonon_kernels::alloc_bytes(t * top_k * 4).map_err(map_err)?,
+            shared_gate_dev: phonon_kernels::alloc_bytes(t * shared_inter * 4).map_err(map_err)?,
+            shared_up_dev: phonon_kernels::alloc_bytes(t * shared_inter * 4).map_err(map_err)?,
+            shared_mid_dev: phonon_kernels::alloc_bytes(t * shared_inter * 4).map_err(map_err)?,
+            shared_down_dev: phonon_kernels::alloc_bytes(t * hidden * 4).map_err(map_err)?,
+            shared_sgate_dev: phonon_kernels::alloc_bytes(t * 4).map_err(map_err)?,
+            logits_dev: phonon_kernels::alloc_bytes(vocab_size * 4).map_err(map_err)?,
+            argmax_scratch_dev: phonon_kernels::alloc_bytes(4096).map_err(map_err)?,
+            argmax_ids_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
+            argmax_lps_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
+            pinned_io: phonon_kernels::alloc_pinned_bytes(io_bytes).map_err(map_err)?,
+            pinned_router_ids: phonon_kernels::alloc_pinned_bytes(t * top_k * 4).map_err(map_err)?,
+            pinned_router_weights: phonon_kernels::alloc_pinned_bytes(t * top_k * 4).map_err(map_err)?,
+            pinned_top5: phonon_kernels::alloc_pinned_bytes(64).map_err(map_err)?,
+        })
     }
 }

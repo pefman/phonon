@@ -430,4 +430,54 @@ impl GdnGpuWorkspace {
         };
         Ok(out_slice.to_vec())
     }
+
+    /// Device-to-device GDN forward on caller-supplied stream (zero H2D/D2H/sync).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_seq_dev(
+        &mut self,
+        state: &mut GdnStateGpu,
+        w: &GdnWeightsGpu,
+        qkv_dev: &DeviceBuf,
+        a_dev: &DeviceBuf,
+        b_dev: &DeviceBuf,
+        z_dev: &DeviceBuf,
+        out_dev: &mut DeviceBuf,
+        t: usize,
+        stream: &CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let cfg = state.cfg;
+        assert!(t <= self.max_chunk_tokens, "GDN chunk {t} > max {}", self.max_chunk_tokens);
+        gdn_conv1d_silu_dev(
+            qkv_dev,
+            &mut state.conv_state,
+            &w.conv1d_weight,
+            &mut self.qkv_act_dev,
+            t,
+            cfg.qkv_dim(),
+            stream,
+        )
+        .map_err(map_err)?;
+
+        gdn_recurrence_gated_norm_dev(
+            &self.qkv_act_dev,
+            a_dev,
+            b_dev,
+            z_dev,
+            &w.a_log,
+            &w.dt_bias,
+            &w.norm_weight,
+            &mut state.ssm_state,
+            out_dev,
+            t,
+            cfg.num_k_heads,
+            cfg.num_v_heads,
+            cfg.head_k_dim,
+            cfg.head_v_dim,
+            cfg.rms_norm_eps,
+            stream,
+        )
+        .map_err(map_err)
+    }
+
 }

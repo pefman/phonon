@@ -142,3 +142,62 @@ fn ngram_ssd_lru_matches_ram_bit_for_bit() {
     assert!(misses > 32, "expected evictions/misses > 32, got {misses}");
     assert!(hits > 0, "expected some LRU hits, got {hits}");
 }
+
+#[test]
+fn ple_gpu_matches_cpu_oracle() {
+    if !phonon_kernels::has_cuda() {
+        return;
+    }
+    use phonon_engine::ple::{ple_dilated_conv_seq, ple_gate_cpu, PleState, PleStateGpu};
+    let hc = 4usize;
+    let h = 2048usize;
+    let hdim = hc * h;
+    let t = 11usize;
+    let eps = 1e-6f32;
+    let klen = 4usize;
+    let ngram_size = 3usize;
+
+    let key: Vec<f32> = (0..t * hdim).map(|i| ((i * 37 % 100) as f32 - 50.0) * 0.02).collect();
+    let val: Vec<f32> = (0..t * h).map(|i| ((i * 19 % 100) as f32 - 50.0) * 0.02).collect();
+    let hid: Vec<f32> = (0..t * hdim).map(|i| ((i * 13 % 100) as f32 - 50.0) * 0.02).collect();
+    let nk: Vec<f32> = (0..hdim).map(|i| ((i * 7 % 50) as f32 - 25.0) * 0.01).collect();
+    let nq: Vec<f32> = (0..hdim).map(|i| ((i * 11 % 50) as f32 - 25.0) * 0.01).collect();
+    let nc: Vec<f32> = (0..hdim).map(|i| ((i * 23 % 50) as f32 - 25.0) * 0.01).collect();
+    let cw: Vec<f32> = (0..hdim * klen).map(|i| ((i * 29 % 50) as f32 - 25.0) * 0.01).collect();
+
+    let (g_cpu, c_cpu) = ple_gate_cpu(&key, &val, &hid, &nk, &nq, &nc, t, hc, h, eps);
+    let mut st_cpu = PleState::new(hdim, klen, ngram_size, 0);
+    let out_cpu = ple_dilated_conv_seq(&mut st_cpu, &c_cpu, &cw, &g_cpu, &hid, t);
+
+    let stream = phonon_kernels::create_stream().unwrap();
+    let mut st_gpu = PleStateGpu::new(hdim, klen, ngram_size, &nk, &nq, &nc, &cw, &stream).unwrap();
+    let k_dev = phonon_kernels::upload_f32(&key).unwrap();
+    let v_dev = phonon_kernels::upload_f32(&val).unwrap();
+    let h_dev = phonon_kernels::upload_f32(&hid).unwrap();
+    let mut g_dev = phonon_kernels::alloc_bytes(t * hdim * 4).unwrap();
+    let mut c_dev = phonon_kernels::alloc_bytes(t * hdim * 4).unwrap();
+    let mut o_dev = phonon_kernels::alloc_bytes(t * hdim * 4).unwrap();
+
+    phonon_kernels::ple_gate_dev(
+        &k_dev, &v_dev, &h_dev,
+        &st_gpu.norm_key_w, &st_gpu.norm_query_w, &st_gpu.norm_conv_w,
+        &mut g_dev, &mut c_dev, t, hc, h, eps, &stream
+    ).unwrap();
+    phonon_kernels::ple_dilated_conv_dev(
+        &mut st_gpu.conv_state, &c_dev, &st_gpu.conv1d_weight,
+        &g_dev, &h_dev, &mut o_dev, t, hdim, klen, st_gpu.dilation, st_gpu.conv_state_len, &stream
+    ).unwrap();
+    phonon_kernels::stream_sync(&stream).unwrap();
+
+    let mut out_gpu = vec![0.0f32; t * hdim];
+    phonon_kernels::download_f32(&o_dev, &mut out_gpu).unwrap();
+    let mut diff_sq = 0.0f64;
+    let mut ref_sq = 0.0f64;
+    for (a, b) in out_cpu.iter().zip(out_gpu.iter()) {
+        let d = (*a - *b) as f64;
+        diff_sq += d * d;
+        ref_sq += (*a as f64) * (*a as f64);
+    }
+    let rel = (diff_sq / ref_sq.max(1e-12)).sqrt();
+    assert!(rel < 1e-5, "PLE GPU vs CPU rel_l2={rel}");
+}

@@ -579,3 +579,59 @@ impl NgramStore {
         }
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Resident GPU PLE state & weights (v0.6.0)
+// ---------------------------------------------------------------------------
+
+pub struct PleStateGpu {
+    pub hc_hidden_size: usize,
+    pub conv_kernel: usize,
+    pub dilation: usize,
+    pub conv_state_len: usize,
+    pub conv_state: phonon_kernels::DeviceBuf,
+    pub norm_key_w: phonon_kernels::DeviceBuf,
+    pub norm_query_w: phonon_kernels::DeviceBuf,
+    pub norm_conv_w: phonon_kernels::DeviceBuf,
+    pub conv1d_weight: phonon_kernels::DeviceBuf,
+}
+
+impl PleStateGpu {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        hc_hidden_size: usize,
+        conv_kernel: usize,
+        ngram_size: usize,
+        norm_key_w: &[f32],
+        norm_query_w: &[f32],
+        norm_conv_w: &[f32],
+        conv1d_weight: &[f32],
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let dilation = ngram_size;
+        let conv_state_len = (conv_kernel - 1) * dilation;
+        let mut conv_state =
+            phonon_kernels::alloc_bytes(hc_hidden_size * conv_state_len * 4).map_err(map_err)?;
+        let len = conv_state.len_bytes();
+        phonon_kernels::memset_zero_async(&mut conv_state, 0, len, stream).map_err(map_err)?;
+        Ok(Self {
+            hc_hidden_size,
+            conv_kernel,
+            dilation,
+            conv_state_len,
+            conv_state,
+            norm_key_w: phonon_kernels::upload_f32(norm_key_w).map_err(map_err)?,
+            norm_query_w: phonon_kernels::upload_f32(norm_query_w).map_err(map_err)?,
+            norm_conv_w: phonon_kernels::upload_f32(norm_conv_w).map_err(map_err)?,
+            conv1d_weight: phonon_kernels::upload_f32(conv1d_weight).map_err(map_err)?,
+        })
+    }
+
+    pub fn reset(&mut self, stream: &phonon_kernels::CudaStream) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let len = self.conv_state.len_bytes();
+        phonon_kernels::memset_zero_async(&mut self.conv_state, 0, len, stream).map_err(map_err)
+    }
+}
