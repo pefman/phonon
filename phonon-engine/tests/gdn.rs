@@ -164,3 +164,85 @@ fn gdn_gpu_matches_cpu_oracle() {
         assert!(rel_l2 < 1e-4, "GDN GPU mismatch step {step}: rel_l2={rel_l2}");
     }
 }
+
+#[test]
+fn gdn_gpu_chunkwise_and_decode_match_cpu_oracle_all_lengths() {
+    if !phonon_kernels::has_cuda() {
+        return;
+    }
+    use phonon_engine::gdn::{GdnGpuWorkspace, GdnStateGpu, GdnWeightsGpu};
+    use phonon_kernels::download_f32;
+
+    let cfg = GdnConfig::qwen4_default();
+    let qkv_dim = cfg.qkv_dim();
+    let v_dim = cfg.value_dim();
+
+    let conv_w: Vec<f32> = (0..qkv_dim * cfg.conv_kernel)
+        .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.03)
+        .collect();
+    let a_log: Vec<f32> = (0..cfg.num_v_heads).map(|i| -1.0 - (i as f32) * 0.05).collect();
+    let dt_bias: Vec<f32> = (0..cfg.num_v_heads).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+    let norm_w: Vec<f32> = (0..cfg.head_v_dim).map(|i| 0.8 + (i % 11) as f32 * 0.04).collect();
+    let w = GdnWeights {
+        conv1d_weight: &conv_w,
+        a_log: &a_log,
+        dt_bias: &dt_bias,
+        norm_weight: &norm_w,
+    };
+
+    let mut cpu_state = GdnState::new(cfg);
+    let mut ws = GdnGpuWorkspace::new(cfg, 2048).expect("GdnGpuWorkspace");
+    let mut gpu_state = GdnStateGpu::new(cfg, &ws.stream).expect("GdnStateGpu");
+    let w_gpu = GdnWeightsGpu::upload(&w).expect("GdnWeightsGpu");
+
+    // Test partial chunk (16, 100), exact chunk (64), macro-batch boundary (512),
+    // multi-macro-batch (1024, 2048), small serial (5), and decode (1) chained on persistent state.
+    for (step, t) in [16usize, 64, 100, 1, 5, 512, 1, 1024, 1, 2048, 1].into_iter().enumerate() {
+        let qkv: Vec<f32> = (0..t * qkv_dim)
+            .map(|i| (((i * 13 + step * 7 + 5) % 41) as f32 - 20.0) * 0.05)
+            .collect();
+        let a: Vec<f32> = (0..t * cfg.num_v_heads)
+            .map(|i| (((i * 5 + step) % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let b: Vec<f32> = (0..t * cfg.num_v_heads)
+            .map(|i| (((i * 7 + step) % 17) as f32 - 8.0) * 0.1)
+            .collect();
+        let z: Vec<f32> = (0..t * v_dim)
+            .map(|i| (((i * 11 + step * 3) % 23) as f32 - 11.0) * 0.08)
+            .collect();
+
+        let cpu_out = gdn_core_seq(&mut cpu_state, &qkv, &a, &b, &z, t, &w);
+        let gpu_out = ws
+            .forward_seq(&mut gpu_state, &w_gpu, &qkv, &a, &b, &z, t)
+            .expect("gpu gdn");
+
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        let mut max_abs = 0.0f32;
+        for (&c, &g) in cpu_out.iter().zip(gpu_out.iter()) {
+            let d = (c - g).abs();
+            if d > max_abs { max_abs = d; }
+            num += (d as f64) * (d as f64);
+            den += (c as f64) * (c as f64);
+        }
+        let rel_l2 = (num / den.max(1e-30)).sqrt();
+
+        // Also verify persistent ssm_state matches CPU oracle!
+        let mut gpu_ssm = vec![0.0f32; cpu_state.ssm_state.len()];
+        download_f32(&gpu_state.ssm_state, &mut gpu_ssm).expect("download ssm_state");
+        let mut s_num = 0.0f64;
+        let mut s_den = 0.0f64;
+        for (&c, &g) in cpu_state.ssm_state.iter().zip(gpu_ssm.iter()) {
+            let d = (c - g) as f64;
+            s_num += d * d;
+            s_den += (c as f64) * (c as f64);
+        }
+        let state_rel_l2 = (s_num / s_den.max(1e-30)).sqrt();
+
+        eprintln!(
+            "gdn_all step {step} (T={t}): out_rel_l2={rel_l2:.3e} max_abs={max_abs:.3e} state_rel_l2={state_rel_l2:.3e}"
+        );
+        assert!(rel_l2 < 1e-4, "GDN GPU out mismatch step {step} (T={t}): rel_l2={rel_l2}");
+        assert!(state_rel_l2 < 1e-4, "GDN GPU state mismatch step {step} (T={t}): state_rel_l2={state_rel_l2}");
+    }
+}
