@@ -16,6 +16,26 @@ A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-wri
 
 **Pre-alpha (v0.5.0).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single RTX 5080 (16 GB VRAM) with GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
 
+## Quick start
+
+Grab the ready-made pack from Hugging Face ([model card](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v1-phonon)) instead of converting it yourself:
+
+```bash
+# 1. Download the pack (~42 GiB) and tokenizer
+hf download pefman/qwen4-35b-a3b-nvfp4-v1-phonon --local-dir qwen4-35b-a3b-nvfp4-v1-phonon
+
+# 2. Build Phonon
+cargo build --release
+
+# 3. Start the OpenAI-compatible server (128K context)
+./target/release/phonon-server \
+  --model qwen4-35b-a3b-nvfp4-v1-phonon/qwen4-35b-a3b-nvfp4.phonon \
+  --tokenizer qwen4-35b-a3b-nvfp4-v1-phonon \
+  --context 131072 --port 8080
+```
+
+Then point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.
+
 ## What you can run
 
 Linux. Rust. The converter is host-only. GPU tests need CUDA and an sm_120 card (RTX 50-series).

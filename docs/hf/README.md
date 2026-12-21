@@ -63,7 +63,10 @@ hf download pefman/qwen4-35b-a3b-nvfp4-v1-phonon --local-dir qwen4-35b-a3b-nvfp4
 Build Phonon from [GitHub](https://github.com/pefman/phonon), then start the OpenAI-compatible server:
 
 ```bash
-phonon-server --model qwen4-35b-a3b-nvfp4-v1-phonon/qwen4-35b-a3b-nvfp4.phonon --port 8080 --context 131072
+phonon-server \
+  --model qwen4-35b-a3b-nvfp4-v1-phonon/qwen4-35b-a3b-nvfp4.phonon \
+  --tokenizer qwen4-35b-a3b-nvfp4-v1-phonon \
+  --context 131072 --port 8080
 ```
 
 ## Files
