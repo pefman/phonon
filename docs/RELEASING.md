@@ -24,7 +24,7 @@ A release happens only after that version's exit gate in [PLAN.md](../PLAN.md) ย
 1. `cargo build --release` and `cargo test --workspace --locked` pass.
 2. The golden suite passes all hard gates ([TESTING.md](TESTING.md)) whenever the engine changed, on the default config and on the simulated support floor.
 3. The agent harnesses pass (`scripts/harness-test.sh`, pi and opencode).
-4. The README speed table has the version's row (medians plus a link to its benchmark file in [benchmarks/](benchmarks/)). A release with no engine change reuses the previous medians and says so.
+4. The CHANGELOG.md entry has the version's medians (plus a link to its benchmark file in [benchmarks/](benchmarks/)), and the README Performance section shows the current numbers. A release with no engine change reuses the previous medians and says so. The README has no per-version speed table.
 5. Every speed change has an OPT note in [notes/](notes/).
 
 All test runs are logged with `scripts/logrun.sh`.
@@ -76,7 +76,7 @@ Public text (notes, CHANGELOG, model cards) never contains private machine detai
 ## Checklist
 
 1. Confirm the exit gate in PLAN.md ยง7 is green and the evidence is recorded there.
-2. Check the README speed row and the benchmark file and OPT note links.
+2. Check the CHANGELOG speeds, the README Performance section, and the benchmark file and OPT note links.
 3. Bump crate versions only where a crate's version tracks releases.
 4. Write the CHANGELOG.md entry; commit and push to main.
 5. `git tag -a vX.Y.Z -m "Phonon vX.Y.Z: <one line>"` on the release commit; `git push origin vX.Y.Z`.

@@ -13,7 +13,7 @@ Two front ends load the same engine: `phonon-server` (OpenAI-compatible HTTP) an
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--model PATH` | required | `.phonon` pack (legacy `.pp1` accepted with a deprecation warning) |
+| `--model PATH` | required | `.phonon` pack |
 | `--host ADDR` | `127.0.0.1` | Bind address |
 | `--port PORT` | `8080` | Bind port |
 | `--tokenizer DIR` | `models/source/nvfp4-official/tokenizer-compat` | Tokenizer directory (the HF pack repo includes one) |

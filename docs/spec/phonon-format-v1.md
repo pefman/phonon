@@ -14,8 +14,7 @@ directory (verbatim legal code). Engine + tooling code is MIT.
 
 ## 1. Physical layout
 
-A `.phonon` file (legacy extension `.pp1`, accepted with a deprecation
-warning) is a sequence of 2 MiB-aligned sections behind a fixed
+A `.phonon` file is a sequence of 2 MiB-aligned sections behind a fixed
 preheader and a zero-padded JSON header. All integers are
 little-endian unsigned.
 

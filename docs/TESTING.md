@@ -45,7 +45,7 @@ systemd-run --user --scope --slice=background.slice \
 
 Optional flags: `--trace DIR`, `--model PATH`, `--tokenizer DIR`, `--kv-cache nvfp4|bf16`.
 
-### Active v0.2.0 gate table (approved by owner 2026-12-21)
+### Active v0.2.0 gate table
 
 | Gate | Tier | Metric | Hard Limit | v0.2.0 Baseline | What bugs it catches |
 |---|---|---|---|---|---|
@@ -115,5 +115,5 @@ systemd-run --user --scope --slice=background.slice \
 
 ### Decision log
 
-- **2026-12-21 (approved by Peter):** Replaced the initial v0.2.0 golden gates (T1 192/192 exact tokens, T2 0.25 nats across all steps incl. post-divergence, T3 108/108 preview pairs, T3b 0.25 across all 40 layers) with the active G1a–G1e, G2 (`check_logprobs_close` + prefix ≥ 10), G3 (shared-context logprob mean/max), G4 (early router L00/L01 ≤ 0.10), and G5 (full-depth diagnostics) table above, based on the measured 40-layer W4A4 1-ULP sensitivity floor and industry practice. Superseded tier table retained for history in `docs/superpowers/specs/2026-12-21-phase2-engine-design.md §6`.
-- **2026-12-21 (approved by Peter):** Added §6 Agent harness gate (`scripts/harness-test.sh`, `pi` + `opencode`, thinking on/off, default minimal system prompt with optional `--full-prompt`) as an advisory gate in v0.5.1.
+- **2026-12-21:** Replaced the initial v0.2.0 golden gates (T1 192/192 exact tokens, T2 0.25 nats across all steps incl. post-divergence, T3 108/108 preview pairs, T3b 0.25 across all 40 layers) with the active G1a–G1e, G2 (`check_logprobs_close` + prefix ≥ 10), G3 (shared-context logprob mean/max), G4 (early router L00/L01 ≤ 0.10), and G5 (full-depth diagnostics) table above, based on the measured 40-layer W4A4 1-ULP sensitivity floor and industry practice. Superseded tier table retained for history in `docs/superpowers/specs/2026-12-21-phase2-engine-design.md §6`.
+- **2026-12-21:** Added §6 Agent harness gate (`scripts/harness-test.sh`, `pi` + `opencode`, thinking on/off, default minimal system prompt with optional `--full-prompt`) as an advisory gate in v0.5.1.

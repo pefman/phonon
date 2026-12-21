@@ -39,11 +39,11 @@ A pre-converted **Phonon format v1** (`.phonon`) pack of [nvidia/Qwen4-35B-A3B-N
 
 ## How it was built
 
-The pack is produced by Phonon's own converter (`ph convert`) directly from NVIDIA's NVFP4 safetensors. All weights are copied byte-for-byte from the source checkpoint, except the MTP draft head's routed experts, which are quantized from BF16 to NVFP4 so the whole draft head fits the same fast path. Every section of the file carries both a BLAKE3 and a SHA-256 hash, so the pack can be verified end to end.
+The pack is produced by Phonon's own converter (`ph convert`) directly from NVIDIA's NVFP4 safetensors. All weights are copied byte-for-byte from the source checkpoint, except the MTP draft head's routed experts, which are quantized from BF16 to NVFP4 so the full MTP draft head ships in NVFP4, ready for speculative decoding. Every section of the file carries both a BLAKE3 and a SHA-256 hash, so the pack can be verified end to end.
 
 ## Techniques
 
-- **Expert-major layout.** Each expert is a single contiguous, 4 KiB-aligned blob with its gate and up projections stored side by side, so an expert loads in one read or DMA and gate+up can run as one fused projection.
+- **Expert-major layout.** Each expert is a single contiguous, 4 KiB-aligned blob with its gate and up projections stored side by side, so an expert loads in a single read or DMA, and the layout is ready for a fused gate+up projection.
 - **Pre-tiled NVFP4 scales.** Block scales are stored in the 128×4 tiled layout Blackwell tensor cores consume, so nothing is repacked at load time.
 - **Hot / warm / cold sections.** Dense weights, experts and the n-gram table live in separately tiered sections, letting the engine automatically place experts across VRAM, pinned host RAM and SSD to fit the machine it runs on.
 - **Zero-copy loading.** Sections are 2 MiB-aligned for direct memory mapping.
