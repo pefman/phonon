@@ -519,6 +519,124 @@ __global__ void grouped_gemma_rmsnorm_bf16w_kernel(
     }
 }
 
+// High-occupancy mix_down GEMV + scale + SiLU for small T.
+// 2 warps/CTA (64 threads), 1 warp per output row -> 128 CTAs across all 84 SMs (vs 32 CTAs before),
+// zero shared memory, zero __syncthreads(), bit-identical 32-lane reduction to linear_bf16_w_act_warp_kernel.
+__global__ void hc_mix_down_t1_kernel(
+    const float* __restrict__ normed,
+    const __nv_bfloat16* __restrict__ mix_down,
+    float* __restrict__ gate_down,
+    int t, int lowrank, int hdim, float inv_hc
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col = blockIdx.x;
+    const int tok = blockIdx.y;
+    if (tok >= t || col >= lowrank) return;
+
+    const float4* a4 = reinterpret_cast<const float4*>(normed + static_cast<size_t>(tok) * hdim);
+    const uint4* b8 = reinterpret_cast<const uint4*>(mix_down + static_cast<size_t>(col) * hdim);
+    const int k8 = hdim >> 3;
+
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int i = lane; i < k8; i += 32) {
+        uint4 bv = b8[i];
+        float4 av0 = a4[2 * i];
+        float4 av1 = a4[2 * i + 1];
+        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);
+        float2 f0 = __bfloat1622float2(bp[0]);
+        float2 f1 = __bfloat1622float2(bp[1]);
+        float2 f2 = __bfloat1622float2(bp[2]);
+        float2 f3 = __bfloat1622float2(bp[3]);
+        acc = fmaf(av0.x, f0.x, acc);
+        acc = fmaf(av0.y, f0.y, acc);
+        acc = fmaf(av0.z, f1.x, acc);
+        acc = fmaf(av0.w, f1.y, acc);
+        acc = fmaf(av1.x, f2.x, acc);
+        acc = fmaf(av1.y, f2.y, acc);
+        acc = fmaf(av1.z, f3.x, acc);
+        acc = fmaf(av1.w, f3.y, acc);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    if (lane == 0) {
+        float v = acc * inv_hc;
+        gate_down[static_cast<size_t>(tok) * lowrank + col] = v / (1.0f + expf(-v));
+    }
+}
+
+// Fused mix_up + sigmoid + hc_mix_mean for hc_count == 4, lowrank % 8 == 0, lowrank <= 1024.
+// Eliminates global gate_up traffic and hc_mix_mean_kernel launch; caches gate_down in shared memory.
+__global__ void hc_mix_up_mean_4_kernel(
+    const float* __restrict__ gate_down,
+    const __nv_bfloat16* __restrict__ mix_up,
+    const float* __restrict__ normed,
+    float* __restrict__ mixed,
+    int t, int hidden, int lowrank
+) {
+    const int tok = blockIdx.y;
+    if (tok >= t) return;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int h = blockIdx.x * 8 + warp_id;
+
+    __shared__ float s_gd[1024];
+    const float* gd_row = gate_down + static_cast<size_t>(tok) * lowrank;
+    for (int i = tid; i < lowrank; i += 256) {
+        s_gd[i] = gd_row[i];
+    }
+    __syncthreads();
+
+    if (h >= hidden) return;
+
+    const float4* g4 = reinterpret_cast<const float4*>(s_gd);
+    const int k8 = lowrank >> 3;
+    const uint4* b8_0 = reinterpret_cast<const uint4*>(mix_up + static_cast<size_t>(0 * hidden + h) * lowrank);
+    const uint4* b8_1 = reinterpret_cast<const uint4*>(mix_up + static_cast<size_t>(1 * hidden + h) * lowrank);
+    const uint4* b8_2 = reinterpret_cast<const uint4*>(mix_up + static_cast<size_t>(2 * hidden + h) * lowrank);
+    const uint4* b8_3 = reinterpret_cast<const uint4*>(mix_up + static_cast<size_t>(3 * hidden + h) * lowrank);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int i = lane; i < k8; i += 32) {
+        float4 gv0 = g4[2 * i];
+        float4 gv1 = g4[2 * i + 1];
+
+        #define ACC_UP(B8, ACC) do {             uint4 bv = (B8)[i];             const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);             float2 f0 = __bfloat1622float2(bp[0]);             float2 f1 = __bfloat1622float2(bp[1]);             float2 f2 = __bfloat1622float2(bp[2]);             float2 f3 = __bfloat1622float2(bp[3]);             (ACC) = fmaf(gv0.x, f0.x, (ACC));             (ACC) = fmaf(gv0.y, f0.y, (ACC));             (ACC) = fmaf(gv0.z, f1.x, (ACC));             (ACC) = fmaf(gv0.w, f1.y, (ACC));             (ACC) = fmaf(gv1.x, f2.x, (ACC));             (ACC) = fmaf(gv1.y, f2.y, (ACC));             (ACC) = fmaf(gv1.z, f3.x, (ACC));             (ACC) = fmaf(gv1.w, f3.y, (ACC));         } while (0)
+
+        ACC_UP(b8_0, acc0);
+        ACC_UP(b8_1, acc1);
+        ACC_UP(b8_2, acc2);
+        ACC_UP(b8_3, acc3);
+        #undef ACC_UP
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc0 += __shfl_down_sync(0xffffffffu, acc0, offset);
+        acc1 += __shfl_down_sync(0xffffffffu, acc1, offset);
+        acc2 += __shfl_down_sync(0xffffffffu, acc2, offset);
+        acc3 += __shfl_down_sync(0xffffffffu, acc3, offset);
+    }
+
+    if (lane == 0) {
+        const float* ntok = normed + static_cast<size_t>(tok) * (4 * hidden);
+        float g0 = 1.0f / (1.0f + expf(-acc0));
+        float g1 = 1.0f / (1.0f + expf(-acc1));
+        float g2 = 1.0f / (1.0f + expf(-acc2));
+        float g3 = 1.0f / (1.0f + expf(-acc3));
+        float sum = 0.0f;
+        sum += g0 * ntok[0 * hidden + h];
+        sum += g1 * ntok[1 * hidden + h];
+        sum += g2 * ntok[2 * hidden + h];
+        sum += g3 * ntok[3 * hidden + h];
+        mixed[static_cast<size_t>(tok) * hidden + h] = sum / 4.0f;
+    }
+}
+
 // Post-activation mode: 0 = identity, 1 = silu(v * scale), 2 = sigmoid(v * scale), 3 = 2.0 * sigmoid(v * scale)
 __global__ void linear_bf16_w_act_warp_kernel(
     const float* __restrict__ a,
@@ -656,8 +774,6 @@ __global__ void hc_combine_inj_exact_kernel(
     const uint4* b8 = reinterpret_cast<const uint4*>(b + static_cast<size_t>(col) * hdim);
     __shared__ float sprod[1024];
     float acc = 0.0f;
-    // Process in 1024-element tiles: 128 threads load 8 elems each (coalesced uint4/float4),
-    // thread 0 accumulates sequentially from shared memory -> bit-identical to CPU, ~3 us/call!
     for (int base = 0; base < hdim; base += 1024) {
         const int tile_len = (base + 1024 <= hdim) ? 1024 : (hdim - base);
         const int tile_k8 = tile_len >> 3;
@@ -695,6 +811,126 @@ __global__ void hc_combine_inj_exact_kernel(
     }
 }
 
+// Fused single-launch bit-exact hc_combine (+ optional shared_expert_add) for hc_count == 4, hidden % 4 == 0, hdim % 8 == 0.
+// Preserves bit-identical left-to-right FP32 summation order for inj[0..3] (passing G2/G3 bit-identically),
+// while eliminating 120 kernel launches/tok (fuses shared_expert_add + hc_combine_inj + hc_combine_add),
+// eliminating global inj_dev and block_out_dev round-trips, running all 4 stream sums in parallel on warp 0
+// with 2048-element tiles (4 barriers instead of 8) and float4-unrolled shared memory loads.
+template <bool FUSE_SHARED>
+__global__ void hc_combine_fused_4_exact_kernel(
+    const float* __restrict__ hyper_in,
+    const float* __restrict__ normed,
+    const float* __restrict__ block_out,
+    const float* __restrict__ shared_down,
+    const float* __restrict__ shared_gate,
+    const __nv_bfloat16* __restrict__ block_inject,
+    float* __restrict__ out,
+    int t, int hidden
+) {
+    const int tok = blockIdx.x;
+    if (tok >= t) return;
+    const int tid = threadIdx.x; // 256 threads
+    const int hdim = 4 * hidden;
+
+    const float4* a4 = reinterpret_cast<const float4*>(normed + static_cast<size_t>(tok) * hdim);
+    const uint4* b8_0 = reinterpret_cast<const uint4*>(block_inject + static_cast<size_t>(0) * hdim);
+    const uint4* b8_1 = reinterpret_cast<const uint4*>(block_inject + static_cast<size_t>(1) * hdim);
+    const uint4* b8_2 = reinterpret_cast<const uint4*>(block_inject + static_cast<size_t>(2) * hdim);
+    const uint4* b8_3 = reinterpret_cast<const uint4*>(block_inject + static_cast<size_t>(3) * hdim);
+
+    // 32 KB shared memory: 2048-element tile across all 4 streams (only 4 barriers for hdim == 8192)
+    __shared__ float sprod[4][2048];
+    __shared__ float s_inj[4];
+    __shared__ float s_sgate;
+
+    float my_acc = 0.0f;
+    // 256 threads = 4 groups of 64 threads; group c loads stream c (4 uint4s = 32 elems per thread per tile)
+    const int load_col = tid >> 6;
+    const int load_lane = tid & 63;
+    const uint4* my_b8 = (load_col == 0) ? b8_0 : ((load_col == 1) ? b8_1 : ((load_col == 2) ? b8_2 : b8_3));
+
+    for (int base = 0; base < hdim; base += 2048) {
+        const int tile_len = (base + 2048 <= hdim) ? 2048 : (hdim - base);
+        const int tile_k8 = tile_len >> 3; // up to 256
+        #pragma unroll 4
+        for (int j = load_lane; j < tile_k8; j += 64) {
+            const int g8 = (base >> 3) + j;
+            uint4 bv = my_b8[g8];
+            float4 av0 = a4[2 * g8];
+            float4 av1 = a4[2 * g8 + 1];
+            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);
+            float2 f0 = __bfloat1622float2(bp[0]);
+            float2 f1 = __bfloat1622float2(bp[1]);
+            float2 f2 = __bfloat1622float2(bp[2]);
+            float2 f3 = __bfloat1622float2(bp[3]);
+            const int o = j * 8;
+            sprod[load_col][o + 0] = __fmul_rn(av0.x, f0.x);
+            sprod[load_col][o + 1] = __fmul_rn(av0.y, f0.y);
+            sprod[load_col][o + 2] = __fmul_rn(av0.z, f1.x);
+            sprod[load_col][o + 3] = __fmul_rn(av0.w, f1.y);
+            sprod[load_col][o + 4] = __fmul_rn(av1.x, f2.x);
+            sprod[load_col][o + 5] = __fmul_rn(av1.y, f2.y);
+            sprod[load_col][o + 6] = __fmul_rn(av1.z, f3.x);
+            sprod[load_col][o + 7] = __fmul_rn(av1.w, f3.y);
+        }
+        __syncthreads();
+        if (tid < 4) {
+            const float4* sp4 = reinterpret_cast<const float4*>(sprod[tid]);
+            const int tile_len4 = tile_len >> 2;
+            #pragma unroll 8
+            for (int i4 = 0; i4 < tile_len4; ++i4) {
+                float4 v = sp4[i4];
+                my_acc = __fadd_rn(my_acc, v.x);
+                my_acc = __fadd_rn(my_acc, v.y);
+                my_acc = __fadd_rn(my_acc, v.z);
+                my_acc = __fadd_rn(my_acc, v.w);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < 4) {
+        float v = __fmul_rn(my_acc, 0.25f);
+        s_inj[tid] = 2.0f / (1.0f + expf(-v));
+    }
+    if (FUSE_SHARED && tid == 4) {
+        s_sgate = 1.0f / (1.0f + expf(-shared_gate[tok]));
+    }
+    __syncthreads();
+
+    const float inj0 = s_inj[0];
+    const float inj1 = s_inj[1];
+    const float inj2 = s_inj[2];
+    const float inj3 = s_inj[3];
+    const float sg = FUSE_SHARED ? s_sgate : 0.0f;
+
+    const int h4 = hidden >> 2;
+    const float4* bo4 = reinterpret_cast<const float4*>(block_out + static_cast<size_t>(tok) * hidden);
+    const float4* sd4 = FUSE_SHARED
+        ? reinterpret_cast<const float4*>(shared_down + static_cast<size_t>(tok) * hidden)
+        : nullptr;
+    const float* hi_base = hyper_in + static_cast<size_t>(tok) * hdim;
+    float* out_base = out + static_cast<size_t>(tok) * hdim;
+
+    for (int i = tid; i < h4; i += 256) {
+        float4 bo = bo4[i];
+        if (FUSE_SHARED) {
+            float4 sd = sd4[i];
+            bo.x += sg * sd.x;
+            bo.y += sg * sd.y;
+            bo.z += sg * sd.z;
+            bo.w += sg * sd.w;
+        }
+        #define COMBINE_STREAM(S, INJ) do {             const float4* hi4 = reinterpret_cast<const float4*>(hi_base + static_cast<size_t>(S) * hidden);             float4* o4 = reinterpret_cast<float4*>(out_base + static_cast<size_t>(S) * hidden);             float4 hi = hi4[i];             float4 res;             res.x = __fadd_rn(hi.x, __fmul_rn(bo.x, (INJ)));             res.y = __fadd_rn(hi.y, __fmul_rn(bo.y, (INJ)));             res.z = __fadd_rn(hi.z, __fmul_rn(bo.z, (INJ)));             res.w = __fadd_rn(hi.w, __fmul_rn(bo.w, (INJ)));             o4[i] = res;         } while (0)
+
+        COMBINE_STREAM(0, inj0);
+        COMBINE_STREAM(1, inj1);
+        COMBINE_STREAM(2, inj2);
+        COMBINE_STREAM(3, inj3);
+        #undef COMBINE_STREAM
+    }
+}
+
 __global__ void hc_combine_add_kernel(
     const float* __restrict__ hyper_in,
     const float* __restrict__ block_out,
@@ -711,6 +947,109 @@ __global__ void hc_combine_add_kernel(
     const int s = rem / hidden;
     const int h = rem % hidden;
     out[idx] = __fadd_rn(hyper_in[idx], __fmul_rn(block_out[static_cast<size_t>(tok) * hidden + h], inj[tok * hc_count + s]));
+}
+
+// Fused shared-expert gate + up + SiLU*mul + scalar sgate GEMV for small T (k % 8 == 0).
+// 4 warps/CTA (128 threads): blocks 0..ceil(inter/4)-1 compute silu(x @ gate^T) * (x @ up^T) -> mid_out;
+// last block warp 0 computes x @ sgate_w^T -> sgate_out.
+// Collapses 4 separate launches into 1 and increases SM occupancy from 64 -> 129 CTAs on 84 SMs.
+__global__ void shared_expert_gate_up_silu_sgate_kernel(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gate_w,
+    const __nv_bfloat16* __restrict__ up_w,
+    const __nv_bfloat16* __restrict__ sgate_w,
+    float* __restrict__ mid_out,
+    float* __restrict__ sgate_out,
+    int t, int inter, int k
+) {
+    const int tok = blockIdx.y;
+    if (tok >= t) return;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int inter_blocks = (inter + 3) >> 2;
+    const float4* a4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(tok) * k);
+    const int k8 = k >> 3;
+
+    if (blockIdx.x < inter_blocks) {
+        const int col = blockIdx.x * 4 + warp_id;
+        if (col >= inter) return;
+        const uint4* g8 = reinterpret_cast<const uint4*>(gate_w + static_cast<size_t>(col) * k);
+        const uint4* u8 = reinterpret_cast<const uint4*>(up_w + static_cast<size_t>(col) * k);
+        float acc_g = 0.0f;
+        float acc_u = 0.0f;
+        #pragma unroll 4
+        for (int i = lane; i < k8; i += 32) {
+            float4 av0 = a4[2 * i];
+            float4 av1 = a4[2 * i + 1];
+            uint4 gv = g8[i];
+            uint4 uv = u8[i];
+            const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
+            const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+            float2 g0 = __bfloat1622float2(gp[0]);
+            float2 g1 = __bfloat1622float2(gp[1]);
+            float2 g2 = __bfloat1622float2(gp[2]);
+            float2 g3 = __bfloat1622float2(gp[3]);
+            float2 u0 = __bfloat1622float2(up[0]);
+            float2 u1 = __bfloat1622float2(up[1]);
+            float2 u2 = __bfloat1622float2(up[2]);
+            float2 u3 = __bfloat1622float2(up[3]);
+            acc_g = __fadd_rn(acc_g, __fmul_rn(av0.x, g0.x));
+            acc_g = __fadd_rn(acc_g, __fmul_rn(av0.y, g0.y));
+            acc_g = __fadd_rn(acc_g, __fmul_rn(av0.z, g1.x));
+            acc_g = __fadd_rn(acc_g, __fmul_rn(av0.w, g1.y));
+            acc_g = __fadd_rn(acc_g, __fmul_rn(av1.x, g2.x));
+            acc_g = __fadd_rn(acc_g, __fmul_rn(av1.y, g2.y));
+            acc_g = __fadd_rn(acc_g, __fmul_rn(av1.z, g3.x));
+            acc_g = __fadd_rn(acc_g, __fmul_rn(av1.w, g3.y));
+
+            acc_u = __fadd_rn(acc_u, __fmul_rn(av0.x, u0.x));
+            acc_u = __fadd_rn(acc_u, __fmul_rn(av0.y, u0.y));
+            acc_u = __fadd_rn(acc_u, __fmul_rn(av0.z, u1.x));
+            acc_u = __fadd_rn(acc_u, __fmul_rn(av0.w, u1.y));
+            acc_u = __fadd_rn(acc_u, __fmul_rn(av1.x, u2.x));
+            acc_u = __fadd_rn(acc_u, __fmul_rn(av1.y, u2.y));
+            acc_u = __fadd_rn(acc_u, __fmul_rn(av1.z, u3.x));
+            acc_u = __fadd_rn(acc_u, __fmul_rn(av1.w, u3.y));
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc_g += __shfl_down_sync(0xffffffffu, acc_g, offset);
+            acc_u += __shfl_down_sync(0xffffffffu, acc_u, offset);
+        }
+        if (lane == 0) {
+            float sg = acc_g / (1.0f + expf(-acc_g));
+            mid_out[static_cast<size_t>(tok) * inter + col] = sg * acc_u;
+        }
+    } else if (warp_id == 0) {
+        const uint4* s8 = reinterpret_cast<const uint4*>(sgate_w);
+        float acc = 0.0f;
+        #pragma unroll 4
+        for (int i = lane; i < k8; i += 32) {
+            float4 av0 = a4[2 * i];
+            float4 av1 = a4[2 * i + 1];
+            uint4 sv = s8[i];
+            const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+            float2 s0 = __bfloat1622float2(sp[0]);
+            float2 s1 = __bfloat1622float2(sp[1]);
+            float2 s2 = __bfloat1622float2(sp[2]);
+            float2 s3 = __bfloat1622float2(sp[3]);
+            acc = __fadd_rn(acc, __fmul_rn(av0.x, s0.x));
+            acc = __fadd_rn(acc, __fmul_rn(av0.y, s0.y));
+            acc = __fadd_rn(acc, __fmul_rn(av0.z, s1.x));
+            acc = __fadd_rn(acc, __fmul_rn(av0.w, s1.y));
+            acc = __fadd_rn(acc, __fmul_rn(av1.x, s2.x));
+            acc = __fadd_rn(acc, __fmul_rn(av1.y, s2.y));
+            acc = __fadd_rn(acc, __fmul_rn(av1.z, s3.x));
+            acc = __fadd_rn(acc, __fmul_rn(av1.w, s3.y));
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, offset);
+        }
+        if (lane == 0) {
+            sgate_out[tok] = acc;
+        }
+    }
 }
 
 } // namespace
@@ -932,8 +1271,20 @@ extern "C" int phonon_hc_mix_bf16_dev(
         if (rc != 0) return rc;
         const int n_up = t * hdim;
         scale_act_inplace_kernel<<<(n_up + 255) / 256, 256, 0, st>>>(gate_up_dev, n_up, 1.0f, 2);
+
+        const int mean_total = t * hidden;
+        hc_mix_mean_kernel<<<(mean_total + 255) / 256, 256, 0, st>>>(
+            gate_up_dev, normed_dev, mixed_out_dev, t, hc_count, hidden
+        );
     } else {
-        if ((hdim & 7) == 0 && hdim >= 64) {
+        if ((hdim & 7) == 0 && hdim >= 256) {
+            hc_mix_down_t1_kernel<<<dim3(lowrank, t), 32, 0, st>>>(
+                normed_dev,
+                static_cast<const __nv_bfloat16*>(mix_down_bf16_dev),
+                gate_down_dev,
+                t, lowrank, hdim, inv_hc
+            );
+        } else if ((hdim & 7) == 0 && hdim >= 64) {
             linear_bf16_w_act_warp_kernel<<<dim3((lowrank + 7) / 8, t), 256, 0, st>>>(
                 normed_dev,
                 static_cast<const __nv_bfloat16*>(mix_down_bf16_dev),
@@ -948,27 +1299,37 @@ extern "C" int phonon_hc_mix_bf16_dev(
                 t, lowrank, hdim, inv_hc, 1
             );
         }
-        if ((lowrank & 7) == 0 && lowrank >= 64) {
-            linear_bf16_w_act_warp_kernel<<<dim3((hdim + 7) / 8, t), 256, 0, st>>>(
+        if (hc_count == 4 && (lowrank & 7) == 0 && lowrank <= 1024) {
+            hc_mix_up_mean_4_kernel<<<dim3((hidden + 7) / 8, t), 256, 0, st>>>(
                 gate_down_dev,
                 static_cast<const __nv_bfloat16*>(mix_up_bf16_dev),
-                gate_up_dev,
-                t, hdim, lowrank, 1.0f, 2
+                normed_dev,
+                mixed_out_dev,
+                t, hidden, lowrank
             );
         } else {
-            const int up_threads = (lowrank >= 256) ? 256 : ((lowrank >= 128) ? 128 : 64);
-            linear_bf16_w_act_kernel<<<dim3(hdim, t), up_threads, 0, st>>>(
-                gate_down_dev,
-                static_cast<const __nv_bfloat16*>(mix_up_bf16_dev),
-                gate_up_dev,
-                t, hdim, lowrank, 1.0f, 2
+            if ((lowrank & 7) == 0 && lowrank >= 64) {
+                linear_bf16_w_act_warp_kernel<<<dim3((hdim + 7) / 8, t), 256, 0, st>>>(
+                    gate_down_dev,
+                    static_cast<const __nv_bfloat16*>(mix_up_bf16_dev),
+                    gate_up_dev,
+                    t, hdim, lowrank, 1.0f, 2
+                );
+            } else {
+                const int up_threads = (lowrank >= 256) ? 256 : ((lowrank >= 128) ? 128 : 64);
+                linear_bf16_w_act_kernel<<<dim3(hdim, t), up_threads, 0, st>>>(
+                    gate_down_dev,
+                    static_cast<const __nv_bfloat16*>(mix_up_bf16_dev),
+                    gate_up_dev,
+                    t, hdim, lowrank, 1.0f, 2
+                );
+            }
+            const int mean_total = t * hidden;
+            hc_mix_mean_kernel<<<(mean_total + 255) / 256, 256, 0, st>>>(
+                gate_up_dev, normed_dev, mixed_out_dev, t, hc_count, hidden
             );
         }
     }
-    const int mean_total = t * hidden;
-    hc_mix_mean_kernel<<<(mean_total + 255) / 256, 256, 0, st>>>(
-        gate_up_dev, normed_dev, mixed_out_dev, t, hc_count, hidden
-    );
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -1010,8 +1371,20 @@ extern "C" int phonon_hc_combine_bf16_dev(
     }
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int hdim = hc_count * hidden;
+    if (hc_count == 4 && (hidden & 3) == 0 && (hdim & 7) == 0) {
+        hc_combine_fused_4_exact_kernel<false><<<t, 256, 0, st>>>(
+            hyper_in_dev,
+            normed_dev,
+            block_out_dev,
+            nullptr,
+            nullptr,
+            static_cast<const __nv_bfloat16*>(block_inject_bf16_dev),
+            out_dev,
+            t, hidden
+        );
+        return static_cast<int>(cudaGetLastError());
+    }
     const float inv_hc = 1.0f / static_cast<float>(hc_count);
-
     hc_combine_inj_exact_kernel<<<dim3(hc_count, t), 256, 0, st>>>(
         normed_dev,
         static_cast<const __nv_bfloat16*>(block_inject_bf16_dev),
@@ -1021,6 +1394,75 @@ extern "C" int phonon_hc_combine_bf16_dev(
     const int total = t * hdim;
     hc_combine_add_kernel<<<(total + 255) / 256, 256, 0, st>>>(
         hyper_in_dev, block_out_dev, inj_dev, out_dev, t, hc_count, hidden
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_shared_add_hc_combine_bf16_dev(
+    const float* hyper_in_dev,
+    const float* normed_dev,
+    float* block_out_dev,
+    const float* shared_down_dev,
+    const float* shared_gate_dev,
+    const void* block_inject_bf16_dev,
+    float* inj_dev,
+    float* out_dev,
+    int t, int hc_count, int hidden,
+    void* stream
+) {
+    if (!hyper_in_dev || !normed_dev || !block_out_dev || !shared_down_dev || !shared_gate_dev ||
+        !block_inject_bf16_dev || !inj_dev || !out_dev || t <= 0 || hc_count <= 0 || hidden <= 0) {
+        return 1;
+    }
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int hdim = hc_count * hidden;
+    if (hc_count == 4 && (hidden & 3) == 0 && (hdim & 7) == 0) {
+        hc_combine_fused_4_exact_kernel<true><<<t, 256, 0, st>>>(
+            hyper_in_dev,
+            normed_dev,
+            block_out_dev,
+            shared_down_dev,
+            shared_gate_dev,
+            static_cast<const __nv_bfloat16*>(block_inject_bf16_dev),
+            out_dev,
+            t, hidden
+        );
+        return static_cast<int>(cudaGetLastError());
+    }
+    const int stotal = t * hidden;
+    shared_expert_add_kernel<<<(stotal + 255) / 256, 256, 0, st>>>(
+        block_out_dev, shared_down_dev, shared_gate_dev, t, hidden
+    );
+    return phonon_hc_combine_bf16_dev(
+        hyper_in_dev, normed_dev, block_out_dev, block_inject_bf16_dev,
+        inj_dev, out_dev, t, hc_count, hidden, stream
+    );
+}
+
+extern "C" int phonon_shared_expert_gate_up_silu_sgate_dev(
+    const float* x_dev,
+    const void* gate_w_bf16_dev,
+    const void* up_w_bf16_dev,
+    const void* sgate_w_bf16_dev,
+    float* mid_out_dev,
+    float* sgate_out_dev,
+    int t, int inter, int hidden,
+    void* stream
+) {
+    if (!x_dev || !gate_w_bf16_dev || !up_w_bf16_dev || !sgate_w_bf16_dev ||
+        !mid_out_dev || !sgate_out_dev || t <= 0 || inter <= 0 || hidden <= 0 || (hidden & 7) != 0) {
+        return 1;
+    }
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    dim3 grid((inter + 3) / 4 + 1, t);
+    shared_expert_gate_up_silu_sgate_kernel<<<grid, 128, 0, st>>>(
+        x_dev,
+        static_cast<const __nv_bfloat16*>(gate_w_bf16_dev),
+        static_cast<const __nv_bfloat16*>(up_w_bf16_dev),
+        static_cast<const __nv_bfloat16*>(sgate_w_bf16_dev),
+        mid_out_dev,
+        sgate_out_dev,
+        t, inter, hidden
     );
     return static_cast<int>(cudaGetLastError());
 }

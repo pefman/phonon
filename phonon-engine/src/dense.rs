@@ -628,6 +628,38 @@ impl HcWorkspace {
         .map_err(map_err)
     }
 
+    /// Fused device-to-device shared_expert_add + hc_combine on caller-supplied stream.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_add_hc_combine_dev(
+        &mut self,
+        hyper_in_dev: &phonon_kernels::DeviceBuf,
+        normed_dev: &phonon_kernels::DeviceBuf,
+        block_out_dev: &mut phonon_kernels::DeviceBuf,
+        shared_down_dev: &phonon_kernels::DeviceBuf,
+        shared_gate_dev: &phonon_kernels::DeviceBuf,
+        block_inject_bf16: &phonon_kernels::DeviceBuf,
+        out_dev: &mut phonon_kernels::DeviceBuf,
+        t: usize,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        phonon_kernels::shared_add_hc_combine_bf16_dev(
+            hyper_in_dev,
+            normed_dev,
+            block_out_dev,
+            shared_down_dev,
+            shared_gate_dev,
+            block_inject_bf16,
+            &mut self.inj_dev,
+            out_dev,
+            t,
+            self.hc_count,
+            self.hidden,
+            stream,
+        )
+        .map_err(map_err)
+    }
+
 }
 
 

@@ -506,6 +506,20 @@ mod cuda {
             hidden: i32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_shared_add_hc_combine_bf16_dev(
+            hyper_in_dev: *const f32,
+            normed_dev: *const f32,
+            block_out_dev: *mut f32,
+            shared_down_dev: *const f32,
+            shared_gate_dev: *const f32,
+            block_inject_bf16_dev: *const c_void,
+            inj_dev: *mut f32,
+            out_dev: *mut f32,
+            t: i32,
+            hc_count: i32,
+            hidden: i32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_moe_weighted_reduce_dev(
             down_out_dev: *const f32,
             tok_pair_slots_dev: *const u32,
@@ -536,6 +550,18 @@ mod cuda {
             shared_down_dev: *const f32,
             shared_gate_dev: *const f32,
             t: i32,
+            hidden: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_shared_expert_gate_up_silu_sgate_dev(
+            x_dev: *const f32,
+            gate_w_bf16_dev: *const c_void,
+            up_w_bf16_dev: *const c_void,
+            sgate_w_bf16_dev: *const c_void,
+            mid_out_dev: *mut f32,
+            sgate_out_dev: *mut f32,
+            t: i32,
+            inter: i32,
             hidden: i32,
             stream: *mut c_void,
         ) -> i32;
@@ -1310,6 +1336,39 @@ mod cuda {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_add_hc_combine_bf16_dev(
+        hyper_in_dev: &DeviceBuf,
+        normed_dev: &DeviceBuf,
+        block_out_dev: &mut DeviceBuf,
+        shared_down_dev: &DeviceBuf,
+        shared_gate_dev: &DeviceBuf,
+        block_inject_bf16_dev: &DeviceBuf,
+        inj_dev: &mut DeviceBuf,
+        out_dev: &mut DeviceBuf,
+        t: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_shared_add_hc_combine_bf16_dev(
+                hyper_in_dev.as_ptr() as *const f32,
+                normed_dev.as_ptr() as *const f32,
+                block_out_dev.as_mut_ptr() as *mut f32,
+                shared_down_dev.as_ptr() as *const f32,
+                shared_gate_dev.as_ptr() as *const f32,
+                block_inject_bf16_dev.as_ptr(),
+                inj_dev.as_mut_ptr() as *mut f32,
+                out_dev.as_mut_ptr() as *mut f32,
+                t as i32,
+                hc_count as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
+
     pub fn moe_weighted_reduce_dev(
         down_out_dev: &DeviceBuf,
         tok_pair_slots_dev: &DeviceBuf,
@@ -1670,6 +1729,35 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn shared_expert_gate_up_silu_sgate_dev(
+        x_dev: &DeviceBuf,
+        gate_w_bf16_dev: &DeviceBuf,
+        up_w_bf16_dev: &DeviceBuf,
+        sgate_w_bf16_dev: &DeviceBuf,
+        mid_out_dev: &mut DeviceBuf,
+        sgate_out_dev: &mut DeviceBuf,
+        t: usize,
+        inter: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_shared_expert_gate_up_silu_sgate_dev(
+                x_dev.as_ptr() as *const f32,
+                gate_w_bf16_dev.as_ptr(),
+                up_w_bf16_dev.as_ptr(),
+                sgate_w_bf16_dev.as_ptr(),
+                mid_out_dev.as_mut_ptr() as *mut f32,
+                sgate_out_dev.as_mut_ptr() as *mut f32,
+                t as i32,
+                inter as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn router_topk_softmax_dev(
         logits_dev: &DeviceBuf,
         out_ids_dev: &mut DeviceBuf,
@@ -2000,6 +2088,10 @@ mod cuda {
     pub fn embed_repeat_hc_dev(_e: &DeviceBuf, _h: &mut DeviceBuf, _t: usize, _hc: usize, _hd: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
     pub fn shared_expert_add_dev(_m: &mut DeviceBuf, _sd: &DeviceBuf, _sg: &DeviceBuf, _t: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
     #[allow(clippy::too_many_arguments)]
+    pub fn shared_expert_gate_up_silu_sgate_dev(_x: &DeviceBuf, _gw: &DeviceBuf, _uw: &DeviceBuf, _sw: &DeviceBuf, _m: &mut DeviceBuf, _so: &mut DeviceBuf, _t: usize, _i: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_add_hc_combine_bf16_dev(_hi: &DeviceBuf, _nd: &DeviceBuf, _bo: &mut DeviceBuf, _sd: &DeviceBuf, _sg: &DeviceBuf, _bi: &DeviceBuf, _inj: &mut DeviceBuf, _o: &mut DeviceBuf, _t: usize, _hc: usize, _h: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    #[allow(clippy::too_many_arguments)]
     pub fn router_topk_softmax_dev(_l: &DeviceBuf, _oi: &mut DeviceBuf, _ow: &mut DeviceBuf, _t: usize, _ne: usize, _tk: usize, _n: bool, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
     pub fn argmax_top5_dev(_l: &DeviceBuf, _sc: &mut DeviceBuf, _oi: &mut DeviceBuf, _ol: &mut DeviceBuf, _v: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
     #[allow(clippy::too_many_arguments)]
@@ -2016,7 +2108,7 @@ pub use cuda::{
     hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, linear_bf16_w_dev_async, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
     moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,
     alloc_pinned_mapped_bytes, moe_weighted_reduce_meta_ptr, nvfp4_fused_gate_up_silu_quant_decode_meta_ptr, nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_meta_ptr, nvfp4_grouped_gemm_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr, nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr, upload_bytes, upload_f32, w4a4_expert_host,
-    argmax_top5_dev, embed_repeat_hc_dev, hc_mix_bf16_offset_dev, ple_dilated_conv_dev, ple_gate_dev, router_topk_softmax_dev, shared_expert_add_dev, silu_mul_dev,
+    argmax_top5_dev, embed_repeat_hc_dev, hc_mix_bf16_offset_dev, ple_dilated_conv_dev, ple_gate_dev, router_topk_softmax_dev, shared_add_hc_combine_bf16_dev, shared_expert_add_dev, shared_expert_gate_up_silu_sgate_dev, silu_mul_dev,
 };
 
 #[cfg(test)]

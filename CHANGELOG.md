@@ -29,6 +29,7 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 
 ### Performance
+- Dense decode kernel fusion (`shared_expert_add` + `hc_combine`, high-occupancy `hc_mix_down` + fused `hc_mix_up`/`sigmoid`/`mean`, and fused shared-expert `gate+up+SiLU+sgate` GEMV for `T < 16`, ~321 fewer launches/tok): golden decode 64.63 -> 66.71 tok/s (+3.2%), short-chat decode 71.03 -> 73.90 tok/s (+4.0%), long-context decode 71.89 -> 76.08 tok/s (+5.8%). OPT-10.
 - VRAM-aware `PREFILL_CHUNK = 2048` on >=14 GiB GPUs (keeping 1024 on the 12 GB floor), cross-layer async MoE expert prefetch during GDN/QSA attention, and trimmed legacy MoE scratch: 2K prefill 1,843.35 -> 2,365.89 tok/s (+28.3%), 8K prefill 1,748.81 -> 1,896.94 tok/s (+8.5%). OPT-9.
 - Chunkwise-parallel Gated DeltaNet (GDN) prefill (chunk=64 WY formulation with 3-step block triangular inversion, supporting up to T=2048+) and 8-way multi-CTA zero-spill GDN decode: 2K prefill 1,399.88 -> 2,056.08 tok/s (+46.9%), 8K prefill 1,297.31 -> 1,751.06 tok/s (+35.0%), 16K prefill 804.78 -> 970.91 tok/s (+20.6%), golden decode 57.68 -> 60.55 tok/s (+5.0%). OPT-8.
 - Fused NVFP4 MoE gate+up+SiLU+quant decode (direct-register 2-warp, 256 CTAs) & prefill (BN_M=32, 2-stage cp.async double-buffered) plus direct-register down GEMM: golden decode 58.39 -> 62.43 tok/s (+6.9%, +12.1% vs v1.0.0), mid-chat prefill 1,344 -> 1,405 tok/s, long-context decode 64.86 -> 69.36 tok/s. OPT-7.

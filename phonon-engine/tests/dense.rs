@@ -236,3 +236,118 @@ fn linear_bf16_warp_and_cublas_parity() {
         assert!(rel < limit, "({m}x{n}x{k}) rel_l2={rel} >= {limit}");
     }
 }
+
+#[test]
+fn qwen4_dims_hc_mix_combine_and_shared_expert_fusion_match_cpu() {
+    if !phonon_kernels::has_cuda() {
+        return;
+    }
+    let hc = 4usize;
+    let hidden = 2048usize;
+    let hdim = hc * hidden;
+    let lowrank = 256usize;
+    let inter = 512usize;
+    let eps = 1e-6f32;
+
+    let to_bf16 = |vals: &[f32]| -> (Vec<u8>, Vec<f32>) {
+        let mut bytes = Vec::with_capacity(vals.len() * 2);
+        let mut round = Vec::with_capacity(vals.len());
+        for &v in vals {
+            let b = ((v.to_bits().wrapping_add(0x7FFF + ((v.to_bits() >> 16) & 1))) >> 16) as u16;
+            bytes.extend_from_slice(&b.to_le_bytes());
+            round.push(phonon_codecs::bf16_to_f32(b));
+        }
+        (bytes, round)
+    };
+    let rel = |a: &[f32], b: &[f32]| -> f64 {
+        let num: f64 = a.iter().zip(b).map(|(&x, &y)| ((x - y) as f64).powi(2)).sum();
+        let den: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum();
+        (num / den.max(1e-12)).sqrt()
+    };
+
+    let (wn_b, wn_f) = to_bf16(&(0..hdim).map(|i| ((i * 17 % 31) as f32 - 15.0) * 0.03).collect::<Vec<_>>());
+    let (wd_b, wd_f) = to_bf16(&(0..lowrank * hdim).map(|i| ((i * 23 % 29) as f32 - 14.0) * 0.01).collect::<Vec<_>>());
+    let (wu_b, wu_f) = to_bf16(&(0..hdim * lowrank).map(|i| ((i * 19 % 27) as f32 - 13.0) * 0.01).collect::<Vec<_>>());
+    let (wi_b, wi_f) = to_bf16(&(0..hc * hdim).map(|i| ((i * 13 % 25) as f32 - 12.0) * 0.01).collect::<Vec<_>>());
+    let (sg_b, sg_f) = to_bf16(&(0..inter * hidden).map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.01).collect::<Vec<_>>());
+    let (su_b, su_f) = to_bf16(&(0..inter * hidden).map(|i| ((i * 11 % 23) as f32 - 11.0) * 0.01).collect::<Vec<_>>());
+    let (ss_b, ss_f) = to_bf16(&(0..hidden).map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.02).collect::<Vec<_>>());
+
+    let d_wn = phonon_kernels::upload_bytes(&wn_b).unwrap();
+    let d_wd = phonon_kernels::upload_bytes(&wd_b).unwrap();
+    let d_wu = phonon_kernels::upload_bytes(&wu_b).unwrap();
+    let d_wi = phonon_kernels::upload_bytes(&wi_b).unwrap();
+    let d_sg = phonon_kernels::upload_bytes(&sg_b).unwrap();
+    let d_su = phonon_kernels::upload_bytes(&su_b).unwrap();
+    let d_ss = phonon_kernels::upload_bytes(&ss_b).unwrap();
+
+    let mut ws = phonon_engine::dense::HcWorkspace::new(hc, hidden, lowrank, 16).unwrap();
+    let st = phonon_kernels::create_stream().unwrap();
+
+    for &t in &[1usize, 5usize, 11usize] {
+        let hyper_in: Vec<f32> = (0..t * hdim).map(|i| ((i * 29 % 41) as f32 - 20.0) * 0.05).collect();
+        let block_out: Vec<f32> = (0..t * hidden).map(|i| ((i * 31 % 43) as f32 - 21.0) * 0.05).collect();
+        let shared_down: Vec<f32> = (0..t * hidden).map(|i| ((i * 37 % 47) as f32 - 23.0) * 0.05).collect();
+        let shared_gate: Vec<f32> = (0..t).map(|i| (i as f32 - 2.0) * 0.3).collect();
+
+        // 1. hc_mix
+        let (cpu_mix, cpu_norm) = phonon_engine::dense::hc_mix_cpu(&hyper_in, &wn_f, &wd_f, &wu_f, t, hc, hidden, lowrank, eps);
+        let (gpu_mix, gpu_norm) = ws.hc_mix_gpu(&hyper_in, &d_wn, &d_wd, &d_wu, t, eps).unwrap();
+        let r_mix = rel(&gpu_mix, &cpu_mix);
+        let r_norm = rel(&gpu_norm, &cpu_norm);
+        eprintln!("T={t}: hc_mix rel_l2={r_mix:.3e}, hc_norm rel_l2={r_norm:.3e}");
+        assert!(r_mix <= 1e-5, "hc_mix T={t} rel_l2={r_mix}");
+        assert!(r_norm <= 1e-5, "hc_norm T={t} rel_l2={r_norm}");
+
+        // 2. hc_combine
+        let cpu_comb = phonon_engine::dense::hc_combine_cpu(&hyper_in, &cpu_norm, &block_out, &wi_f, t, hc, hidden);
+        let gpu_comb = ws.hc_combine_gpu(&hyper_in, &gpu_norm, &block_out, &d_wi, t).unwrap();
+        let r_comb = rel(&gpu_comb, &cpu_comb);
+        eprintln!("T={t}: hc_combine rel_l2={r_comb:.3e}");
+        assert!(r_comb <= 1e-5, "hc_combine T={t} rel_l2={r_comb}");
+
+        // 3. fused shared_add + hc_combine
+        let mut bo_added = block_out.clone();
+        for tok in 0..t {
+            let g = 1.0f32 / (1.0f32 + (-shared_gate[tok]).exp());
+            for h in 0..hidden {
+                bo_added[tok * hidden + h] += g * shared_down[tok * hidden + h];
+            }
+        }
+        let cpu_scomb = phonon_engine::dense::hc_combine_cpu(&hyper_in, &cpu_norm, &bo_added, &wi_f, t, hc, hidden);
+        let d_hi = phonon_kernels::upload_f32(&hyper_in).unwrap();
+        let d_nd = phonon_kernels::upload_f32(&gpu_norm).unwrap();
+        let mut d_bo = phonon_kernels::upload_f32(&block_out).unwrap();
+        let d_sd = phonon_kernels::upload_f32(&shared_down).unwrap();
+        let d_sgate = phonon_kernels::upload_f32(&shared_gate).unwrap();
+        let mut d_out = phonon_kernels::alloc_bytes(t * hdim * 4).unwrap();
+        ws.shared_add_hc_combine_dev(&d_hi, &d_nd, &mut d_bo, &d_sd, &d_sgate, &d_wi, &mut d_out, t, &st).unwrap();
+        phonon_kernels::stream_sync(&st).unwrap();
+        let mut gpu_scomb = vec![0.0f32; t * hdim];
+        phonon_kernels::download_f32(&d_out, &mut gpu_scomb).unwrap();
+        let r_scomb = rel(&gpu_scomb, &cpu_scomb);
+        eprintln!("T={t}: shared_add_hc_combine rel_l2={r_scomb:.3e}");
+        assert!(r_scomb <= 1e-5, "shared_add_hc_combine T={t} rel_l2={r_scomb}");
+
+        // 4. fused shared_expert gate+up+silu+sgate
+        let d_x = phonon_kernels::upload_f32(&gpu_mix).unwrap();
+        let mut d_mid = phonon_kernels::alloc_bytes(t * inter * 4).unwrap();
+        let mut d_so = phonon_kernels::alloc_bytes(t * 4).unwrap();
+        phonon_kernels::shared_expert_gate_up_silu_sgate_dev(&d_x, &d_sg, &d_su, &d_ss, &mut d_mid, &mut d_so, t, inter, hidden, &st).unwrap();
+        phonon_kernels::stream_sync(&st).unwrap();
+        let mut gpu_mid = vec![0.0f32; t * inter];
+        let mut gpu_so = vec![0.0f32; t];
+        phonon_kernels::download_f32(&d_mid, &mut gpu_mid).unwrap();
+        phonon_kernels::download_f32(&d_so, &mut gpu_so).unwrap();
+
+        let cpu_g = phonon_engine::dense::gemm_f32_cpu(&gpu_mix, &sg_f, t, inter, hidden);
+        let cpu_u = phonon_engine::dense::gemm_f32_cpu(&gpu_mix, &su_f, t, inter, hidden);
+        let cpu_mid: Vec<f32> = cpu_g.iter().zip(cpu_u.iter()).map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
+        let cpu_so = phonon_engine::dense::gemm_f32_cpu(&gpu_mix, &ss_f, t, 1, hidden);
+        let r_mid = rel(&gpu_mid, &cpu_mid);
+        let r_so = rel(&gpu_so, &cpu_so);
+        eprintln!("T={t}: shared_expert mid rel_l2={r_mid:.3e}, sgate rel_l2={r_so:.3e}");
+        assert!(r_mid <= 1e-5, "shared_expert mid T={t} rel_l2={r_mid}");
+        assert!(r_so <= 1e-5, "shared_expert sgate T={t} rel_l2={r_so}");
+    }
+}

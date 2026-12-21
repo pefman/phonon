@@ -1185,11 +1185,28 @@ impl Engine {
                 if use_graphs {
                     phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
                 }
-                phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_gate_proj)?, &mut chain.shared_gate_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_up_proj)?, &mut chain.shared_up_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
-                phonon_kernels::silu_mul_dev(&chain.shared_gate_dev, &chain.shared_up_dev, &mut chain.shared_mid_dev, t * sh_inter, &chain.stream).map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(&chain.shared_mid_dev, get_vram(&layer.moe_dense.shared_down_proj)?, &mut chain.shared_down_dev, t, h, sh_inter, &chain.stream).map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_expert_gate)?, &mut chain.shared_sgate_dev, t, 1, h, &chain.stream).map_err(map_err)?;
+                if t < 16 && (h & 7) == 0 {
+                    phonon_kernels::shared_expert_gate_up_silu_sgate_dev(
+                        &chain.block_in_dev,
+                        get_vram(&layer.moe_dense.shared_gate_proj)?,
+                        get_vram(&layer.moe_dense.shared_up_proj)?,
+                        get_vram(&layer.moe_dense.shared_expert_gate)?,
+                        &mut chain.shared_mid_dev,
+                        &mut chain.shared_sgate_dev,
+                        t,
+                        sh_inter,
+                        h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.shared_mid_dev, get_vram(&layer.moe_dense.shared_down_proj)?, &mut chain.shared_down_dev, t, h, sh_inter, &chain.stream).map_err(map_err)?;
+                } else {
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_gate_proj)?, &mut chain.shared_gate_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_up_proj)?, &mut chain.shared_up_dev, t, sh_inter, h, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::silu_mul_dev(&chain.shared_gate_dev, &chain.shared_up_dev, &mut chain.shared_mid_dev, t * sh_inter, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.shared_mid_dev, get_vram(&layer.moe_dense.shared_down_proj)?, &mut chain.shared_down_dev, t, h, sh_inter, &chain.stream).map_err(map_err)?;
+                    phonon_kernels::linear_bf16_w_dev_async(&chain.block_in_dev, get_vram(&layer.moe_dense.shared_expert_gate)?, &mut chain.shared_sgate_dev, t, 1, h, &chain.stream).map_err(map_err)?;
+                }
                 if use_graphs {
                     let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream).map_err(map_err)?;
                     phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
@@ -1228,28 +1245,19 @@ impl Engine {
                     phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
                     phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
                 }
-                // Add sigmoid(sgate) * shared_down into block_out_dev on GPU
-                phonon_kernels::shared_expert_add_dev(
-                    &mut chain.block_out_dev,
-                    &chain.shared_down_dev,
-                    &chain.shared_sgate_dev,
-                    t,
-                    h,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-
-                // MLP HC combine (GPU, ping-pong)
+                // Fused shared_expert_add + MLP HC combine (GPU, ping-pong)
                 {
                     let (h_cur, h_nxt) = if cur_is_a {
                         (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
                     } else {
                         (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
                     };
-                    hc_ws.hc_combine_dev(
+                    hc_ws.shared_add_hc_combine_dev(
                         h_cur,
                         &chain.normed_dev,
-                        &chain.block_out_dev,
+                        &mut chain.block_out_dev,
+                        &chain.shared_down_dev,
+                        &chain.shared_sgate_dev,
                         get_vram(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?,
                         h_nxt,
                         t,
