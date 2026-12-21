@@ -57,17 +57,22 @@ Phonon's output for this pack is validated against a reference run of the source
 ## Download and usage
 
 ```bash
+# 1. Clone and build Phonon
+git clone https://github.com/pefman/phonon.git
+cd phonon
+cargo build --release
+
+# 2. Download this pack and tokenizer
 hf download pefman/qwen4-35b-a3b-nvfp4-v1-phonon --local-dir qwen4-35b-a3b-nvfp4-v1-phonon
-```
 
-Build Phonon from [GitHub](https://github.com/pefman/phonon), then start the OpenAI-compatible server:
-
-```bash
-phonon-server \
+# 3. Start the OpenAI-compatible server (128K context)
+./target/release/phonon-server \
   --model qwen4-35b-a3b-nvfp4-v1-phonon/qwen4-35b-a3b-nvfp4.phonon \
   --tokenizer qwen4-35b-a3b-nvfp4-v1-phonon \
   --context 131072 --port 8080
 ```
+
+Then point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.
 
 ## Files
 
