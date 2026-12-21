@@ -21,11 +21,13 @@ A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-wri
 Grab the ready-made pack from Hugging Face ([model card](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v1-phonon)) instead of converting it yourself:
 
 ```bash
-# 1. Download the pack (~42 GiB) and tokenizer
-hf download pefman/qwen4-35b-a3b-nvfp4-v1-phonon --local-dir qwen4-35b-a3b-nvfp4-v1-phonon
-
-# 2. Build Phonon
+# 1. Clone and build Phonon
+git clone https://github.com/pefman/phonon.git
+cd phonon
 cargo build --release
+
+# 2. Download the pack (~42 GiB) and tokenizer
+hf download pefman/qwen4-35b-a3b-nvfp4-v1-phonon --local-dir qwen4-35b-a3b-nvfp4-v1-phonon
 
 # 3. Start the OpenAI-compatible server (128K context)
 ./target/release/phonon-server \
