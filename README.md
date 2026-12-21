@@ -57,7 +57,7 @@ Text only, one GPU, Linux only. A version ships when its exit gate passes. There
 |---|---|---|---|---|---|---|---|
 | **v0.1.0** | Pack on disk. Done. | Done | — | — | — | n/a (no engine) | [v0.1.0-ca0c9b1](docs/benchmarks/v0.1.0-ca0c9b1.md) (import 89 s, pack only) |
 | **v0.2.0** | Greedy tokens on one Blackwell GPU, matched to the frozen trace. Allowed to be slow. | Done | 3.70 | 3.25 | 2430 ms | RTX 5080 16 GB, `--kv nvfp4` | [v0.2.0-f7d3997](docs/benchmarks/v0.2.0-f7d3997.md) |
-| v0.3.0 | Hand-written NVFP4 grouped GEMM, same numerics, with a measured delta. | — | — | — | — | — | — |
+| **v0.3.0** | Hand-written NVFP4 grouped GEMM, same numerics, with a measured delta. | Done | 14.14 | 6.93 | 637 ms | RTX 5080 16 GB, `--kv nvfp4` | [v0.3.0-1f2dc99](docs/benchmarks/v0.3.0-1f2dc99.md) ([OPT-1](docs/notes/OPT-1-nvfp4-grouped-gemm.md)) |
 | v0.4.0 | Memory tiering so smaller machines run. | — | — | — | — | — | — |
 | v0.5.0 | OpenAI-compatible chat completions, 128K context. | — | — | — | — | — | — |
 | v1.0.0 | Anthropic-compatible messages and an MCP server. | — | — | — | — | — | — |
