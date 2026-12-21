@@ -23,6 +23,7 @@ pub struct CliArgs {
     pub pack: PathBuf,
     pub tokenizer: PathBuf,
     pub max_tokens: usize,
+    pub max_seq_len: usize,
     pub kv_mode: KvMode,
     pub tier: TierOpts,
 }
@@ -39,6 +40,7 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
     let mut pack = PathBuf::from(DEFAULT_PACK);
     let mut tokenizer = PathBuf::from(DEFAULT_TOKENIZER);
     let mut max_tokens = 64usize;
+    let mut max_seq_len = 8192usize;
     let mut kv_mode = KvMode::Nvfp4;
     let mut mode: Option<Mode> = None;
 
@@ -51,6 +53,7 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                     pack,
                     tokenizer,
                     max_tokens,
+                    max_seq_len,
                     kv_mode,
                     tier,
                 });
@@ -61,6 +64,7 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                     pack,
                     tokenizer,
                     max_tokens,
+                    max_seq_len,
                     kv_mode,
                     tier,
                 });
@@ -82,6 +86,16 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                     .map_err(|_| format!("invalid --max-tokens value: {val}"))?;
                 if max_tokens == 0 {
                     return Err("--max-tokens must be >= 1".into());
+                }
+                i += 2;
+            }
+            "--max-seq-len" => {
+                let val = args.get(i + 1).ok_or("--max-seq-len requires an integer")?;
+                max_seq_len = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-seq-len value: {val}"))?;
+                if max_seq_len == 0 {
+                    return Err("--max-seq-len must be >= 1".into());
                 }
                 i += 2;
             }
@@ -191,6 +205,7 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
         pack,
         tokenizer,
         max_tokens,
+        max_seq_len,
         kv_mode,
         tier,
     })
@@ -252,7 +267,7 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
     let dump_path = cli.tier.dump_expert_profile.clone();
     let opts = EngineOpts {
         kv_mode: cli.kv_mode,
-        max_seq_len: 8192,
+        max_seq_len: cli.max_seq_len,
         mlock_host: false,
         upload_dense_to_vram: true,
         tier: cli.tier,
