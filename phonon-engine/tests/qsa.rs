@@ -175,3 +175,138 @@ fn qsa_gpu_matches_cpu_oracle_nvfp4_and_bf16_and_split_kv() {
         }
     }
 }
+
+#[test]
+fn qsa_gpu_short_decode_and_chunk2048_parity() {
+    if !phonon_kernels::has_cuda() {
+        return;
+    }
+    use phonon_engine::kv::KvCacheGpu;
+    use phonon_engine::loader::KvMode;
+    use phonon_engine::qsa::{QsaGpuWorkspace, QsaWeightsGpu};
+
+    let cfg = QsaConfig::qwen4_default();
+    let nh = cfg.num_heads;
+    let nkv = cfg.num_kv_heads;
+    let hd = cfg.head_dim;
+
+    let q_nw: Vec<f32> = (0..hd).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+    let k_nw: Vec<f32> = (0..hd).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+    let w_gpu = QsaWeightsGpu::upload(&q_nw, &k_nw).expect("QsaWeightsGpu");
+    let mut ws = QsaGpuWorkspace::new(cfg, 2048).expect("QsaGpuWorkspace");
+
+    // 1. Short-context decode (T=1, causal_len < 128) exercises direct_warp kernel.
+    {
+        let mut cpu_kv = KvCache::new(KvMode::Nvfp4, nkv, hd, 256, 4, 128);
+        let mut gpu_kv = KvCacheGpu::new(KvMode::Nvfp4, nkv, hd, 256).expect("KvCacheGpu");
+        let mut pos = 0usize;
+        for (step, t) in [11usize, 1, 1, 32, 1].into_iter().enumerate() {
+            let q_gate: Vec<f32> = (0..t * nh * 2 * hd)
+                .map(|i| (((i * 17 + step * 11 + 3) % 43) as f32 - 21.0) * 0.06)
+                .collect();
+            let k_raw: Vec<f32> = (0..t * nkv * hd)
+                .map(|i| (((i * 13 + step * 7 + 5) % 37) as f32 - 18.0) * 0.06)
+                .collect();
+            let v_raw: Vec<f32> = (0..t * nkv * hd)
+                .map(|i| (((i * 19 + step * 5 + 1) % 31) as f32 - 15.0) * 0.06)
+                .collect();
+            let pos3d: Vec<[u32; 3]> = (0..t).map(|k| [(pos + k) as u32; 3]).collect();
+
+            let cpu_out = qsa_core_forward(&cfg, &mut cpu_kv, &q_gate, &k_raw, &v_raw, &q_nw, &k_nw, &pos3d, t);
+            let gpu_out = ws
+                .forward_chunk(&cfg, &mut gpu_kv, &w_gpu, &q_gate, &k_raw, &v_raw, pos, t)
+                .expect("gpu qsa");
+            pos += t;
+
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for (&c, &g) in cpu_out.iter().zip(gpu_out.iter()) {
+                let d = (c - g) as f64;
+                num += d * d;
+                den += (c as f64) * (c as f64);
+            }
+            let rel_l2 = (num / den.max(1e-30)).sqrt();
+            assert!(rel_l2 < 1e-4, "short step {step} (T={t}, pos={pos}): rel_l2={rel_l2}");
+        }
+    }
+
+    // 2. Chunked prefill (256 + 37 non-multiple-of-8) + split-KV decode T=1 vs CPU oracle.
+    {
+        let mut cpu_kv = KvCache::new(KvMode::Nvfp4, nkv, hd, 512, 4, 128);
+        let mut gpu_kv = KvCacheGpu::new(KvMode::Nvfp4, nkv, hd, 512).expect("KvCacheGpu");
+        let mut pos = 0usize;
+        for (step, t) in [256usize, 37, 1].into_iter().enumerate() {
+            let q_gate: Vec<f32> = (0..t * nh * 2 * hd)
+                .map(|i| (((i * 17 + step * 11 + 3) % 43) as f32 - 21.0) * 0.05)
+                .collect();
+            let k_raw: Vec<f32> = (0..t * nkv * hd)
+                .map(|i| (((i * 13 + step * 7 + 5) % 37) as f32 - 18.0) * 0.05)
+                .collect();
+            let v_raw: Vec<f32> = (0..t * nkv * hd)
+                .map(|i| (((i * 19 + step * 5 + 1) % 31) as f32 - 15.0) * 0.05)
+                .collect();
+            let pos3d: Vec<[u32; 3]> = (0..t).map(|k| [(pos + k) as u32; 3]).collect();
+
+            let cpu_out = qsa_core_forward(&cfg, &mut cpu_kv, &q_gate, &k_raw, &v_raw, &q_nw, &k_nw, &pos3d, t);
+            let gpu_out = ws
+                .forward_chunk(&cfg, &mut gpu_kv, &w_gpu, &q_gate, &k_raw, &v_raw, pos, t)
+                .expect("gpu qsa");
+            pos += t;
+
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for (&c, &g) in cpu_out.iter().zip(gpu_out.iter()) {
+                let d = (c - g) as f64;
+                num += d * d;
+                den += (c as f64) * (c as f64);
+            }
+            let rel_l2 = (num / den.max(1e-30)).sqrt();
+            assert!(rel_l2 < 1e-4, "chunked step {step} (T={t}, pos={pos}): rel_l2={rel_l2}");
+        }
+    }
+
+    // 3. T=2048 GPU smoke + GPU-vs-GPU chunked parity (one T=2048 chunk vs four T=512 chunks).
+    {
+        let t_total = 2048usize;
+        let q_gate: Vec<f32> = (0..t_total * nh * 2 * hd)
+            .map(|i| (((i * 17 + 3) % 43) as f32 - 21.0) * 0.05)
+            .collect();
+        let k_raw: Vec<f32> = (0..t_total * nkv * hd)
+            .map(|i| (((i * 13 + 5) % 37) as f32 - 18.0) * 0.05)
+            .collect();
+        let v_raw: Vec<f32> = (0..t_total * nkv * hd)
+            .map(|i| (((i * 19 + 1) % 31) as f32 - 15.0) * 0.05)
+            .collect();
+
+        let mut kv_one = KvCacheGpu::new(KvMode::Nvfp4, nkv, hd, t_total).expect("kv_one");
+        let out_one = ws
+            .forward_chunk(&cfg, &mut kv_one, &w_gpu, &q_gate, &k_raw, &v_raw, 0, t_total)
+            .expect("gpu T=2048");
+
+        let mut kv_four = KvCacheGpu::new(KvMode::Nvfp4, nkv, hd, t_total).expect("kv_four");
+        let mut out_four = Vec::with_capacity(out_one.len());
+        for c in 0..4 {
+            let p0 = c * 512;
+            let o = ws
+                .forward_chunk(
+                    &cfg,
+                    &mut kv_four,
+                    &w_gpu,
+                    &q_gate[p0 * nh * 2 * hd..(p0 + 512) * nh * 2 * hd],
+                    &k_raw[p0 * nkv * hd..(p0 + 512) * nkv * hd],
+                    &v_raw[p0 * nkv * hd..(p0 + 512) * nkv * hd],
+                    p0,
+                    512,
+                )
+                .expect("gpu T=512");
+            out_four.extend_from_slice(&o);
+        }
+
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (&a, &b) in out_one.iter().zip(out_four.iter()) {
+            let d = (a - b) as f64;
+            num += d * d;
+            den += (a as f64) * (a as f64);
+        }
+        let rel_l2 = (num / den.max(1e-30)).sqrt();
+        assert!(rel_l2 < 1e-6, "T=2048 vs 4xT=512 parity mismatch: rel_l2={rel_l2}");
+    }
+}
