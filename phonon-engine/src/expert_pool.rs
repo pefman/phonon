@@ -2,6 +2,7 @@
 //! and on-demand SSD pread reader (v0.4.0).
 
 use std::fs::File;
+use std::sync::Mutex;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 
@@ -184,14 +185,48 @@ fn pack_batch_parallel(
     Ok(())
 }
 
+
+/// One dynamically managed VRAM expert slot inside a layer's LRU pool.
+#[derive(Debug, Clone, Copy)]
+struct LruSlot {
+    slab: usize,
+    byte_off: usize,
+    ptr: usize,
+    expert: usize,
+    last_used: u64,
+}
+
+/// One H2D transfer needed to promote a PinnedRam expert into an LRU VRAM slot.
+#[derive(Debug, Clone, Copy)]
+pub struct LruTransfer {
+    pub expert: usize,
+    pub ram_slab: usize,
+    pub ram_off: usize,
+    pub vram_slab: usize,
+    pub vram_off: usize,
+}
+
+/// Mutable runtime state for per-layer LRU VRAM expert caching during decode.
+struct LruState {
+    locs: Vec<Vec<ExpertLoc>>,
+    /// Backing PinnedRam location (slab, byte_off) for every expert that has one.
+    ram_backing: Vec<Vec<Option<(usize, usize)>>>,
+    /// Per-layer list of LRU-eligible VRAM slots (only slots whose resident expert has ram_backing).
+    slots: Vec<Vec<LruSlot>>,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+}
+
 /// Owned 3-tier expert weight pool.
 pub struct ExpertPool {
     layout: ExpertSlotLayout,
     num_layers: usize,
     experts_per_layer: usize,
-    vram_slabs: Vec<DeviceBuf>,
+    vram_slabs: Mutex<Vec<DeviceBuf>>,
     ram_slabs: Vec<PinnedBuf>,
-    locs: Vec<Vec<ExpertLoc>>,
+    lru: Mutex<LruState>,
+    lru_active: bool,
     advise_dontneed_ssd: bool,
     stats: PoolStats,
     warnings: Vec<String>,
@@ -226,9 +261,17 @@ impl ExpertPool {
             layout,
             num_layers,
             experts_per_layer,
-            vram_slabs: Vec::new(),
+            vram_slabs: Mutex::new(Vec::new()),
             ram_slabs: Vec::new(),
-            locs,
+            lru: Mutex::new(LruState {
+                locs,
+                ram_backing: vec![vec![None; experts_per_layer]; num_layers],
+                slots: vec![Vec::new(); num_layers],
+                clock: 0,
+                hits: 0,
+                misses: 0,
+            }),
+            lru_active: false,
             advise_dontneed_ssd,
             stats: PoolStats {
                 n_ssd,
@@ -266,6 +309,10 @@ impl ExpertPool {
 
         let mut vram_slabs: Vec<DeviceBuf> = Vec::new();
         let mut ram_slabs: Vec<PinnedBuf> = Vec::new();
+        let mut vram_mirror_slabs: Vec<(PinnedBuf, Vec<(usize, usize)>)> = Vec::new();
+        let enable_lru_mirror = !plan.ram_capped
+            && has_cuda()
+            && std::env::var("PHONON_NO_LRU_CACHE").ok().as_deref() != Some("1");
         let mut warnings: Vec<String> = plan.warnings.clone();
         let mut stats = PoolStats::default();
         let mut demoted_from_vram: Vec<(usize, usize)> = Vec::new();
@@ -371,37 +418,64 @@ impl ExpertPool {
                             }
                         };
 
-                        // Double-buffered pack + async H2D upload into slab.
-                        let mut sub_off = 0usize;
-                        let mut cur_stage = 0usize;
-                        let mut in_flight = false;
-                        for sub in chunk.chunks(stage_experts) {
-                            let sub_bytes = sub.len() * stride;
+                        // If LRU mirror is enabled (!ram_capped), pack directly into a retained
+                        // pinned RAM slab and H2D from it (0 extra pack work, enables 100% VRAM LRU!).
+                        let mut mirrored = false;
+                        if enable_lru_mirror {
+                            if let Ok(mut mirror_slab) = alloc_pinned_bytes(slab_bytes) {
+                                pack_batch_parallel(
+                                    weights,
+                                    chunk,
+                                    &layout,
+                                    mirror_slab.as_mut_slice(),
+                                    vram_threads,
+                                )?;
+                                copy_h2d_async(
+                                    &mut slab,
+                                    0,
+                                    mirror_slab.as_slice(),
+                                    &copy_stream,
+                                )
+                                .map_err(|e| EngineError::Cuda(format!("vram slab h2d: {e}")))?;
+                                stream_sync(&copy_stream)
+                                    .map_err(|e| EngineError::Cuda(format!("vram slab mirror sync: {e}")))?;
+                                vram_mirror_slabs.push((mirror_slab, chunk.to_vec()));
+                                mirrored = true;
+                            }
+                        }
+                        if !mirrored {
+                            // Double-buffered pack + async H2D upload into slab.
+                            let mut sub_off = 0usize;
+                            let mut cur_stage = 0usize;
+                            let mut in_flight = false;
+                            for sub in chunk.chunks(stage_experts) {
+                                let sub_bytes = sub.len() * stride;
+                                if in_flight {
+                                    stream_sync(&copy_stream)
+                                        .map_err(|e| EngineError::Cuda(format!("vram load sync: {e}")))?;
+                                }
+                                pack_batch_parallel(
+                                    weights,
+                                    sub,
+                                    &layout,
+                                    &mut stage_bufs[cur_stage].as_mut_slice()[..sub_bytes],
+                                    vram_threads,
+                                )?;
+                                copy_h2d_async(
+                                    &mut slab,
+                                    sub_off,
+                                    &stage_bufs[cur_stage].as_slice()[..sub_bytes],
+                                    &copy_stream,
+                                )
+                                .map_err(|e| EngineError::Cuda(format!("vram slab h2d: {e}")))?;
+                                in_flight = true;
+                                sub_off += sub_bytes;
+                                cur_stage ^= 1;
+                            }
                             if in_flight {
                                 stream_sync(&copy_stream)
-                                    .map_err(|e| EngineError::Cuda(format!("vram load sync: {e}")))?;
+                                    .map_err(|e| EngineError::Cuda(format!("vram slab final sync: {e}")))?;
                             }
-                            pack_batch_parallel(
-                                weights,
-                                sub,
-                                &layout,
-                                &mut stage_bufs[cur_stage].as_mut_slice()[..sub_bytes],
-                                vram_threads,
-                            )?;
-                            copy_h2d_async(
-                                &mut slab,
-                                sub_off,
-                                &stage_bufs[cur_stage].as_slice()[..sub_bytes],
-                                &copy_stream,
-                            )
-                            .map_err(|e| EngineError::Cuda(format!("vram slab h2d: {e}")))?;
-                            in_flight = true;
-                            sub_off += sub_bytes;
-                            cur_stage ^= 1;
-                        }
-                        if in_flight {
-                            stream_sync(&copy_stream)
-                                .map_err(|e| EngineError::Cuda(format!("vram slab final sync: {e}")))?;
                         }
 
                         let slab_idx = vram_slabs.len();
@@ -498,6 +572,45 @@ impl ExpertPool {
 
         stats.n_ssd = plan.total_experts().saturating_sub(stats.n_vram + stats.n_ram);
 
+        // Register pinned-RAM backing locations for both RAM-tier experts and mirrored VRAM experts.
+        let mut ram_backing: Vec<Vec<Option<(usize, usize)>>> =
+            vec![vec![None; plan.experts_per_layer]; plan.num_layers];
+        for l in 0..plan.num_layers {
+            for e in 0..plan.experts_per_layer {
+                if let ExpertLoc::PinnedRam { slab, byte_off } = locs[l][e] {
+                    ram_backing[l][e] = Some((slab, byte_off));
+                }
+            }
+        }
+        for (mirror_slab, chunk) in vram_mirror_slabs {
+            let slab_idx = ram_slabs.len();
+            for (i, &(l, e)) in chunk.iter().enumerate() {
+                ram_backing[l][e] = Some((slab_idx, i * stride));
+            }
+            ram_slabs.push(mirror_slab);
+        }
+
+        // Build per-layer LRU slot tables from VRAM-resident experts that have a PinnedRam backing.
+        let mut lru_slots: Vec<Vec<LruSlot>> = vec![Vec::new(); plan.num_layers];
+        let mut total_lru_slots = 0usize;
+        for l in 0..plan.num_layers {
+            for e in 0..plan.experts_per_layer {
+                if let ExpertLoc::Vram { slab, byte_off, ptr } = locs[l][e] {
+                    if ram_backing[l][e].is_some() {
+                        lru_slots[l].push(LruSlot {
+                            slab,
+                            byte_off,
+                            ptr: ptr as usize,
+                            expert: e,
+                            last_used: 0,
+                        });
+                        total_lru_slots += 1;
+                    }
+                }
+            }
+        }
+        let lru_active = total_lru_slots > 0 && stats.n_ram > 0;
+
         // Release OS page cache for the experts mmap section now that VRAM & pinned RAM slabs are filled.
         weights.advise_dontneed_experts();
 
@@ -505,9 +618,17 @@ impl ExpertPool {
             layout,
             num_layers: plan.num_layers,
             experts_per_layer: plan.experts_per_layer,
-            vram_slabs,
+            vram_slabs: Mutex::new(vram_slabs),
             ram_slabs,
-            locs,
+            lru: Mutex::new(LruState {
+                locs,
+                ram_backing,
+                slots: lru_slots,
+                clock: 0,
+                hits: 0,
+                misses: 0,
+            }),
+            lru_active,
             advise_dontneed_ssd: plan.ram_capped,
             stats,
             warnings,
@@ -523,7 +644,7 @@ impl ExpertPool {
     }
 
     pub fn vram_slab_count(&self) -> usize {
-        self.vram_slabs.len()
+        self.vram_slabs.lock().unwrap().len()
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -539,8 +660,107 @@ impl ExpertPool {
     }
 
     #[inline]
+    pub fn lru_active(&self) -> bool {
+        self.lru_active
+    }
+
+    pub fn lru_stats(&self) -> (u64, u64) {
+        let st = self.lru.lock().unwrap();
+        (st.hits, st.misses)
+    }
+
+    #[inline]
     pub fn loc(&self, layer: usize, expert: usize) -> ExpertLoc {
-        self.locs[layer][expert]
+        self.lru.lock().unwrap().locs[layer][expert]
+    }
+
+    /// Snapshot locations for a batch of active experts (single lock acquisition).
+    pub fn locs_for_experts(&self, layer: usize, experts: &[usize]) -> Vec<ExpertLoc> {
+        let st = self.lru.lock().unwrap();
+        experts.iter().map(|&e| st.locs[layer][e]).collect()
+    }
+
+    /// Promote any PinnedRam experts in active_experts into this layer's VRAM LRU cache.
+    pub fn promote_decode_experts(
+        &self,
+        layer: usize,
+        active_experts: &[usize],
+    ) -> (Vec<LruTransfer>, Vec<ExpertLoc>) {
+        let mut st = self.lru.lock().unwrap();
+        st.clock = st.clock.wrapping_add(1);
+        let now = st.clock;
+
+        let mut transfers = Vec::new();
+        let has_slots = !st.slots[layer].is_empty();
+
+        if has_slots {
+            for &e in active_experts {
+                if matches!(st.locs[layer][e], ExpertLoc::Vram { .. }) {
+                    st.hits += 1;
+                    if let Some(slot) = st.slots[layer].iter_mut().find(|s| s.expert == e) {
+                        slot.last_used = now;
+                    }
+                }
+            }
+            for &e in active_experts {
+                let (ram_slab, ram_off) = match st.locs[layer][e] {
+                    ExpertLoc::PinnedRam { slab, byte_off } => (slab, byte_off),
+                    _ => continue,
+                };
+                let victim_idx = st.slots[layer]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !active_experts.contains(&s.expert))
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(idx, _)| idx);
+                if let Some(vidx) = victim_idx {
+                    st.misses += 1;
+                    let victim = st.slots[layer][vidx];
+                    if let Some((v_rslab, v_roff)) = st.ram_backing[layer][victim.expert] {
+                        st.locs[layer][victim.expert] = ExpertLoc::PinnedRam {
+                            slab: v_rslab,
+                            byte_off: v_roff,
+                        };
+                    }
+                    st.locs[layer][e] = ExpertLoc::Vram {
+                        slab: victim.slab,
+                        byte_off: victim.byte_off,
+                        ptr: victim.ptr as *const u8,
+                    };
+                    st.slots[layer][vidx].expert = e;
+                    st.slots[layer][vidx].last_used = now;
+                    transfers.push(LruTransfer {
+                        expert: e,
+                        ram_slab,
+                        ram_off,
+                        vram_slab: victim.slab,
+                        vram_off: victim.byte_off,
+                    });
+                }
+            }
+        }
+
+        let locs = active_experts.iter().map(|&e| st.locs[layer][e]).collect();
+        (transfers, locs)
+    }
+
+    /// Enqueue async H2D transfers directly from pinned RAM slabs into VRAM slabs on stream.
+    pub fn copy_lru_transfers_async(
+        &self,
+        transfers: &[LruTransfer],
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        if transfers.is_empty() {
+            return Ok(());
+        }
+        let mut vslabs = self.vram_slabs.lock().unwrap();
+        let stride = self.layout.stride_bytes;
+        for tr in transfers {
+            let src = &self.ram_slabs[tr.ram_slab].as_slice()[tr.ram_off..tr.ram_off + stride];
+            copy_h2d_async(&mut vslabs[tr.vram_slab], tr.vram_off, src, stream)
+                .map_err(|e| EngineError::Cuda(e.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Borrow the pre-packed page-locked host slice for a PinnedRam expert.

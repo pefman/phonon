@@ -1137,13 +1137,35 @@ impl MoeWorkspace {
             }
         }
 
+        let mut lru_waited = false;
         let mut vram_entries: Vec<(u32, *const u8, Vec<(usize, usize)>)> = Vec::new();
         let mut stream_entries: Vec<(u32, ExpertLoc, Vec<(usize, usize)>)> = Vec::new();
-        for (eid, pairs) in by_exp {
-            let loc = pool.loc(layer_idx, eid as usize);
-            match loc {
-                ExpertLoc::Vram { ptr, .. } => vram_entries.push((eid, ptr, pairs)),
-                ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => stream_entries.push((eid, loc, pairs)),
+        if t <= 4 && pool.lru_active() {
+            let entries: Vec<(u32, Vec<(usize, usize)>)> = by_exp.into_iter().collect();
+            let active_ids: Vec<usize> = entries.iter().map(|(eid, _)| *eid as usize).collect();
+            let (transfers, locs) = pool.promote_decode_experts(layer_idx, &active_ids);
+            if !transfers.is_empty() {
+                event_record(&self.compute_done[0], compute_stream).map_err(map_err)?;
+                stream_wait_event(&self.copy_stream, &self.compute_done[0]).map_err(map_err)?;
+                pool.copy_lru_transfers_async(&transfers, &self.copy_stream)?;
+                event_record(&self.h2d_done[0], &self.copy_stream).map_err(map_err)?;
+                lru_waited = true;
+            }
+            for ((eid, pairs), loc) in entries.into_iter().zip(locs.into_iter()) {
+                match loc {
+                    ExpertLoc::Vram { ptr, .. } => vram_entries.push((eid, ptr, pairs)),
+                    ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => stream_entries.push((eid, loc, pairs)),
+                }
+            }
+        } else {
+            let entries: Vec<(u32, Vec<(usize, usize)>)> = by_exp.into_iter().collect();
+            let active_ids: Vec<usize> = entries.iter().map(|(eid, _)| *eid as usize).collect();
+            let locs = pool.locs_for_experts(layer_idx, &active_ids);
+            for ((eid, pairs), loc) in entries.into_iter().zip(locs.into_iter()) {
+                match loc {
+                    ExpertLoc::Vram { ptr, .. } => vram_entries.push((eid, ptr, pairs)),
+                    ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => stream_entries.push((eid, loc, pairs)),
+                }
             }
         }
 
@@ -1262,6 +1284,9 @@ impl MoeWorkspace {
         }
 
         // Launch ALL VRAM-resident experts in ONE single grouped GEMM batch!
+        if lru_waited {
+            stream_wait_event(compute_stream, &self.h2d_done[0]).map_err(map_err)?;
+        }
         if !vram_buckets.is_empty() {
             let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, &vram_buckets, &vram_ptrs)?;
             self.launch_grouped_gemm_batch_on(
