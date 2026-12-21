@@ -326,6 +326,7 @@ pub fn write_engine_entry(
     }
 
 
+    let residency_stats = engine.residency_stats();
     drop(engine);
 
     eprintln!("bench: collecting observed golden gate margins...");
@@ -359,10 +360,20 @@ pub fn write_engine_entry(
         decode_tok_s: median(&per_run_decode),
         ttft_ms: median(&per_run_ttft),
         load_to_first_token_ms: load_ms + first_prefill_ms.unwrap_or(0.0),
-        expert_residency: format!(
-            "0.0% VRAM / 100.0% host RAM (static; {expert_gib:.1} GiB experts / {pack_gib:.1} GiB pack = {expert_pct:.1}%)"
-        ),
-        swap_rate: "0.0 swaps/s (static v0.2.0 placement)".to_string(),
+        expert_residency: {
+            let rs = residency_stats;
+            format!(
+                "{} ({}/{} VRAM, {}/{} RAM, {}/{} SSD; {expert_gib:.1} GiB experts / {pack_gib:.1} GiB pack = {expert_pct:.1}%)",
+                rs.format_residency(),
+                rs.vram_experts,
+                rs.total_experts,
+                rs.ram_experts,
+                rs.total_experts,
+                rs.ssd_experts,
+                rs.total_experts,
+            )
+        },
+        swap_rate: "0.0 swaps/s (static v0.4.0 3-tier placement)".to_string(),
         vram_hwm_mib,
         ram_hwm_gib,
         warmups,
