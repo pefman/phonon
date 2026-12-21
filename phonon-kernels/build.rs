@@ -1,4 +1,4 @@
-//! Build script: compile all CUDA kernels in `SRCS` with nvcc for sm_120
+//! Build script: compile all CUDA kernels in `SRCS` with nvcc for sm_120 / sm_120a
 //! (RTX 5080, compute capability 12.0) and archive them into `libphonon_kernels.a`.
 //!
 //! No nvcc -> host-only build under `phonon_no_cuda` (CI runners).
@@ -9,11 +9,17 @@ use std::{
     process::Command,
 };
 
-const SRCS: &[&str] = &["src/hello.cu", "src/mem.cu", "src/dense.cu", "src/w4a4.cu"];
+const SRCS: &[(&str, bool)] = &[
+    ("src/hello.cu", false),
+    ("src/mem.cu", false),
+    ("src/dense.cu", false),
+    ("src/w4a4.cu", false),
+    ("src/nvfp4_moe.cu", true), // requires sm_120a for block-scaled NVFP4 MMA
+];
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    for src in SRCS {
+    for (src, _) in SRCS {
         println!("cargo::rerun-if-changed={src}");
     }
     println!("cargo::rustc-check-cfg=cfg(phonon_has_cuda)");
@@ -39,25 +45,26 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let mut objs = Vec::with_capacity(SRCS.len());
 
-    for src_str in SRCS {
+    for &(src_str, needs_120a) in SRCS {
         let src = Path::new(src_str);
         if !src.is_file() {
             panic!("phonon-kernels: {src_str} not found");
         }
         let stem = src.file_stem().expect("cu stem").to_string_lossy();
         let obj = out_dir.join(format!("{stem}.o"));
-        let status = Command::new(&nvcc)
-            .args([
+        let mut cmd = Command::new(&nvcc);
+        if needs_120a {
+            cmd.args(["-gencode", "arch=compute_120a,code=sm_120a"]);
+        } else {
+            cmd.args([
                 "-gencode",
                 "arch=compute_120,code=sm_120",
                 "-gencode",
                 "arch=compute_120,code=compute_120",
-                "-O3",
-                "-std=c++17",
-                "-c",
-                src_str,
-                "-o",
-            ])
+            ]);
+        }
+        let status = cmd
+            .args(["-O3", "-std=c++17", "-c", src_str, "-o"])
             .arg(&obj)
             .status()
             .unwrap_or_else(|e| panic!("failed to run {nvcc:?}: {e}"));
@@ -118,8 +125,7 @@ fn toolkit_lib_dir(nvcc: &Path) -> PathBuf {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(PathBuf::from)
         .and_then(|p| p.parent().and_then(Path::parent).map(Path::to_path_buf))
-        .or_else(|| nvcc.parent().and_then(Path::parent).map(Path::to_path_buf))
-        .unwrap_or_default();
+        .unwrap_or_else(|| PathBuf::from("/opt/cuda"));
     for name in ["lib64", "lib"] {
         let candidate = root.join(name);
         if candidate.is_dir() {

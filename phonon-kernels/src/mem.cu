@@ -1,4 +1,4 @@
-// Device memory helpers (cudaMalloc / cudaFree / cudaMemcpy / sync).
+// Device memory, pinned host memory, stream, and event helpers.
 #include <cuda_runtime.h>
 #include <stddef.h>
 
@@ -14,6 +14,18 @@ extern "C" int phonon_cuda_free(void* ptr) {
     return static_cast<int>(cudaFree(ptr));
 }
 
+extern "C" int phonon_cuda_malloc_host(void** out, size_t bytes) {
+    if (out == nullptr) return 1;
+    *out = nullptr;
+    if (bytes == 0) return 0;
+    return static_cast<int>(cudaMallocHost(out, bytes));
+}
+
+extern "C" int phonon_cuda_free_host(void* ptr) {
+    if (ptr == nullptr) return 0;
+    return static_cast<int>(cudaFreeHost(ptr));
+}
+
 extern "C" int phonon_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes) {
     if (bytes == 0) return 0;
     if (dst == nullptr || src == nullptr) return 1;
@@ -26,6 +38,70 @@ extern "C" int phonon_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes) 
     return static_cast<int>(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
 }
 
+extern "C" int phonon_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream) {
+    if (bytes == 0) return 0;
+    if (dst == nullptr || src == nullptr) return 1;
+    return static_cast<int>(cudaMemcpyAsync(
+        dst, src, bytes, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
+}
+
+extern "C" int phonon_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream) {
+    if (bytes == 0) return 0;
+    if (dst == nullptr || src == nullptr) return 1;
+    return static_cast<int>(cudaMemcpyAsync(
+        dst, src, bytes, cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(stream)));
+}
+
+extern "C" int phonon_cuda_memset_async(void* dst, int value, size_t bytes, void* stream) {
+    if (bytes == 0) return 0;
+    if (dst == nullptr) return 1;
+    return static_cast<int>(cudaMemsetAsync(dst, value, bytes, static_cast<cudaStream_t>(stream)));
+}
+
 extern "C" int phonon_cuda_sync() {
     return static_cast<int>(cudaDeviceSynchronize());
+}
+
+extern "C" int phonon_cuda_stream_create(void** out) {
+    if (out == nullptr) return 1;
+    *out = nullptr;
+    cudaStream_t s = nullptr;
+    cudaError_t err = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+    if (err == cudaSuccess) *out = static_cast<void*>(s);
+    return static_cast<int>(err);
+}
+
+extern "C" int phonon_cuda_stream_destroy(void* stream) {
+    if (stream == nullptr) return 0;
+    return static_cast<int>(cudaStreamDestroy(static_cast<cudaStream_t>(stream)));
+}
+
+extern "C" int phonon_cuda_stream_sync(void* stream) {
+    return static_cast<int>(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+}
+
+extern "C" int phonon_cuda_stream_wait_event(void* stream, void* event) {
+    if (event == nullptr) return 1;
+    return static_cast<int>(cudaStreamWaitEvent(
+        static_cast<cudaStream_t>(stream), static_cast<cudaEvent_t>(event), 0));
+}
+
+extern "C" int phonon_cuda_event_create(void** out) {
+    if (out == nullptr) return 1;
+    *out = nullptr;
+    cudaEvent_t e = nullptr;
+    cudaError_t err = cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+    if (err == cudaSuccess) *out = static_cast<void*>(e);
+    return static_cast<int>(err);
+}
+
+extern "C" int phonon_cuda_event_destroy(void* event) {
+    if (event == nullptr) return 0;
+    return static_cast<int>(cudaEventDestroy(static_cast<cudaEvent_t>(event)));
+}
+
+extern "C" int phonon_cuda_event_record(void* event, void* stream) {
+    if (event == nullptr) return 1;
+    return static_cast<int>(cudaEventRecord(
+        static_cast<cudaEvent_t>(event), static_cast<cudaStream_t>(stream)));
 }
