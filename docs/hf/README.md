@@ -73,7 +73,7 @@ phonon-server --model qwen4-35b-a3b-nvfp4-v1-phonon/qwen4-35b-a3b-nvfp4.phonon -
 
 ## Versioning
 
-There is one repository per Phonon format version. Rebuilds of the pack within a format version are published as tags.
+This pack implements the **Phonon format v1 contract** ([spec](https://github.com/pefman/phonon/blob/main/docs/spec/phonon-format-v1.md)). Any Phonon release that supports format v1 can load it, and the format version is recorded in the file header. Breaking format changes will never land here: they get their own repository (for example `...-v2-phonon`). Rebuilds of the pack within format v1 are published as tags in this repository.
 
 ## License and attribution
 
