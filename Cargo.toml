@@ -12,3 +12,6 @@ members = [
     "phonon-server",
 ]
 resolver = "3"
+
+[workspace.package]
+version = "1.0.1"

@@ -21,14 +21,13 @@ pub enum Mode {
 pub struct CliArgs {
     pub mode: Mode,
     pub model: PathBuf,
-    pub tokenizer: PathBuf,
+    pub tokenizer: Option<PathBuf>,
     pub max_tokens: usize,
     pub max_seq_len: usize,
     pub kv_mode: KvMode,
     pub tier: TierOpts,
 }
 
-const DEFAULT_TOKENIZER: &str = "models/source/nvfp4-official/tokenizer-compat";
 const USAGE_SHORT: &str = "Usage:\n  phonon --model <PATH> [FLAGS]                    Start line-based raw-prompt REPL\n  phonon --model <PATH> [FLAGS] run <prompt>       Run one-shot greedy generation";
 
 pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
@@ -38,7 +37,7 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
 
 pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<CliArgs, String> {
     let mut model: Option<PathBuf> = None;
-    let mut tokenizer = PathBuf::from(DEFAULT_TOKENIZER);
+    let mut tokenizer: Option<PathBuf> = None;
     let mut max_tokens = 64usize;
     let mut max_seq_len = 8192usize;
     let mut kv_mode = KvMode::Nvfp4;
@@ -76,7 +75,7 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
             }
             "--tokenizer" => {
                 let val = args.get(i + 1).ok_or("--tokenizer requires a directory")?;
-                tokenizer = PathBuf::from(val);
+                tokenizer = Some(PathBuf::from(val));
                 i += 2;
             }
             "--max-tokens" => {
@@ -220,8 +219,8 @@ fn print_help() {
 {USAGE_SHORT}
 
 Flags:
-  --model <PATH>                 Phonon model file (.phonon; legacy .pp1 accepted) [required]
-  --tokenizer <DIR>              Tokenizer dir (default: {DEFAULT_TOKENIZER})
+  --model <PATH>                 Phonon model file (.phonon) [required]
+  --tokenizer <DIR>              Tokenizer dir (default: the directory holding --model)
   --max-tokens <N>               Maximum generated tokens per turn (default: 64)
   --context <TOKENS>             Context / KV cache length in tokens (default: 8192; 131072 for 128K)
   --kv-cache <nvfp4|bf16>        QSA KV-cache representation (default: nvfp4)
@@ -258,10 +257,11 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
     if !cli.model.is_file() {
         return Err(format!("model file not found: {}", cli.model.display()));
     }
-    if !cli.tokenizer.is_dir() {
+    let tokenizer_dir = phonon_engine::tokenizer::resolve_tokenizer_dir(cli.tokenizer.as_deref(), &cli.model)?;
+    if !tokenizer_dir.is_dir() {
         return Err(format!(
             "tokenizer directory not found: {}",
-            cli.tokenizer.display()
+            tokenizer_dir.display()
         ));
     }
 
@@ -273,7 +273,7 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
         upload_dense_to_vram: true,
         tier: cli.tier,
     };
-    let mut engine = Engine::load(&cli.model, Some(&cli.tokenizer), opts)
+    let mut engine = Engine::load(&cli.model, Some(&tokenizer_dir), opts)
         .map_err(|e| format!("failed to load engine: {e}"))?;
     let mut hooks = HookBus::disabled();
 
@@ -406,6 +406,7 @@ mod tests {
         let a = parse_args_with_base_tier(&s(&["--model", "/tmp/m.phonon"]), TierOpts::default()).unwrap();
         assert_eq!(a.mode, Mode::Repl);
         assert_eq!(a.model, PathBuf::from("/tmp/m.phonon"));
+        assert_eq!(a.tokenizer, None);
         assert_eq!(a.max_tokens, 64);
         assert_eq!(a.kv_mode, KvMode::Nvfp4);
         assert_eq!(a.tier.vram_reserve_mib, 1024);
@@ -436,7 +437,7 @@ mod tests {
         .unwrap();
         assert_eq!(b.mode, Mode::Run("hello world".into()));
         assert_eq!(b.model, PathBuf::from("/tmp/a.phonon"));
-        assert_eq!(b.tokenizer, PathBuf::from("/tmp/tok"));
+        assert_eq!(b.tokenizer, Some(PathBuf::from("/tmp/tok")));
         assert_eq!(b.max_tokens, 16);
         assert_eq!(b.max_seq_len, 131072);
         assert_eq!(b.kv_mode, KvMode::Bf16);

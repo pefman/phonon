@@ -16,7 +16,7 @@ Two front ends load the same engine: `phonon-server` (OpenAI-compatible HTTP) an
 | `--model PATH` | required | `.phonon` pack |
 | `--host ADDR` | `127.0.0.1` | Bind address |
 | `--port PORT` | `8080` | Bind port |
-| `--tokenizer DIR` | `models/source/nvfp4-official/tokenizer-compat` | Tokenizer directory (the HF pack repo includes one) |
+| `--tokenizer DIR` | the directory holding `--model` (must contain `tokenizer.json`) | Tokenizer directory (the HF pack repo includes one, so it can be omitted when the pack and tokenizer sit together) |
 | `--served-name NAME` | `qwen4-35b-a3b-nvfp4` | Model id reported by `/v1/models` |
 | `--kv-cache nvfp4\|bf16` | `nvfp4` | KV-cache representation |
 | `--context TOKENS` | `8192` | Context / KV-cache length; `131072` for 128K |
@@ -40,7 +40,7 @@ Memory tiering for the server is configured with the `PHONON_*` environment vari
 | Flag | Default | Meaning |
 |---|---|---|
 | `--model <PATH>` | required | `.phonon` pack |
-| `--tokenizer <DIR>` | `models/source/nvfp4-official/tokenizer-compat` | Tokenizer directory |
+| `--tokenizer <DIR>` | the directory holding `--model` (must contain `tokenizer.json`) | Tokenizer directory |
 | `--max-tokens <N>` | `64` | Generated tokens per turn |
 | `--context <TOKENS>` | `8192` | Context / KV-cache length |
 | `--kv-cache <nvfp4\|bf16>` | `nvfp4` | KV-cache representation |

@@ -1,6 +1,6 @@
 [package]
 name = "phonon-codecs"
-version = "0.0.0"
+version.workspace = true
 edition = "2024"
 description = "Phonon format v1 codec mirrors: NVFP4 tiling/dequant reference, E4M3, BF16 (pure std)"
 license = "MIT"

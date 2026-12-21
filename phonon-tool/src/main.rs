@@ -16,7 +16,7 @@ use phonon_mmap::Pack;
 
 mod card;
 
-const USAGE: &str = "usage: ph convert <source-dir> <out.phonon> [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       ph inspect <pack.phonon> [--json]\n       ph verify <pack.phonon> [--sample N]\n       ph card <pack.phonon> [--verify] [--sample N]";
+const USAGE: &str = "usage: ph convert <source-dir> <out.phonon> [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       ph inspect <pack.phonon> [--json]\n       ph verify <pack.phonon> [--sample N]\n       ph card <pack.phonon> [--verify] [--sample N]\n       ph --version";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,6 +29,15 @@ fn main() {
 fn run(args: &[String]) -> phonon_core::Result<()> {
     let (cmd, rest) = args.split_first().ok_or(PhError::Config(USAGE.into()))?;
     match cmd.as_str() {
+        "-V" | "--version" => {
+            println!("ph {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "-h" | "--help" => {
+            println!("ph {}
+{USAGE}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "convert" => convert(rest),
         "inspect" => inspect(rest),
         "verify" => verify(rest),

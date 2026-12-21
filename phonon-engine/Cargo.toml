@@ -1,6 +1,6 @@
 [package]
 name = "phonon-engine"
-version = "0.2.0"
+version.workspace = true
 edition = "2024"
 description = "Phonon inference engine for Qwen4-35B-A3B-NVFP4 on Phonon format v1"
 license = "MIT"

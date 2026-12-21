@@ -15,6 +15,25 @@ pub struct Tok {
     inner: Tokenizer,
 }
 
+/// Resolve the tokenizer directory: an explicit `--tokenizer` wins; otherwise
+/// look next to the model pack (where `hf download` puts `tokenizer.json`).
+pub fn resolve_tokenizer_dir(explicit: Option<&Path>, model: &Path) -> Result<std::path::PathBuf, String> {
+    if let Some(dir) = explicit {
+        return Ok(dir.to_path_buf());
+    }
+    let parent = match model.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    if parent.join("tokenizer.json").is_file() {
+        return Ok(parent);
+    }
+    Err(format!(
+        "no tokenizer.json found next to the model ({}); pass --tokenizer <DIR> pointing at a directory that contains tokenizer.json",
+        parent.display()
+    ))
+}
+
 impl Tok {
     /// Load from a directory containing `tokenizer.json`, or a checkpoint root
     /// containing `tokenizer-compat/tokenizer.json`.
@@ -72,5 +91,41 @@ impl Tok {
         self.inner
             .decode(ids, &opts)
             .map_err(|e| EngineError::Tokenizer(format!("decode_raw failed: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::resolve_tokenizer_dir;
+    use std::path::Path;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("phonon-tokres-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn explicit_tokenizer_wins() {
+        let r = resolve_tokenizer_dir(Some(Path::new("/x/tok")), Path::new("/y/m.phonon")).unwrap();
+        assert_eq!(r, Path::new("/x/tok"));
+    }
+
+    #[test]
+    fn falls_back_to_model_directory() {
+        let d = tmp("found");
+        std::fs::write(d.join("tokenizer.json"), "{}").unwrap();
+        let r = resolve_tokenizer_dir(None, &d.join("m.phonon")).unwrap();
+        assert_eq!(r, d);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn missing_tokenizer_is_a_clear_error() {
+        let d = tmp("missing");
+        let e = resolve_tokenizer_dir(None, &d.join("m.phonon")).unwrap_err();
+        assert!(e.contains("--tokenizer") && e.contains("tokenizer.json"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -2,6 +2,8 @@
 
 This is the standard for every Phonon release. A version is released only when all of it is done.
 
+Every change ships in a versioned release: for each requested change the agent proposes the target version with a one-line SemVer reason and Peter confirms (AGENTS.md hard rule 9).
+
 ## Versioning (SemVer)
 
 Phonon is an engine plus an on-disk pack format. Versions are `MAJOR.MINOR.PATCH`:

@@ -2,6 +2,18 @@
 
 All notable changes to Phonon are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/). Speeds are medians of 5 runs on the fixed prompt set (RTX 5080 16 GB); see [docs/benchmarks/](docs/benchmarks/).
 
+## [1.0.1] - 2026-12-21
+
+Patch release. No engine change.
+
+### Fixed
+- `--help` of `phonon` and `phonon-server` no longer mentions the old pack extension or a default tokenizer path that only existed in a development checkout.
+- `--tokenizer` is now optional: when omitted, `tokenizer.json` is looked up in the directory that holds the `--model` pack (the layout `hf download` produces). If it is not there, the programs exit with a clear error asking for `--tokenizer`.
+- `--version` reports 1.0.1 for all programs (`phonon` reported 0.2.0); `phonon-server` and `ph` now accept `--version`.
+
+### Performance
+- Same as 1.0.0 (no engine change): prefill 143.06 tok/s, decode 55.70 tok/s, TTFT 63 ms.
+
 ## [1.0.0] - 2026-12-21
 
 First stable release. No engine change since 0.6.0.

@@ -1,6 +1,6 @@
 [package]
 name = "phonon-kernels"
-version = "0.0.0"
+version.workspace = true
 edition = "2024"
 description = "Hand-written CUDA kernels for phonon (phase 0: the sm_120 hello gate)"
 license = "MIT"

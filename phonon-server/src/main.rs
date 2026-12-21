@@ -10,20 +10,20 @@ use phonon_engine::tiering::TierOpts;
 use phonon_engine::tokenizer::Tok;
 use phonon_server::{build_router, AppState};
 
-const DEFAULT_TOKENIZER: &str = "models/source/nvfp4-official/tokenizer-compat";
 
 const USAGE: &str = "phonon-server — OpenAI-compatible HTTP server for Phonon\n\n\
 Usage:\n\
   phonon-server --model <PATH> [OPTIONS]\n\n\
 Options:\n\
-  --model PATH          Path to .phonon model file (legacy .pp1 accepted) [required]\n\
+  --model PATH          Path to .phonon model file [required]\n\
   --host ADDR           Bind host (default: 127.0.0.1)\n\
   --port PORT           Bind port (default: 8080)\n\
-  --tokenizer DIR       Path to tokenizer directory (default: models/source/nvfp4-official/tokenizer-compat)\n\
+  --tokenizer DIR       Tokenizer directory (default: the directory holding --model)\n\
   --served-name NAME    Model name reported by /v1/models (default: qwen4-35b-a3b-nvfp4)\n\
   --kv-cache nvfp4|bf16 KV cache mode (default: nvfp4)\n\
   --context TOKENS      Context / KV cache length in tokens (default: 8192; 131072 for 128K)\n\
   --thinking on|off     Default thinking mode when request does not specify (env: PHONON_THINKING; default: on)\n\
+  -V, --version         Show version\n\
   -h, --help            Show this help";
 
 fn parse_thinking_flag(raw: &str) -> Option<bool> {
@@ -40,7 +40,7 @@ async fn main() -> ExitCode {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut model: Option<PathBuf> = None;
-    let mut tokenizer = PathBuf::from(DEFAULT_TOKENIZER);
+    let mut tokenizer: Option<PathBuf> = None;
     let mut model_id = "qwen4-35b-a3b-nvfp4".to_string();
     let mut kv_mode = KvMode::Nvfp4;
     let mut context = 8192usize;
@@ -60,6 +60,10 @@ async fn main() -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "-V" | "--version" => {
+                println!("phonon-server {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             "--host" => {
@@ -94,7 +98,7 @@ async fn main() -> ExitCode {
             }
             "--tokenizer" => {
                 match args.get(i + 1) {
-                    Some(v) => tokenizer = PathBuf::from(v),
+                    Some(v) => tokenizer = Some(PathBuf::from(v)),
                     None => {
                         eprintln!("phonon-server: --tokenizer requires a directory\n\n{USAGE}");
                         return ExitCode::FAILURE;
@@ -172,6 +176,13 @@ async fn main() -> ExitCode {
         }
     };
 
+    let tokenizer = match phonon_engine::tokenizer::resolve_tokenizer_dir(tokenizer.as_deref(), &model) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("phonon-server: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let tok = match Tok::load(&tokenizer) {
         Ok(t) => t,
         Err(e) => {

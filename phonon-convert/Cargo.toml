@@ -1,6 +1,6 @@
 [package]
 name = "phonon-convert"
-version = "0.0.0"
+version.workspace = true
 edition = "2024"
 description = "Phonon format v1 importer side: safetensors + hf_quant_config parsing"
 license = "MIT"

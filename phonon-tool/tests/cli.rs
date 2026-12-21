@@ -137,7 +137,7 @@ fn missing_file_errors() {
 }
 
 #[test]
-fn legacy_pp1_extension_warns_and_loads() {
+fn other_extension_loads_silently() {
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("model");
     build_synthetic_model(&model).unwrap();
@@ -156,17 +156,13 @@ fn legacy_pp1_extension_warns_and_loads() {
 
     let i = run(&["inspect", out.to_str().unwrap()]);
     assert!(i.ok, "inspect on .pp1 must succeed: {}", i.stderr);
-    assert!(
-        i.stderr.contains("deprecated") && i.stderr.contains(".phonon"),
-        "expected deprecation warning on stderr, got: {}",
-        i.stderr
-    );
+    assert!(!i.stderr.contains("pp1"), "no extension warning expected: {}", i.stderr);
 
     let v = run(&["verify", out.to_str().unwrap()]);
     assert!(v.ok, "verify on .pp1 must succeed: {}", v.stderr);
     assert!(
-        v.stderr.contains("deprecated"),
-        "expected deprecation warning on stderr, got: {}",
+        !v.stderr.contains("pp1"),
+        "no extension warning expected: {}",
         v.stderr
     );
 }

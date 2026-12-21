@@ -1,6 +1,6 @@
 [package]
 name = "phonon-server"
-version = "0.5.0"
+version.workspace = true
 edition = "2024"
 description = "OpenAI-compatible HTTP server for Phonon (Qwen4-35B-A3B-NVFP4)"
 

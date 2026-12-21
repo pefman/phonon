@@ -33,20 +33,8 @@ pub struct Pack {
 
 impl Pack {
     /// Open `path`: preheader checks → JSON header → section span checks.
-    /// Legacy `.pp1` files are accepted for backward compatibility with a
-    /// deprecation warning on stderr.
+    /// The file extension is not checked; only the header decides.
     pub fn open(path: &Path) -> Result<Pack> {
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("pp1"))
-            .unwrap_or(false)
-        {
-            eprintln!(
-                "warning: `.pp1` extension is deprecated (loading {}); rename to `.phonon` (Phonon format v1)",
-                path.display()
-            );
-        }
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
         let len = mmap.len();

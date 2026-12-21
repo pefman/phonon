@@ -1,6 +1,6 @@
 [package]
 name = "phonon-mmap"
-version = "0.0.0"
+version.workspace = true
 edition = "2024"
 description = "Zero-copy Phonon format v1 pack reader (mmap) with dual-hash verify"
 license = "MIT"
