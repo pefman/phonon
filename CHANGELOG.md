@@ -5,6 +5,8 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 ## [Unreleased]
 
 ### Added
+- Standard and extended benchmark suite (`scripts/bench.py`, offline tests in `scripts/test-bench.sh`): exact tokenizer-verified prompt lengths (`pp512`, `tg128`, `pp2048`, `pp8192`, `tg128@d8192`), streaming server latency percentiles (`chat-1k/256` TTFT/TPOT/ITL/E2E at p50/p90/p99), legacy golden continuity, system stats, and JSON + Markdown output. Supports both the unified CLI and legacy v1.0.0 binaries (`--bin`).
+- v1.0.0 reference baseline under the new standard suite (`docs/benchmarks/v1.0.0-standard-2026-12-21.md` and `.json`) and refreshed README Performance table.
 - `scripts/cloudbench.py`: runs the benchmark on a rented Vast.ai Blackwell GPU (offer filter and ranking, typed approval before renting, guaranteed destroy, time and price caps); results go to `docs/benchmarks/cloud/`. See docs/BENCHMARKING.md, "Cloud runs".
 - One program, `phonon`, with subcommands: `serve` (OpenAI-compatible server), `chat` (raw-prompt REPL), `run` (one-shot generation), `convert`, `inspect`, `verify` and `card`. Flag and environment variable names are unchanged.
 - `phonon serve` accepts the memory-tiering flags (`--vram-reserve`, `--max-vram`, `--ram-reserve`, `--max-ram`, `--vram-experts`, `--ram-experts`, `--ngram-location`, `--ngram-cache`, `--expert-profile`, `--calibrate`); before, the server read them only from `PHONON_*` variables.

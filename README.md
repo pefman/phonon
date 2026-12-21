@@ -104,15 +104,13 @@ Text only, one GPU, Linux only.
 
 ## Performance
 
-Current numbers for v1.0.1 (unchanged since v1.0.0; batch 1, NVFP4 KV cache):
+Starting with **v1.2.0**, Phonon reports speed under the new **standard benchmark suite** (exact tokenizer-verified prompt lengths, streaming server latencies, NVFP4 KV cache, greedy decoding; see [docs/BENCHMARKING.md](docs/BENCHMARKING.md)). **v1.0.0** has been backfilled under the new standard as the reference baseline; earlier pre-v1.2.0 logs remain in [docs/benchmarks/](docs/benchmarks/).
 
-| Metric | Speed |
-|---|---|
-| Decode | ~56 tok/s (61–62 tok/s on chat and 8K-context prompts) |
-| Prefill | ~1,340 tok/s on a 2K prompt, ~1,240 tok/s on 8K |
-| Time to first token | ~63 ms on short prompts |
+| Version | pp512 (tok/s) | tg128 (tok/s) | pp2048 (tok/s) | pp8192 (tok/s) | tg128@d8192 (tok/s) | TTFT 1K p50 (ms) | Full log |
+|---|---:|---:|---:|---:|---:|---:|---|
+| v1.0.0 | 969.5 | 59.04 | 1,272.7 | 1,000.0 | 55.28 | 759.9 | [v1.0.0-standard](docs/benchmarks/v1.0.0-standard-2026-12-21.md) |
 
-Measured on an RTX 5080 16 GB with 64 GB RAM. Results vary with GPU, host memory and prompt length. See [CHANGELOG.md](CHANGELOG.md) for the speed history by version and [docs/BENCHMARKING.md](docs/BENCHMARKING.md) to measure your own system.
+Reference machine: RTX 5080 16 GB, 64 GB DDR4. Results vary with GPU, host memory and prompt length. See [docs/BENCHMARKING.md](docs/BENCHMARKING.md) to measure your own system and [CHANGELOG.md](CHANGELOG.md) for version history.
 
 Later, and only if someone needs them: speculative decoding, a slim pack, the vision tower, multi-GPU.
 

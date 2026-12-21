@@ -34,11 +34,9 @@ MIN_CUDA = 12.8  # first CUDA with sm_120
 SUPPORTED = re.compile(r"^RTX (50[5-9]0( Ti)?|PRO 6000( Blackwell)?( (Server|Workstation|Max-Q)( Edition)?)?)$", re.IGNORECASE)
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# TODO(standard-suite): switch to the standard-suite runner from
-# docs/BENCHMARKING.md once it is on main. Override with --bench-cmd.
 DEFAULT_BENCH_CMD = (
-    "cargo run --release -p xtask -- bench --engine --full --label cloud-$PHONON_GPU_SLUG "
-    "--model $PHONON_PACK --kv-cache nvfp4 --out $PHONON_RESULTS"
+    "python3 scripts/bench.py --bin ./target/release/phonon --suite standard "
+    "--label cloud-$PHONON_GPU_SLUG --model $PHONON_PACK --kv-cache nvfp4 --out $PHONON_RESULTS"
 )
 
 
