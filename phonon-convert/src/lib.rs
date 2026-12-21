@@ -2,6 +2,7 @@
 //! model map + classification, plan building, slice conversion, and the
 //! synthetic fixture for tests.
 
+pub mod dflash2;
 pub mod fixture;
 pub mod model;
 pub mod quant_config;
