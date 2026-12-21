@@ -1,0 +1,21 @@
+{
+  "providers": {
+    "phonon": {
+      "baseUrl": "http://127.0.0.1:18082/v1",
+      "api": "openai-completions",
+      "apiKey": "phonon-local",
+      "models": [
+        {
+          "id": "qwen4-35b-a3b-nvfp4",
+          "name": "Qwen4 35B A3B NVFP4 (Phonon)",
+          "reasoning": true,
+          "input": [
+            "text"
+          ],
+          "contextWindow": 131072,
+          "maxTokens": 16384
+        }
+      ]
+    }
+  }
+}

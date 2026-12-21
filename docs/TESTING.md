@@ -94,7 +94,21 @@ systemd-run --user --scope --slice=background.slice \
 
 - **README speed table:** Every version's exit gate must also add that version's benchmark medians (prefill, decode, TTFT, hardware) and a link to its `docs/benchmarks/` file to the README roadmap speed table; earlier rows stay unchanged (append-only).
 
-## 6. Governance & decision log
+## 6. Agent harness gate (advisory in v0.5.1)
+
+End-to-end tests drive real coding-agent harnesses (`pi` and `opencode`) against a live `phonon-server` instance on port `18082` (`--context 131072`) using isolated repo-local configs under `tests/harness/` (user configs in `~/.pi` and `~/.config/opencode` are never touched).
+
+```bash
+systemd-run --user --scope --slice=background.slice \
+  ./scripts/logrun.sh "agent harness gate" ./scripts/harness-test.sh
+```
+
+- **Default mode (minimal prompt):** Uses a short system prompt and core tools (`read`, `edit`, `bash`/`shell`) via `pi --system-prompt ... --tools read,bash,edit --no-context-files` and `opencode run --agent minimal` (defined in `tests/harness/opencode-config/opencode.json`). This cuts prompt size from ~1,336 to ~799 tokens/turn on `pi` (1.67x) and from ~7,313 to ~1,474 tokens/turn on `opencode` (4.96x), keeping the full 20-case suite under ~13 minutes.
+- **Full-prompt mode:** Pass `--full-prompt` (`./scripts/harness-test.sh --full-prompt`) to test each harness with its stock system prompt and default tool set.
+- **Matrix (20 checks):** Both `--thinking on` and `--thinking off` server modes; direct API checks for server default + per-request `chat_template_kwargs: {"enable_thinking": bool}` streaming override + `reasoning_content` separation; and 4 headless sandbox tasks per harness (`read-file`, `edit-file`, `shell-cmd`, `multi-turn`).
+- **Tier:** **Advisory** in v0.5.1 (eligible for promotion to hard gate per §7 after >= 3 consecutive green runs).
+
+## 7. Governance & decision log
 
 - **Changing any gate limit or tier requires explicit owner sign-off** (PLAN.md §9.5).
 - Never loosen a gate to hide a bug; every change must cite measured evidence and be logged below with date and owner approval.
@@ -103,3 +117,4 @@ systemd-run --user --scope --slice=background.slice \
 ### Decision log
 
 - **2026-12-21 (approved by Peter):** Replaced the initial v0.2.0 golden gates (T1 192/192 exact tokens, T2 0.25 nats across all steps incl. post-divergence, T3 108/108 preview pairs, T3b 0.25 across all 40 layers) with the active G1a–G1e, G2 (`check_logprobs_close` + prefix ≥ 10), G3 (shared-context logprob mean/max), G4 (early router L00/L01 ≤ 0.10), and G5 (full-depth diagnostics) table above, based on the measured 40-layer W4A4 1-ULP sensitivity floor and industry practice. Superseded tier table retained for history in `docs/superpowers/specs/2026-12-21-phase2-engine-design.md §6`.
+- **2026-12-21 (approved by Peter):** Added §6 Agent harness gate (`scripts/harness-test.sh`, `pi` + `opencode`, thinking on/off, default minimal system prompt with optional `--full-prompt`) as an advisory gate in v0.5.1.

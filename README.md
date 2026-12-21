@@ -53,10 +53,16 @@ cargo build --release
 # Run one-shot generation, interactive REPL, or OpenAI-compatible server (--model is required)
 ./target/release/phonon --model models/packs/qwen4-35b-a3b-nvfp4.phonon run "Explain what a phonon is."
 ./target/release/phonon --model models/packs/qwen4-35b-a3b-nvfp4.phonon --max-tokens 256
-./target/release/phonon-server --model models/packs/qwen4-35b-a3b-nvfp4.phonon --port 8080 --context 8192  # 131072 for 128K
+./target/release/phonon-server --model models/packs/qwen4-35b-a3b-nvfp4.phonon --port 8080 --context 131072 --thinking on  # or --thinking off / PHONON_THINKING=off
 ```
 
 The v1 checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (Apache 2.0). Weights are not in this repository. A full conversion of that checkpoint finished in 89 s and wrote a 42.83 GiB pack (`docs/benchmarks/v0.1.0-ca0c9b1.md`). Two runs were byte-identical.
+
+### OpenAI-compatible server (`phonon-server`)
+
+- **Endpoints:** `GET /health`, `GET /v1/models` (reports `context_length` and `max_model_len`), `POST /v1/chat/completions` (JSON and SSE streaming, including `stream_options: {"include_usage": true}`).
+- **Thinking on/off:** Set the startup default with `--thinking on|off` (or `PHONON_THINKING=on|off`, default `on`), or override per request via `chat_template_kwargs: {"enable_thinking": false}` (or `reasoning_effort`). Thinking text is returned in `reasoning_content` (and SSE `delta.reasoning_content`), separate from the final answer in `content`.
+- **Tool calling:** Supports OpenAI `tools`, `tool_choice`, assistant `tool_calls`, and `role: "tool"` messages (both JSON and streaming) using Qwen4's native chat template and XML tool-call format. Verified end-to-end with `pi` and `opencode` via `./scripts/harness-test.sh`.
 
 ## Design
 

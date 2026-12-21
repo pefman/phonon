@@ -356,6 +356,7 @@ async fn handle_chat_completions(
                     }
                 }
 
+                let tools_count = tools_bg.len();
                 let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
                 let mut parsed = parser.feed(&raw_text);
                 let tail = parser.finish();
@@ -395,6 +396,7 @@ async fn handle_chat_completions(
                     reasoning_content,
                     tool_calls,
                 };
+                eprintln!("phonon-server: req={} stream=false effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}", req_id_bg, effort.as_str(), tools_count, prompt_len, total_gen, msg.tool_calls.as_ref().map(|v| v.len()).unwrap_or(0), finish_reason);
                 Ok((msg, prompt_len, total_gen, finish_reason))
             },
         )
@@ -469,7 +471,8 @@ async fn handle_chat_completions(
             let mut prev_text = String::new();
             let mut hit_stop = false;
             let mut completion_tokens = 0usize;
-            let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
+            let tools_count = tools_bg.len();
+                let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
             let mut next_stream_tool_idx = 0usize;
 
             let gen_opts = GenerateOpts {
@@ -569,7 +572,7 @@ async fn handle_chat_completions(
 
             if include_usage {
                 let usage_chunk = ChatCompletionChunk {
-                    id: req_id_bg,
+                    id: req_id_bg.clone(),
                     object: "chat.completion.chunk",
                     created,
                     model: model_bg,
@@ -585,6 +588,7 @@ async fn handle_chat_completions(
                 }
             }
 
+            eprintln!("phonon-server: req={} stream=true effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}", req_id_bg, effort.as_str(), tools_count, prompt_tokens, completion_tokens, parser.tool_call_count(), finish_reason);
             let _ = tx.send(Event::default().data("[DONE]"));
         });
 
