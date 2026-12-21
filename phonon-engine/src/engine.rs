@@ -624,6 +624,242 @@ impl Engine {
 }
 
 /// Compute exact log_softmax over `logits` and return `(argmax_id, rank1_logprob, top5)`.
+
+/// Outputs of isolated single-op / single-layer probes fed with golden reference inputs
+/// (`docs/TESTING.md` gates G1b, G1d, G1e).
+#[derive(Debug, Clone)]
+pub struct IsolatedGoldenProbes {
+    /// G1b: layer-0 router logits `[t, 256]` from golden `c000_l000_out`.
+    pub router_l000: Vec<f32>,
+    /// G1d: `ple_ple` `[t, 8192]` from golden `c000_l000_out` + golden `c000_router_l000`
+    /// through L0 W4A4 MoE + L1 PLE.
+    pub ple_ple: Vec<f32>,
+    /// G1e: `l003_out` `[t, 8192]` from golden `c000_l002_out` + golden `c000_router_l002`
+    /// through L2 W4A4 MoE + L3 QSA.
+    pub l003_out: Vec<f32>,
+}
+
+impl Engine {
+    /// Run isolated single-layer golden probes (G1b, G1d, G1e) without mutating engine state.
+    pub fn probe_isolated_layers(
+        &self,
+        prompt_ids: &[u32],
+        golden_l000_out: &[f32],
+        golden_router_l000: &[f32],
+        golden_l002_out: &[f32],
+        golden_router_l002: &[f32],
+    ) -> EngineResult<IsolatedGoldenProbes> {
+        let t = prompt_ids.len();
+        let h = self.reg.dims.hidden_size;
+        let hc = self.reg.dims.hc_count;
+        let hdim = hc * h;
+        let lowrank = self.reg.dims.hc_lowrank;
+        let eps = self.reg.dims.rms_norm_eps;
+        let inter = self.reg.dims.moe_intermediate_size;
+        let sh_inter = self.reg.dims.shared_expert_intermediate_size;
+        let num_experts = self.reg.dims.num_experts;
+        let top_k = self.reg.dims.num_experts_per_tok;
+
+        // Helper: run MLP block (HC mix + W4A4 routed experts using forced router logits + shared expert + HC combine).
+        let run_mlp_from_golden = |li: usize, hidden_in: &[f32], forced_rlogits: &[f32]| -> EngineResult<(Vec<f32>, Vec<f32>)> {
+            let layer = &self.reg.layers[li];
+            let (mlp_in, mlp_normed) = hc_mix_cpu(
+                hidden_in,
+                self.f32_w(&layer.mlp_hc.hc_norm),
+                self.f32_w(&layer.mlp_hc.input_mix_weight_down),
+                self.f32_w(&layer.mlp_hc.input_mix_weight_up),
+                t,
+                hc,
+                h,
+                lowrank,
+                eps,
+            );
+            let rlogits = self.linear(&layer.moe_dense.router_gate, &mlp_in, t, num_experts, h)?;
+
+            let mut mlp_out = vec![0.0f32; t * h];
+            for tok in 0..t {
+                let row_logits = &forced_rlogits[tok * num_experts..(tok + 1) * num_experts];
+                let (eids, eweights) = topk_softmax(row_logits, top_k, true);
+                let x_tok = &mlp_in[tok * h..(tok + 1) * h];
+                let out_tok = &mut mlp_out[tok * h..(tok + 1) * h];
+                for (&eid, &ew) in eids.iter().zip(eweights.iter()) {
+                    let erec = self
+                        .weights
+                        .expert_record(li, eid as usize)
+                        .ok_or_else(|| EngineError::Invalid(format!("missing expert ({li}, {eid})")))?;
+                    let (gc, gs) = self.weights.expert_slices(&erec.gate)?;
+                    let (uc, us) = self.weights.expert_slices(&erec.up)?;
+                    let (dc, ds) = self.weights.expert_slices(&erec.down)?;
+                    let e_out = eval_w4a4_expert(
+                        x_tok,
+                        &ExpertProjView {
+                            codes: gc,
+                            scales_tiled: gs,
+                            scale2: erec.gate.scale2,
+                            input_scale: erec.gate.input_scale,
+                        },
+                        &ExpertProjView {
+                            codes: uc,
+                            scales_tiled: us,
+                            scale2: erec.up.scale2,
+                            input_scale: erec.up.input_scale,
+                        },
+                        &ExpertProjView {
+                            codes: dc,
+                            scales_tiled: ds,
+                            scale2: erec.down.scale2,
+                            input_scale: erec.down.input_scale,
+                        },
+                        h,
+                        inter,
+                    )?;
+                    for i in 0..h {
+                        out_tok[i] += ew * e_out[i];
+                    }
+                }
+            }
+
+            let sg = self.linear(&layer.moe_dense.shared_gate_proj, &mlp_in, t, sh_inter, h)?;
+            let su = self.linear(&layer.moe_dense.shared_up_proj, &mlp_in, t, sh_inter, h)?;
+            let smid = silu_and_mul_cpu(&sg, &su);
+            let sd = self.linear(&layer.moe_dense.shared_down_proj, &smid, t, h, sh_inter)?;
+            let sgate = self.linear(&layer.moe_dense.shared_expert_gate, &mlp_in, t, 1, h)?;
+            for tok in 0..t {
+                let g_val = sigmoid(sgate[tok]);
+                for i in 0..h {
+                    mlp_out[tok * h + i] += g_val * sd[tok * h + i];
+                }
+            }
+
+            let hidden_out = hc_combine_cpu(
+                hidden_in,
+                &mlp_normed,
+                &mlp_out,
+                self.f32_w(layer.mlp_hc.block_inject_weight.as_ref().unwrap()),
+                t,
+                hc,
+                h,
+            );
+            Ok((rlogits, hidden_out))
+        };
+
+        // G1b + G1d: L0 hc_mix + router + W4A4 MoE -> L1 PLE
+        let (router_l000, h_after_l0) = run_mlp_from_golden(0, golden_l000_out, golden_router_l000)?;
+        let ple = self.reg.layers[1]
+            .ple
+            .as_ref()
+            .ok_or_else(|| EngineError::Invalid("missing PLE at layer 1".into()))?;
+        let mut ple_state = PleState::new(
+            hdim,
+            self.reg.dims.ple_conv_kernel_size,
+            self.reg.dims.ngram_size,
+            self.reg.dims.eos_token_id,
+        );
+        let ngram_info = self
+            .weights
+            .ngram_info()
+            .ok_or_else(|| EngineError::Invalid("missing ngram header info".into()))?
+            .clone();
+        let ids = compute_ngram_ids(
+            prompt_ids,
+            &ple_state.ngram_context,
+            self.reg.dims.eos_token_id,
+            self.reg.dims.heads_per_ngram,
+            &ngram_info.layer_multipliers,
+            &ngram_info.heads_vocab_sizes,
+            &ngram_info.heads_offsets,
+        );
+        let num_heads = (self.reg.dims.ngram_size - 1) * self.reg.dims.heads_per_ngram;
+        let shard_rows = ngram_info.shard_shape[0];
+        let head_dim = ngram_info.shard_shape[1];
+        let ple_emb = lookup_ngram_embeddings(
+            &ids,
+            num_heads,
+            shard_rows,
+            head_dim,
+            ngram_info.embedding_weight_scale,
+            |s| self.weights.tensor_bytes(&ple.ngram_shards[s]).expect("ngram shard").1,
+        );
+        let key = self.linear(&ple.key_proj, &ple_emb, t, hdim, h)?;
+        let val = self.linear(&ple.value_proj, &ple_emb, t, h, h)?;
+        let (gated, conv_in) = ple_gate_cpu(
+            &key,
+            &val,
+            &h_after_l0,
+            self.f32_w(&ple.norm_key),
+            self.f32_w(&ple.norm_query),
+            self.f32_w(&ple.norm_conv),
+            t,
+            hc,
+            h,
+            eps,
+        );
+        let conv_w = self.f32_w(&ple.conv1d_weight).to_vec();
+        let ple_ple = ple_dilated_conv_seq(&mut ple_state, &conv_in, &conv_w, &gated, &h_after_l0, t);
+
+        // G1e: L2 W4A4 MoE -> L3 QSA
+        let (_router_l002, h_after_l2) = run_mlp_from_golden(2, golden_l002_out, golden_router_l002)?;
+        let l3 = &self.reg.layers[3];
+        let (attn_in, attn_normed) = hc_mix_cpu(
+            &h_after_l2,
+            self.f32_w(&l3.attn_hc.hc_norm),
+            self.f32_w(&l3.attn_hc.input_mix_weight_down),
+            self.f32_w(&l3.attn_hc.input_mix_weight_up),
+            t,
+            hc,
+            h,
+            lowrank,
+            eps,
+        );
+        let q = l3
+            .qsa
+            .as_ref()
+            .ok_or_else(|| EngineError::Invalid("missing QSA at layer 3".into()))?;
+        let qsa_cfg = QsaConfig::qwen4_default();
+        let mut kv = KvCache::new(
+            self.opts.kv_mode,
+            qsa_cfg.num_kv_heads,
+            qsa_cfg.head_dim,
+            self.opts.max_seq_len,
+            qsa_cfg.indexer_compress_ratio,
+            qsa_cfg.indexer_head_dim,
+        );
+        let positions_3d: Vec<[u32; 3]> = (0..t).map(|p| [p as u32, p as u32, p as u32]).collect();
+        let q_gate = self.linear(&q.q_proj, &attn_in, t, 8192, h)?;
+        let k = self.linear(&q.k_proj, &attn_in, t, 512, h)?;
+        let v = self.linear(&q.v_proj, &attn_in, t, 512, h)?;
+        let q_norm_w = self.f32_w(&q.q_norm).to_vec();
+        let k_norm_w = self.f32_w(&q.k_norm).to_vec();
+        let core = qsa_core_forward(
+            &qsa_cfg,
+            &mut kv,
+            &q_gate,
+            &k,
+            &v,
+            &q_norm_w,
+            &k_norm_w,
+            &positions_3d,
+            t,
+        );
+        let attn_out = self.linear(&q.o_proj, &core, t, h, 4096)?;
+        let l003_out = hc_combine_cpu(
+            &h_after_l2,
+            &attn_normed,
+            &attn_out,
+            self.f32_w(l3.attn_hc.block_inject_weight.as_ref().unwrap()),
+            t,
+            hc,
+            h,
+        );
+
+        Ok(IsolatedGoldenProbes {
+            router_l000,
+            ple_ple,
+            l003_out,
+        })
+    }
+}
+
 pub fn sample_greedy_top5(logits: &[f32]) -> (u32, f32, Vec<(u32, f32)>) {
     let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum_exp = 0.0f64;
