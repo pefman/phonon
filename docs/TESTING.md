@@ -1,0 +1,103 @@
+# Phonon Testing Guide
+
+Single source of truth for how Phonon is tested, graded, and benchmarked.
+Referenced by `AGENTS.md`, `PLAN.md §9.5`, and `docs/superpowers/specs/2026-12-21-phase2-engine-design.md §6`.
+
+---
+
+## 1. Workspace test gate (every change)
+
+```bash
+cargo test --workspace --locked
+```
+
+- Hermetic unit and integration tests must pass with zero skips on every commit and in CI.
+- Real-pack and full-model GPU tests are marked `#[ignore]` so the default workspace gate stays fast and safe in any terminal.
+
+## 2. Real-pack and GPU test rules (Linux dev machine)
+
+The dev box has 62 GiB RAM, 8 GiB swap, an RTX 5080 (16 GiB VRAM), and `systemd-oomd` enabled on `app.slice` (graphical terminals die at >60% memory PSI for 10s).
+
+1. **Stop any other GPU server first** (wrapper-first so the supervisor does not respawn it):
+   ```bash
+   pkill -f serve.server; pkill -f 'other-gpu-server'
+   pgrep -af 'other-gpu-server'   # must return nothing
+   ```
+2. **Run outside `app.slice`** — either from a TTY/SSH session, or wrapped in `background.slice`:
+   ```bash
+   systemd-run --user --scope --slice=background.slice <command>
+   ```
+3. **Run serially.** Real-pack tests hold ~18 GiB host RAM each (`REAL_PACK_LOCK` serializes `phonon-convert/tests/slice.rs`). Always pass `-- --test-threads=1` for `--ignored` suites.
+
+## 3. Golden-output harness
+
+The golden reference is a frozen capture from vLLM (`0.36.0rc1.dev461+gdd32042a1`, RTX 5090, no offload) on `nvidia/Qwen4-35B-A3B-NVFP4`:
+`tests/golden/vllm-0.36.0rc1.dev461-qwen4-nvfp4/` (3 prompts × 64 greedy tokens + prompt-0 hook dumps across calls 0–3).
+
+- **Frozen artifacts:** `tests/golden/` and `docs/spec/pp1.md` are never edited.
+- **Expert path under test:** W4A4 NVFP4 (`E2M1` + `E4M3` per-16 scales + checkpoint `input_scale`), with NVFP4 KV cache on the 10 QSA layers (`--kv nvfp4` default; `--kv bf16` debug switch).
+
+### Running the golden suite
+
+```bash
+systemd-run --user --scope --slice=background.slice \
+  cargo xtask golden --kv nvfp4
+```
+
+Optional flags: `--trace DIR`, `--engine-pack PATH`, `--tokenizer DIR`, `--kv nvfp4|bf16`.
+
+### Active v0.2.0 gate table (approved by owner 2026-12-21)
+
+| Gate | Tier | Metric | Hard Limit | v0.2.0 Baseline | What bugs it catches |
+|---|---|---|---|---|---|
+| **G1a** | **HARD** | Isolated `embed` & `ple_kv_proj` rel L2 (prompt 0, call 0) | `embed == 0`, `ple_kv_proj <= 0.005` | `0.00000`, `0.00181` | Wrong tokenizer IDs, n-gram hash/EOS clamping, FP8 scale bug, bad BF16 GEMM |
+| **G1b** | **HARD** | Isolated `L0 hc_mix + router_l000` fed with golden `c000_l000_out` | `rel_l2 <= 0.005` and `max <= 2 ULP` (BF16) | `0.00176`, `100% <= 1 ULP` | Wrong GroupedGemmaRMSNorm (`1+w`), HC low-rank/silu/sigmoid, router weights |
+| **G1c** | **HARD** | `L0 GDN` (`l000_out` max rel L2, prompt 0 calls 0–3) | `<= 0.010` | `0.00491` | Wrong conv1d causal shift/state, L2-norm, `A_log`/`dt_bias` softplus, delta rule, gated RMSNorm |
+| **G1d** | **HARD** | Isolated `L0 W4A4 MoE + L1 PLE` (`ple_ple` rel L2 from golden `c000_l000_out` + `c000_router_l000`) | `<= 0.020` | `0.00950` (W4A16 gives `0.0253`) | Distinguishes W4A4 from W4A16; catches bad E2M1/E4M3 scales, swapped gate/up/down, shared expert, PLE conv |
+| **G1e** | **HARD** | Isolated `L2-MLP + L3-QSA` (`l003_out` rel L2 from golden `c000_l002_out` + `c000_router_l002`) | `<= 0.030` | `0.01711` | Wrong Q/gate split, Q/K GemmaRMSNorm, partial mRoPE, causal mask, NVFP4 KV cache quant/dequant |
+| **G2** | **HARD** | Free-running vLLM `check_logprobs_close` (3 prompts × 64 steps) | Mutual top-5 containment at first mismatch **and** exact prefix `>= 10` tokens on every prompt | 3/3 PASS (prefixes 17, 26, 64; 5/5 exact top-5 at both divergences) | Standard cross-engine greedy check; any wrong RoPE, norm, or weight breaks top-5 within 1–3 tokens |
+| **G3** | **HARD** | Shared-context rank-1 logprob `|delta|` (all pre-divergence steps) | `mean <= 0.15` nats, `max <= 0.75` nats | `mean = 0.057`, `max = 0.542` nats | Bounds logit calibration on identical context without comparing post-divergence sentences |
+| **G4** | **HARD** | Early-layer router logits `router_l000` & `router_l001` max `|delta|` (calls 0–3) | `<= 0.10` | `0.035` (L00), `0.047` (L01) | Catches router/HC drift before 40-layer W4A4 amplification |
+| **G5** | **DIAG** | Full-depth drift (`l039_out` rel L2, L00–L39 router max `|delta|`, T3 preview, exact tokens/192, ranks 2–5) | Logged, not hard-gated | `0.207`, `0.850`, `40/108`, `112/192` | Regression baseline for v0.3.0 hand-written grouped NVFP4 GEMM |
+
+## 4. Rationale, physics floor, and industry sources
+
+### Measured W4A4 1-ULP sensitivity floor (2026-12-21)
+
+Every individual op in Phonon v0.2.0 matches vLLM to ~1 BF16 rounding step (`embed == 0`, `hc_mix + router <= 1 ULP`, `GDN = 0.49%`, isolated `L0 W4A4 MoE + L1 PLE = 0.95%`, isolated `L2-MLP + L3-QSA = 1.71%`). However, 4-bit E2M1 activation quantization amplifies 1-ULP BF16 differences across 40 MoE layers:
+
+- A single 1-ULP BF16 nudge entering layer-0 experts flips E2M1 rounding boundaries and shifts layer-0 expert output by ~5.6%.
+- **Self-vs-self proof:** running Phonon against *itself* with forced golden routing and a single extra BF16 rounding on `mlp_in` yields `l039_out rel_l2 = 0.10235` and `max router |delta| = 0.56720` — larger than Phonon-vs-vLLM forced-router drift (`0.09930` / `0.43354`) and more than 2× over the original `0.25` router limit.
+- Matching 64 free-running greedy tokens across an independent engine without copying cuBLAS/Triton reduction order bit-for-bit is physically unachievable on 40-layer W4A4.
+
+### Established engine testing standards
+
+- **vLLM `check_logprobs_close` & `check_logprobs_shift`** ([`tests/models/utils.py`](https://github.com/vllm-project/vllm/blob/main/tests/models/utils.py)): accepts a greedy token mismatch across engines when each engine's pick is inside the other's top-k logprobs (default `k=5`), then `break`s immediately because subsequent tokens are on a different context. Logprob shifts are bounded only on shared-context positions.
+- **Thinking Machines Lab** ([*Defeating Nondeterminism in LLM Inference*](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/)) & **vLLM Batch Invariance** ([docs](https://docs.vllm.ai/en/latest/features/batch_invariance/)): even the *same* vLLM server at `temperature=0` produced 80 unique completions out of 1,000 runs from floating-point reduction-order differences; vLLM requires opt-in `VLLM_BATCH_INVARIANT=1` kernels for self-determinism.
+- **vLLM NVFP4 / FP8 kernel tolerances** (`tests/kernels/moe/test_nvfp4_moe.py`, `test_flashinfer_cutedsl_nvfp4_moe.py`, `test_trtllm_nvfp4_moe.py`, `test_block_fp8.py`): single NVFP4 MoE layers are tested at `atol=0.03–0.2, rtol=0.1–0.2, cosine > 0.99`; block FP8 MoE at `atol=0.035, rtol=0.035`.
+- **llama.cpp** ([`tests/test-backend-ops.cpp`](https://github.com/ggml-org/llama.cpp/blob/master/tests/test-backend-ops.cpp), [`tools/perplexity/README.md`](https://github.com/ggml-org/llama.cpp/blob/master/tools/perplexity/README.md)): per-op NMSE checks plus perplexity delta / KL divergence / correct-token probability shifts over a fixed context.
+- **SGLang** ([evaluating new models](https://docs.sglang.io/docs/developer_guide/evaluating_new_models)) & **TensorRT-LLM** ([precision reference](https://nvidia.github.io/TensorRT-LLM/reference/precision.html)): benchmark accuracy retention (MMLU, GSM8K, etc.), perplexity, and per-layer cosine/relative error.
+
+## 5. Benchmark protocol (PLAN.md §6)
+
+Speed history is append-only under `docs/benchmarks/vX.Y.Z-<commit>.md`.
+
+```bash
+systemd-run --user --scope --slice=background.slice \
+  cargo xtask bench --label v0.2.0-<sha> --engine
+```
+
+- **Fixed prompt set:** the 3 golden prompts (additions documented in the entry).
+- **Sampling:** 3 warmups + median of 5 timed runs.
+- **Recorded fields:** hardware snapshot (GPU, driver, CPU, threads, RAM, kernel, CUDA toolkit, UTC date), all 8 metrics (`prefill tok/s`, `decode tok/s (batch 1)`, `time-to-first-token`, `load->first-token`, `expert residency %`, `swap rate`, `VRAM high-water`, `RAM high-water`), delta vs previous version (or `baseline` for v0.2.0), and observed golden gate margins.
+- Every speed improvement (v0.3.0+) ships with an OPT note in `docs/notes/OPT-<n>-<slug>.md`.
+
+## 6. Governance & decision log
+
+- **Changing any gate limit or tier requires explicit owner sign-off** (PLAN.md §9.5).
+- Never loosen a gate to hide a bug; every change must cite measured evidence and be logged below with date and owner approval.
+- Diagnostic → hard promotion requires ≥ 3 consecutive green runs and ≥ 2× headroom.
+
+### Decision log
+
+- **2026-12-21 (approved by Peter):** Replaced the initial v0.2.0 golden gates (T1 192/192 exact tokens, T2 0.25 nats across all steps incl. post-divergence, T3 108/108 preview pairs, T3b 0.25 across all 40 layers) with the active G1a–G1e, G2 (`check_logprobs_close` + prefix ≥ 10), G3 (shared-context logprob mean/max), G4 (early router L00/L01 ≤ 0.10), and G5 (full-depth diagnostics) table above, based on the measured 40-layer W4A4 1-ULP sensitivity floor and industry practice. Superseded tier table retained for history in `docs/superpowers/specs/2026-12-21-phase2-engine-design.md §6`.
