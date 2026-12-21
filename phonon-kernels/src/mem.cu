@@ -112,3 +112,10 @@ extern "C" int phonon_cuda_event_record(void* event, void* stream) {
     return static_cast<int>(cudaEventRecord(
         static_cast<cudaEvent_t>(event), static_cast<cudaStream_t>(stream)));
 }
+
+extern "C" int phonon_cuda_mem_get_info(size_t* free_bytes, size_t* total_bytes) {
+    if (free_bytes == nullptr || total_bytes == nullptr) return 1;
+    *free_bytes = 0;
+    *total_bytes = 0;
+    return static_cast<int>(cudaMemGetInfo(free_bytes, total_bytes));
+}

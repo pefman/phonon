@@ -23,6 +23,13 @@ impl std::fmt::Display for CudaError {
     }
 }
 
+impl CudaError {
+    /// Returns true when the CUDA error is cudaErrorMemoryAllocation (2).
+    pub const fn is_oom(self) -> bool {
+        self.0 == 2
+    }
+}
+
 impl std::error::Error for CudaError {}
 
 /// Returns true when compiled with nvcc / CUDA support (`phonon_has_cuda`).
@@ -207,6 +214,7 @@ mod cuda {
         fn phonon_cuda_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
         fn phonon_cuda_memset_async(dst: *mut c_void, value: i32, bytes: usize, stream: *mut c_void) -> i32;
         fn phonon_cuda_sync() -> i32;
+        fn phonon_cuda_mem_get_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
         fn phonon_cuda_stream_create(out: *mut *mut c_void) -> i32;
         fn phonon_cuda_stream_destroy(stream: *mut c_void) -> i32;
         fn phonon_cuda_stream_sync(stream: *mut c_void) -> i32;
@@ -497,6 +505,14 @@ mod cuda {
 
     pub fn sync() -> Result<(), CudaError> {
         check(unsafe { phonon_cuda_sync() })
+    }
+
+    /// Query (free_bytes, total_bytes) of current CUDA device VRAM via cudaMemGetInfo.
+    pub fn mem_get_info() -> Result<(usize, usize), CudaError> {
+        let mut free: usize = 0;
+        let mut total: usize = 0;
+        check(unsafe { phonon_cuda_mem_get_info(&mut free, &mut total) })?;
+        Ok((free, total))
     }
 
     pub fn hello_inplace(buf: &mut [f32]) -> Result<(), CudaError> {
@@ -861,6 +877,9 @@ mod cuda {
     pub fn sync() -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
+    pub fn mem_get_info() -> Result<(usize, usize), CudaError> {
+        Err(CudaError(-1))
+    }
     pub fn hello_inplace(_buf: &mut [f32]) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
@@ -925,7 +944,7 @@ mod cuda {
 }
 
 pub use cuda::{
-    alloc_bytes, alloc_pinned_bytes, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
+    alloc_bytes, alloc_pinned_bytes, mem_get_info, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
     download_bytes, download_f32, event_record, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
     hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, linear_bf16_w_dev_async, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
     moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,
@@ -994,5 +1013,20 @@ mod tests {
         copy_d2h_async(&dev, 0, h_dst.as_mut_slice(), &s_read).expect("d2h_async");
         stream_sync(&s_read).expect("stream_sync");
         assert_eq!(h_src.as_slice(), h_dst.as_slice());
+    }
+
+    #[test]
+    fn mem_get_info_reports_vram_and_oom_helper() {
+        assert!(CudaError(2).is_oom());
+        assert!(!CudaError(0).is_oom());
+        assert!(!CudaError(1).is_oom());
+        if !has_cuda() {
+            assert_eq!(mem_get_info(), Err(CudaError(-1)));
+            return;
+        }
+        let (free, total) = mem_get_info().expect("mem_get_info");
+        assert!(free > 0, "expected positive free VRAM, got {free}");
+        assert!(free <= total, "expected free ({free}) <= total ({total})");
+        assert!(total >= 1024 * 1024 * 1024, "expected >= 1 GiB total VRAM, got {total}");
     }
 }
