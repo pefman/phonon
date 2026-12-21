@@ -5,6 +5,7 @@ pub mod cli;
 pub mod tier_flags;
 pub mod openai;
 pub mod parser;
+pub mod progress;
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +39,8 @@ static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<Mutex<Engine>>,
+    /// Live stderr progress line (disabled unless enabled by the CLI).
+    pub progress: Arc<progress::Progress>,
     pub tok: Arc<Tok>,
     pub model_id: String,
     pub max_seq_len: usize,
@@ -61,6 +64,7 @@ impl AppState {
         let im_end_id = tok.token_to_id("<|im_end|>");
         Self {
             engine: Arc::new(Mutex::new(engine)),
+            progress: progress::Progress::disabled(),
             tok: Arc::new(tok),
             model_id: model_id.into(),
             max_seq_len,
@@ -299,6 +303,7 @@ async fn handle_chat_completions(
 
     if !stream {
         let engine_arc = state.engine.clone();
+        let progress = state.progress.clone();
         let tok_arc = state.tok.clone();
         let req_id_bg = req_id.clone();
         let tools_bg = active_tools;
@@ -309,7 +314,9 @@ async fn handle_chat_completions(
                     .encode_ids(&prompt_text)
                     .map_err(|e| format!("tokenize: {e}"))?;
                 let prompt_len = prompt_ids.len();
+                let ticket = progress.enqueue();
                 let mut eng = engine_arc.blocking_lock();
+                let rp = progress.begin(ticket, prompt_len);
                 let eos_id = eng.eos_token_id();
                 let gen_opts = GenerateOpts {
                     max_tokens,
@@ -327,6 +334,7 @@ async fn handle_chat_completions(
                     gen_opts,
                     &mut HookBus::disabled(),
                     |tid, _lp| {
+                        rp.token();
                         total_gen += 1;
                         if tid == eos_id || Some(tid) == im_end_id {
                             hit_stop = true;
@@ -398,7 +406,8 @@ async fn handle_chat_completions(
                     reasoning_content,
                     tool_calls,
                 };
-                eprintln!("phonon-server: req={} stream=false effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}", req_id_bg, effort.as_str(), tools_count, prompt_len, total_gen, msg.tool_calls.as_ref().map(|v| v.len()).unwrap_or(0), finish_reason);
+                rp.finish();
+                progress.log_line(&format!("phonon-server: req={} stream=false effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}", req_id_bg, effort.as_str(), tools_count, prompt_len, total_gen, msg.tool_calls.as_ref().map(|v| v.len()).unwrap_or(0), finish_reason));
                 Ok((msg, prompt_len, total_gen, finish_reason))
             },
         )
@@ -430,6 +439,7 @@ async fn handle_chat_completions(
     } else {
         let (tx, rx) = mpsc::unbounded_channel::<Event>();
         let engine_arc = state.engine.clone();
+        let progress = state.progress.clone();
         let tok_arc = state.tok.clone();
         let req_id_bg = req_id.clone();
         let model_bg = model.clone();
@@ -445,7 +455,9 @@ async fn handle_chat_completions(
             };
             let prompt_tokens = prompt_ids.len();
 
+            let ticket = progress.enqueue();
             let mut eng = engine_arc.blocking_lock();
+            let rp = progress.begin(ticket, prompt_tokens);
             let eos_id = eng.eos_token_id();
 
             let init_chunk = ChatCompletionChunk {
@@ -489,6 +501,7 @@ async fn handle_chat_completions(
                 gen_opts,
                 &mut HookBus::disabled(),
                 |tid, _lp| {
+                    rp.token();
                     completion_tokens += 1;
                     if tid == eos_id || Some(tid) == im_end_id {
                         hit_stop = true;
@@ -590,7 +603,8 @@ async fn handle_chat_completions(
                 }
             }
 
-            eprintln!("phonon-server: req={} stream=true effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}", req_id_bg, effort.as_str(), tools_count, prompt_tokens, completion_tokens, parser.tool_call_count(), finish_reason);
+            rp.finish();
+            progress.log_line(&format!("phonon-server: req={} stream=true effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}", req_id_bg, effort.as_str(), tools_count, prompt_tokens, completion_tokens, parser.tool_call_count(), finish_reason));
             let _ = tx.send(Event::default().data("[DONE]"));
         });
 

@@ -28,6 +28,7 @@ Options:
   --kv-cache <nvfp4|bf16>        KV cache mode (default: nvfp4)
   --context <TOKENS>             Context / KV cache length in tokens (default: 8192; 131072 for 128K)
   --thinking <on|off>            Default thinking mode when request does not specify (env PHONON_THINKING; default: on)
+  --progress <on|off>            Live per-request progress line on stderr (env PHONON_PROGRESS; default: on when stderr is a terminal)
 
 Memory tiering:
 {TIER_FLAGS_HELP}
@@ -73,6 +74,16 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
     let mut model_id = "qwen4-35b-a3b-nvfp4".to_string();
     let mut kv_mode = KvMode::Nvfp4;
     let mut context = 8192usize;
+    let mut progress_mode: Option<bool> = match std::env::var("PHONON_PROGRESS") {
+        Ok(val) => match crate::progress::parse_mode(&val) {
+            Some(b) => Some(b),
+            None => {
+                eprintln!("phonon-server: invalid PHONON_PROGRESS value: {val:?} (expected on|off)");
+                return ExitCode::FAILURE;
+            }
+        },
+        Err(_) => None,
+    };
     let mut default_thinking = match std::env::var("PHONON_THINKING") {
         Ok(val) if !val.trim().is_empty() => match parse_thinking_flag(&val) {
             Some(b) => b,
@@ -177,6 +188,17 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                 }
                 i += 2;
             }
+            "--progress" => {
+                match args.get(i + 1).and_then(|s| crate::progress::parse_mode(s)) {
+                    Some(b) => progress_mode = Some(b),
+                    None => {
+                        let other = args.get(i + 1);
+                        eprintln!("phonon-server: invalid --progress value: {other:?} (expected on|off)\n\n{usage}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             "--thinking" => {
                 match args.get(i + 1).and_then(|s| parse_thinking_flag(s)) {
                     Some(b) => default_thinking = b,
@@ -230,7 +252,7 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         context,
         if default_thinking { "on" } else { "off" }
     );
-    let engine = match Engine::load(
+    let mut engine = match Engine::load(
         &model,
         Some(&tokenizer),
         EngineOpts {
@@ -247,8 +269,14 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         }
     };
 
+    let progress = crate::progress::Progress::new(progress_mode.unwrap_or_else(crate::progress::auto_enabled));
+    if progress.enabled() {
+        engine.set_prefill_progress(Some(progress.prefill_counter()));
+    }
     let addr: SocketAddr = format!("{host}:{port}").parse().expect("valid host:port");
     let state = AppState::with_thinking(engine, tok, model_id, default_thinking);
+    let mut state = state;
+    state.progress = progress;
     let app = build_router(state);
 
     let listener = match tokio::net::TcpListener::bind(addr).await {

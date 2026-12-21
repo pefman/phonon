@@ -164,9 +164,16 @@ pub struct Engine {
     observed_profile: ExpertProfile,
     pos_cursor: usize,
     prefill_chunk: usize,
+    /// Optional progress sink: prompt tokens prefilled so far (bumped once per chunk).
+    prefill_progress: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl Engine {
+    /// Report prefill progress (tokens done) into the counter after each prefill chunk.
+    pub fn set_prefill_progress(&mut self, counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>) {
+        self.prefill_progress = counter;
+    }
+
     /// Load pack + optional tokenizer and upload resident dense weights to VRAM.
     pub fn load(
         pack_path: &Path,
@@ -505,6 +512,7 @@ impl Engine {
             observed_profile: ExpertProfile::new(dims.num_layers, dims.experts_per_layer),
             pos_cursor: 0,
             prefill_chunk,
+            prefill_progress: None,
         };
 
         // Optional --calibrate startup pass (prefill-only on ~40 mixed tokens before allocating slabs).
@@ -1788,6 +1796,9 @@ impl Engine {
                 if gen_opts.record_routed_experts {
                     routed_experts.append(&mut rchunk);
                 }
+            }
+            if let Some(p) = &self.prefill_progress {
+                p.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
             }
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;

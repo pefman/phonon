@@ -21,6 +21,7 @@ Everything runs through one program, `phonon`. The engine commands are `phonon s
 | `--kv-cache nvfp4\|bf16` | `nvfp4` | KV-cache representation |
 | `--context TOKENS` | `8192` | Context / KV-cache length; `131072` for 128K |
 | `--thinking on\|off` | `on` | Default thinking mode (env `PHONON_THINKING`) |
+| `--progress on\|off` | on when stderr is a terminal | Live per-request line on stderr: a prefill bar (prompt tokens done / total), then tokens generated, live tok/s and elapsed time, replaced by a one-line summary (prompt and generated tokens, TTFT, decode tok/s, total time) when the request ends; shows queued requests. Off when stderr is a file or pipe (env `PHONON_PROGRESS`) |
 
 Endpoints:
 
@@ -52,6 +53,7 @@ The CLI also takes the tiering flags (`--vram-reserve`, `--max-vram`, `--ram-res
 | Variable | Effect |
 |---|---|
 | `PHONON_THINKING=on\|off` | Server default thinking mode |
+| `PHONON_PROGRESS=on\|off` | Server live progress line (`--progress`) |
 | `PHONON_VRAM_RESERVE`, `PHONON_MAX_VRAM`, `PHONON_RAM_RESERVE`, `PHONON_MAX_RAM`, `PHONON_VRAM_EXPERTS`, `PHONON_RAM_EXPERTS`, `PHONON_NGRAM_LOCATION`, `PHONON_NGRAM_CACHE`, `PHONON_EXPERT_PROFILE`, `PHONON_CALIBRATE` | Memory tiering ([TIERING.md](TIERING.md)) |
 | `PHONON_CUDA_GRAPHS=0` | Disable the per-layer decode CUDA graphs (on by default) |
 | `PHONON_NO_LRU_CACHE=1` | Disable the per-layer LRU VRAM expert cache used during decode |

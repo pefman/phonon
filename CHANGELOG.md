@@ -5,6 +5,7 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 ## [Unreleased]
 
 ### Added
+- `phonon serve --progress on|off` (env `PHONON_PROGRESS`; on by default when stderr is a terminal): a live stderr line per request with a prefill progress bar, then generated tokens, live tok/s and elapsed time, and a one-line summary (prompt/generated tokens, TTFT, decode tok/s, total time) when it finishes. Shows queued requests. Lock-free on the decode path; redraws at ~10 Hz.
 - Standard and extended benchmark suite (`scripts/bench.py`, offline tests in `scripts/test-bench.sh`): exact tokenizer-verified prompt lengths (`pp512`, `tg128`, `pp2048`, `pp8192`, `tg128@d8192`), streaming server latency percentiles (`chat-1k/256` TTFT/TPOT/ITL/E2E at p50/p90/p99), legacy golden continuity, system stats, and JSON + Markdown output. Supports both the unified CLI and legacy v1.0.0 binaries (`--bin`).
 - v1.0.0 reference baseline under the new standard suite (`docs/benchmarks/v1.0.0-standard-2026-12-21.md` and `.json`) and refreshed README Performance table.
 - `scripts/cloudbench.py`: runs the benchmark on a rented Vast.ai Blackwell GPU (offer filter and ranking, typed approval before renting, guaranteed destroy, time and price caps); results go to `docs/benchmarks/cloud/`. See docs/BENCHMARKING.md, "Cloud runs".
