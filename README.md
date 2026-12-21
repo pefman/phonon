@@ -104,10 +104,6 @@ Speeds are the median of 5 timed runs (after 3 warmups) on the fixed prompt set,
 
 Later, and only if someone needs them: speculative decoding, a slim pack, the vision tower, multi-GPU.
 
-## Benchmark reference
-
-We use an external reference inference engine as the external performance reference we benchmark against on the same RTX 5080 hardware.
-
 ## License
 
 Engine and tooling are [MIT](LICENSE). Docs and the Phonon format v1 spec are [CC-BY-4.0](docs/spec/LICENSE).
