@@ -1594,6 +1594,17 @@ impl Engine {
                         &chain.stream,
                     )?;
                 }
+                if hooks.is_enabled()
+                    && matches!(li, 19 | 20 | 23 | 24 | 27 | 28 | 31 | 32 | 35 | 36)
+                {
+                    let dump = Self::download_dev_f32_for_hook(
+                        &chain.block_in_dev,
+                        &mut chain.pinned_io,
+                        t * h,
+                        &chain.stream,
+                    )?;
+                    hooks.record(&format!("l{li:03}_attn_in"), &[t, h], &dump);
+                }
 
                 // Attention block: GDN or QSA (all on chain.stream)
                 match layer.kind {

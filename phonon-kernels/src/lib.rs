@@ -4,6 +4,8 @@
 //! `build.rs` with nvcc for sm_120 / sm_120a; cuBLAS is a correctness reference only.
 //! Machines without nvcc build host-only under `phonon_no_cuda`.
 
+pub mod dflash2;
+
 use std::ffi::c_void;
 
 /// A `cudaError_t` code surfaced from a kernel launch or memory op (0 = success).

@@ -19,6 +19,7 @@ const SRCS: &[(&str, bool)] = &[
     ("src/gdn.cu", false),
     ("src/qsa.cu", false),
     ("src/ple.cu", false),
+    ("src/dflash2.cu", false),
 ];
 
 fn main() {
