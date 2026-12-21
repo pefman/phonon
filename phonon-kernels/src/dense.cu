@@ -609,6 +609,20 @@ __global__ void linear_bf16_w_act_kernel(
     }
 }
 
+__global__ void scale_act_inplace_kernel(float* __restrict__ x, int n, float scale, int act_mode) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float v = x[idx] * scale;
+    if (act_mode == 1) {
+        v = v / (1.0f + expf(-v));
+    } else if (act_mode == 2) {
+        v = 1.0f / (1.0f + expf(-v));
+    } else if (act_mode == 3) {
+        v = 2.0f / (1.0f + expf(-v));
+    }
+    x[idx] = v;
+}
+
 __global__ void hc_mix_mean_kernel(
     const float* __restrict__ gate_up,
     const float* __restrict__ normed,
@@ -898,36 +912,58 @@ extern "C" int phonon_hc_mix_bf16_dev(
         normed_dev,
         t, hc_count, hidden, eps
     );
-    if (false && (hdim & 7) == 0) {
-        linear_bf16_w_act_warp_kernel<<<dim3((lowrank + 7) / 8, t), 256, 0, st>>>(
+    if (t >= 16 && lowrank >= 8 && hdim >= 64) {
+        int rc = launch_linear_bf16_async_impl(
             normed_dev,
             static_cast<const __nv_bfloat16*>(mix_down_bf16_dev),
             gate_down_dev,
-            t, lowrank, hdim, inv_hc, 1
+            t, lowrank, hdim, st
         );
-    } else {
-        linear_bf16_w_act_kernel<<<dim3(lowrank, t), 256, 0, st>>>(
-            normed_dev,
-            static_cast<const __nv_bfloat16*>(mix_down_bf16_dev),
-            gate_down_dev,
-            t, lowrank, hdim, inv_hc, 1
-        );
-    }
-    if (false && (lowrank & 7) == 0) {
-        linear_bf16_w_act_warp_kernel<<<dim3((hdim + 7) / 8, t), 256, 0, st>>>(
+        if (rc != 0) return rc;
+        const int n_down = t * lowrank;
+        scale_act_inplace_kernel<<<(n_down + 255) / 256, 256, 0, st>>>(gate_down_dev, n_down, inv_hc, 1);
+
+        rc = launch_linear_bf16_async_impl(
             gate_down_dev,
             static_cast<const __nv_bfloat16*>(mix_up_bf16_dev),
             gate_up_dev,
-            t, hdim, lowrank, 1.0f, 2
+            t, hdim, lowrank, st
         );
+        if (rc != 0) return rc;
+        const int n_up = t * hdim;
+        scale_act_inplace_kernel<<<(n_up + 255) / 256, 256, 0, st>>>(gate_up_dev, n_up, 1.0f, 2);
     } else {
-        const int up_threads = (lowrank >= 256) ? 256 : ((lowrank >= 128) ? 128 : 64);
-        linear_bf16_w_act_kernel<<<dim3(hdim, t), up_threads, 0, st>>>(
-            gate_down_dev,
-            static_cast<const __nv_bfloat16*>(mix_up_bf16_dev),
-            gate_up_dev,
-            t, hdim, lowrank, 1.0f, 2
-        );
+        if ((hdim & 7) == 0 && hdim >= 64) {
+            linear_bf16_w_act_warp_kernel<<<dim3((lowrank + 7) / 8, t), 256, 0, st>>>(
+                normed_dev,
+                static_cast<const __nv_bfloat16*>(mix_down_bf16_dev),
+                gate_down_dev,
+                t, lowrank, hdim, inv_hc, 1
+            );
+        } else {
+            linear_bf16_w_act_kernel<<<dim3(lowrank, t), 256, 0, st>>>(
+                normed_dev,
+                static_cast<const __nv_bfloat16*>(mix_down_bf16_dev),
+                gate_down_dev,
+                t, lowrank, hdim, inv_hc, 1
+            );
+        }
+        if ((lowrank & 7) == 0 && lowrank >= 64) {
+            linear_bf16_w_act_warp_kernel<<<dim3((hdim + 7) / 8, t), 256, 0, st>>>(
+                gate_down_dev,
+                static_cast<const __nv_bfloat16*>(mix_up_bf16_dev),
+                gate_up_dev,
+                t, hdim, lowrank, 1.0f, 2
+            );
+        } else {
+            const int up_threads = (lowrank >= 256) ? 256 : ((lowrank >= 128) ? 128 : 64);
+            linear_bf16_w_act_kernel<<<dim3(hdim, t), up_threads, 0, st>>>(
+                gate_down_dev,
+                static_cast<const __nv_bfloat16*>(mix_up_bf16_dev),
+                gate_up_dev,
+                t, hdim, lowrank, 1.0f, 2
+            );
+        }
     }
     const int mean_total = t * hidden;
     hc_mix_mean_kernel<<<(mean_total + 255) / 256, 256, 0, st>>>(
