@@ -170,3 +170,40 @@ fn legacy_pp1_extension_warns_and_loads() {
         v.stderr
     );
 }
+
+#[test]
+fn convert_writes_card_and_card_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model");
+    build_synthetic_model(&model).unwrap();
+    let out = dir.path().join("synthetic.phonon");
+    let c = run(&["convert", model.to_str().unwrap(), out.to_str().unwrap()]);
+    assert!(c.ok, "convert failed: {}", c.stderr);
+    let md = dir.path().join("synthetic.phonon.card.md");
+    let js = dir.path().join("synthetic.phonon.card.json");
+    assert!(md.exists() && js.exists(), "convert must ship a quality card");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&js).unwrap()).unwrap();
+    assert_eq!(v["format_version"], 1);
+    assert_eq!(v["verification"]["section_hashes"], "pass");
+    assert_eq!(v["pack_id"].as_str().unwrap().len(), 32);
+    assert!(v["tensors"].as_u64().unwrap() > 0);
+    std::fs::remove_file(&md).unwrap();
+    std::fs::remove_file(&js).unwrap();
+
+    // Header-only card: cheap, says hashes were not recomputed.
+    let r = run(&["card", out.to_str().unwrap()]);
+    assert!(r.ok, "card failed: {}", r.stderr);
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&js).unwrap()).unwrap();
+    assert_eq!(v["verification"]["section_hashes"], "not recomputed (recorded values listed)");
+    let text = std::fs::read_to_string(&md).unwrap();
+    assert!(text.contains(v["pack_id"].as_str().unwrap()));
+    assert!(text.contains("## Sections"));
+
+    let r = run(&["card", out.to_str().unwrap(), "--verify", "--sample", "2"]);
+    assert!(r.ok, "card --verify failed: {}", r.stderr);
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&js).unwrap()).unwrap();
+    assert_eq!(v["verification"]["section_hashes"], "pass");
+
+    let bad = run(&["card", out.to_str().unwrap(), "--bogus"]);
+    assert_eq!(bad.code, Some(1));
+}

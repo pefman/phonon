@@ -14,7 +14,9 @@ use phonon_core::header::Header;
 use phonon_core::{codec_name, PhError, TensorRecord};
 use phonon_mmap::Pack;
 
-const USAGE: &str = "usage: ph convert <source-dir> <out.phonon> [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       ph inspect <pack.phonon> [--json]\n       ph verify <pack.phonon> [--sample N]";
+mod card;
+
+const USAGE: &str = "usage: ph convert <source-dir> <out.phonon> [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       ph inspect <pack.phonon> [--json]\n       ph verify <pack.phonon> [--sample N]\n       ph card <pack.phonon> [--verify] [--sample N]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -30,6 +32,7 @@ fn run(args: &[String]) -> phonon_core::Result<()> {
         "convert" => convert(rest),
         "inspect" => inspect(rest),
         "verify" => verify(rest),
+        "card" => card_cmd(rest),
         _ => Err(PhError::Config(format!("unknown command: {cmd}\n{USAGE}"))),
     }
 }
@@ -53,7 +56,7 @@ fn parse_args(args: &[String]) -> Flags {
             let value = args
                 .get(i + 1)
                 .filter(|v| !v.starts_with("--"))
-                .filter(|_| name != "json")
+                .filter(|_| name != "json" && name != "verify")
                 .cloned();
             if value.is_some() {
                 i += 1;
@@ -115,6 +118,9 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
 
     let header = header_from(&plan);
     let bytes = std::fs::metadata(out)?.len();
+    // Quality card ships with every pack: full verification of the fresh pack.
+    let pack = Pack::open(out)?;
+    pack.verify()?;
     println!(
         "wrote {} ({} bytes, {} tensors, {} sections)",
         out.display(),
@@ -122,6 +128,7 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
         header.tensors.len(),
         header.sections.len()
     );
+    write_card(&pack, out, card::Checks { hashes_verified: true, sampled_experts: 0 })?;
     Ok(())
 }
 
@@ -313,4 +320,52 @@ fn sample_experts(pack: &Pack, h: &Header, n: usize) -> phonon_core::Result<()> 
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------- card
+
+fn write_card(pack: &Pack, path: &Path, checks: card::Checks) -> phonon_core::Result<()> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let bytes = std::fs::metadata(path)?.len();
+    let v = card::card_json(pack, &name, bytes, &checks)?;
+    let (md, js) = card::card_paths(path);
+    std::fs::write(&js, serde_json::to_string_pretty(&v)? + "\n")?;
+    std::fs::write(&md, card::card_markdown(&v))?;
+    println!("card: {} / {}", md.display(), js.display());
+    Ok(())
+}
+
+/// `ph card`: write `<pack>.card.md` + `<pack>.card.json`. Header-only by
+/// default (cheap); `--verify` recomputes all section hashes, `--sample N`
+/// adds the scale re-tile check on N experts.
+fn card_cmd(args: &[String]) -> phonon_core::Result<()> {
+    let f = parse_args(args);
+    let mut hashes = false;
+    let mut sample = 0usize;
+    for (name, value) in &f.flags {
+        match name.as_str() {
+            "verify" if value.is_none() => hashes = true,
+            "sample" => {
+                let v = value.as_deref().ok_or(PhError::Config("--sample requires a value".into()))?;
+                sample = v.parse().map_err(|_| PhError::Config(format!("--sample expects a usize, got {v:?}")))?;
+            }
+            other => return Err(PhError::Config(format!("unknown flag --{other}\n{USAGE}"))),
+        }
+    }
+    if f.positional.len() != 1 {
+        return Err(PhError::Config(format!("card takes <pack.phonon>\n{USAGE}")));
+    }
+    let path = Path::new(&f.positional[0]);
+    let pack = Pack::open(path)?;
+    if hashes {
+        pack.verify()?;
+    }
+    let h = pack.header();
+    let sampled = if sample > 0 && !h.experts_layout.is_empty() {
+        sample_experts(&pack, h, sample)?;
+        sample.min(h.experts_layout.len())
+    } else {
+        0
+    };
+    write_card(&pack, path, card::Checks { hashes_verified: hashes, sampled_experts: sampled })
 }
