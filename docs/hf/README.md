@@ -20,6 +20,12 @@ tags:
 
 A pre-converted **Phonon format v1** (`.phonon`) pack of [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4), custom built for the [Phonon](https://github.com/pefman/phonon) inference engine. The pack is laid out for direct, zero-copy loading by Phonon and targets NVIDIA Blackwell GPUs.
 
+## Why this pack
+
+- **A 35B model on a 16 GB card.** Qwen4-35B-A3B is a sparse mixture-of-experts model with about 3B active parameters per token. With Phonon it runs end-to-end on a single 16 GB consumer Blackwell GPU, with up to 128K context.
+- **Ready to serve.** Phonon ships an OpenAI-compatible HTTP server, so existing clients and tools work out of the box.
+- **No conversion step.** Download one file and start serving. Everything the engine needs is already laid out for the GPU.
+
 ## Model details
 
 | | |
@@ -30,6 +36,27 @@ A pre-converted **Phonon format v1** (`.phonon`) pack of [nvidia/Qwen4-35B-A3B-N
 | Precision | NVFP4 (W4A4) experts, BF16 dense weights, FP8 n-gram table; MTP head included with NVFP4 experts |
 | File | `qwen4-35b-a3b-nvfp4.phonon` (41.75 GiB) |
 | Context | Up to 128K tokens |
+
+## How it was built
+
+The pack is produced by Phonon's own converter (`ph convert`) directly from NVIDIA's NVFP4 safetensors. All weights are copied byte-for-byte from the source checkpoint, except the MTP draft head's routed experts, which are quantized from BF16 to NVFP4 so the whole draft head fits the same fast path. Every section of the file carries both a BLAKE3 and a SHA-256 hash, so the pack can be verified end to end.
+
+## Techniques
+
+- **Expert-major layout.** Each expert is a single contiguous, 4 KiB-aligned blob with its gate and up projections stored side by side, so an expert loads in one read or DMA and gate+up can run as one fused projection.
+- **Pre-tiled NVFP4 scales.** Block scales are stored in the 128×4 tiled layout Blackwell tensor cores consume, so nothing is repacked at load time.
+- **Hot / warm / cold sections.** Dense weights, experts and the n-gram table live in separately tiered sections, letting the engine automatically place experts across VRAM, pinned host RAM and SSD to fit the machine it runs on.
+- **Zero-copy loading.** Sections are 2 MiB-aligned for direct memory mapping.
+- **Speculative-decoding ready.** The MTP draft head is included in the pack.
+- **Self-describing.** A single file with a versioned header that records every tensor, section and hash.
+
+## Quality
+
+Phonon's output for this pack is validated against a reference run of the source checkpoint in vLLM, with results matching within tight numerical tolerances.
+
+## Performance
+
+About 24 tok/s decode and 57 tok/s prefill on a single RTX 5080 16 GB with current Phonon (v0.5.x). Speculative decoding and further kernel work are on the roadmap.
 
 ## Download and usage
 
