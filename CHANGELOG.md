@@ -22,6 +22,10 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 - Pack files whose name does not end in `.phonon` (such as the old `.pp1` name) still load, but print a one-line warning on stderr asking you to rename them to `.phonon`.
 - `phonon-server`, `ph` and the top-level form `phonon --model P [run <prompt>]` still work and print a one-line hint on stderr. They will be removed in v2.0.0. `ph` stays CUDA-free until then.
 
+### Removed
+- GitHub Actions CI (`.github/workflows/ci.yml`). Phonon is CUDA-only; the local test gate is the only gate.
+
+
 ## [1.0.0] - 2026-12-21
 
 First stable release. No engine change since 0.6.0.
