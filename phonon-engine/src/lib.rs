@@ -9,6 +9,7 @@ pub mod hooks;
 pub mod kv;
 pub mod loader;
 pub mod moe;
+pub mod moe_gpu;
 pub mod ple;
 pub mod qsa;
 pub mod tokenizer;
