@@ -1,7 +1,7 @@
 //! xtask — build orchestration, golden-harness + benchmark runners (PLAN.md §8).
 //!
 //! Usage:
-//!   cargo xtask bench [--out DIR] [--label LABEL]
+//!   cargo xtask bench [--out DIR] [--label LABEL] [--engine] [--trace DIR] [--engine-pack PATH] [--tokenizer DIR] [--kv nvfp4|bf16] [--warmups N] [--runs N]
 //!   cargo xtask golden [--trace DIR] [--engine-pack PATH] [--tokenizer DIR] [--kv nvfp4|bf16]
 
 mod bench;
@@ -17,7 +17,7 @@ use phonon_engine::loader::KvMode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("bench") => bench(&args[1..]),
+        Some("bench") => bench_cmd(&args[1..]),
         Some("golden") => golden_cmd(&args[1..]),
         Some(other) => {
             eprintln!("xtask: unknown command `{other}`");
@@ -38,13 +38,33 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn bench(args: &[String]) -> ExitCode {
+fn parse_kv_mode(v: &str) -> Result<KvMode, String> {
+    match v {
+        "nvfp4" => Ok(KvMode::Nvfp4),
+        "bf16" => Ok(KvMode::Bf16),
+        other => Err(format!("invalid --kv '{other}' (expected nvfp4|bf16)")),
+    }
+}
+
+fn bench_cmd(args: &[String]) -> ExitCode {
+    let root = repo_root();
     let mut out: Option<PathBuf> = None;
     let mut label = "phase0-stub".to_string();
+    let mut engine_mode = false;
+    let mut trace_dir = golden::default_trace_dir(&root);
+    let mut pack_path = root.join("models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1");
+    let mut tok_dir = root.join("models/source/nvfp4-official/tokenizer-compat");
+    let mut kv_mode = KvMode::Nvfp4;
+    let mut warmups = 3usize;
+    let mut runs = 5usize;
 
     let mut i = 0;
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
+            ("--engine", _) => {
+                engine_mode = true;
+                i += 1;
+            }
             ("--out", Some(value)) => {
                 out = Some(PathBuf::from(value));
                 i += 2;
@@ -53,6 +73,48 @@ fn bench(args: &[String]) -> ExitCode {
                 label = value.clone();
                 i += 2;
             }
+            ("--trace", Some(v)) => {
+                trace_dir = PathBuf::from(v);
+                i += 2;
+            }
+            ("--engine-pack", Some(v)) => {
+                pack_path = PathBuf::from(v);
+                i += 2;
+            }
+            ("--tokenizer", Some(v)) => {
+                tok_dir = PathBuf::from(v);
+                i += 2;
+            }
+            ("--kv", Some(v)) => match parse_kv_mode(v) {
+                Ok(m) => {
+                    kv_mode = m;
+                    i += 2;
+                }
+                Err(e) => {
+                    eprintln!("xtask bench: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            ("--warmups", Some(v)) => match v.parse::<usize>() {
+                Ok(n) => {
+                    warmups = n;
+                    i += 2;
+                }
+                Err(e) => {
+                    eprintln!("xtask bench: bad --warmups '{v}': {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            ("--runs", Some(v)) => match v.parse::<usize>() {
+                Ok(n) if n > 0 => {
+                    runs = n;
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("xtask bench: bad --runs '{v}'");
+                    return ExitCode::FAILURE;
+                }
+            },
             (other, _) => {
                 eprintln!("xtask bench: unexpected argument `{other}`");
                 usage();
@@ -61,8 +123,23 @@ fn bench(args: &[String]) -> ExitCode {
         }
     }
 
-    let out = out.unwrap_or_else(|| repo_root().join("docs/benchmarks"));
-    match bench::write_entry(&out, &label) {
+    let out = out.unwrap_or_else(|| root.join("docs/benchmarks"));
+    let res = if engine_mode {
+        bench::write_engine_entry(
+            &root,
+            &out,
+            &label,
+            &trace_dir,
+            &pack_path,
+            &tok_dir,
+            kv_mode,
+            warmups,
+            runs,
+        )
+    } else {
+        bench::write_entry(&out, &label).map_err(|e| e.to_string())
+    };
+    match res {
         Ok(path) => {
             println!("wrote {}", path.display());
             ExitCode::SUCCESS
@@ -96,17 +173,16 @@ fn golden_cmd(args: &[String]) -> ExitCode {
                 tok_dir = PathBuf::from(v);
                 i += 2;
             }
-            ("--kv", Some(v)) => {
-                kv_mode = match v.as_str() {
-                    "nvfp4" => KvMode::Nvfp4,
-                    "bf16" => KvMode::Bf16,
-                    other => {
-                        eprintln!("xtask golden: invalid --kv '{other}' (expected nvfp4|bf16)");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                i += 2;
-            }
+            ("--kv", Some(v)) => match parse_kv_mode(v) {
+                Ok(m) => {
+                    kv_mode = m;
+                    i += 2;
+                }
+                Err(e) => {
+                    eprintln!("xtask golden: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
             (other, _) => {
                 eprintln!("xtask golden: unexpected argument `{other}`");
                 usage();
@@ -136,9 +212,9 @@ fn usage() {
         "xtask — build orchestration, golden-harness + benchmark runners (PLAN.md §8)
 
 Commands:
-  bench [--out DIR] [--label LABEL]
+  bench [--out DIR] [--label LABEL] [--engine] [--trace DIR] [--engine-pack PATH] [--tokenizer DIR] [--kv nvfp4|bf16] [--warmups N] [--runs N]
       Write one benchmark log entry into DIR (default: <repo root>/docs/benchmarks).
   golden [--trace DIR] [--engine-pack PATH] [--tokenizer DIR] [--kv nvfp4|bf16]
-      Grade the phonon engine against the frozen golden trace (tiers T1/T2/T3/T3b/T4)."
+      Grade the phonon engine against the frozen golden trace (docs/TESTING.md)."
     );
 }
