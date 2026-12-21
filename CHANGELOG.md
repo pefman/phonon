@@ -29,6 +29,7 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 
 ### Performance
+- Fused NVFP4 MoE gate+up+SiLU+quant decode (direct-register 2-warp, 256 CTAs) & prefill (BN_M=32, 2-stage cp.async double-buffered) plus direct-register down GEMM: golden decode 58.39 -> 62.43 tok/s (+6.9%, +12.1% vs v1.0.0), mid-chat prefill 1,344 -> 1,405 tok/s, long-context decode 64.86 -> 69.36 tok/s. OPT-7.
 - Zero-copy mapped pinned MoE metadata and concurrent LRU H2D overlap with shared-expert compute (no Copy-Engine contention on compute_stream): golden decode 55.70 -> 58.39 tok/s (+4.8%), golden prefill 143.06 -> 160.85 tok/s (+12.4%), long-context decode 62.31 -> 64.86 tok/s (+4.1%). OPT-6.
 
 ## [1.0.0] - 2026-12-21

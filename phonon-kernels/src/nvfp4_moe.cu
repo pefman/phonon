@@ -607,3 +607,722 @@ extern "C" int phonon_moe_weighted_reduce_dev(
     );
     return static_cast<int>(cudaGetLastError());
 }
+
+// ============================================================================
+// P4: Fused gate+up+SiLU+NVFP4-quant & high-occupancy decode / BM=32 prefill
+// ============================================================================
+
+namespace {
+
+struct Nvfp4GateUpDesc {
+    const uint8_t* gate_codes;   // [N, k16 * 8] row-major
+    const uint8_t* gate_scales;  // [ceil(N/128)*128, out_cols]
+    const uint8_t* up_codes;     // [N, k16 * 8] row-major
+    const uint8_t* up_scales;    // [ceil(N/128)*128, out_cols]
+    uint32_t x_offset;
+    uint32_t m_e;
+    float alpha_gate;
+    float alpha_up;
+};
+
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16;\n"
+        :
+        : "r"(smem_addr), "l"(gmem_ptr)
+    );
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void cp_async_wait_all() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void quantize_silu_mul_16(
+    const float* g16,
+    const float* u16,
+    float input_scale,
+    uint8_t* dst_codes8,
+    uint8_t* dst_scale1
+) {
+    const float global_scale = (input_scale > 0.0f) ? (1.0f / input_scale) : 1.0f;
+    float vals[16];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        float gv = g16[i];
+        float s = gv / (1.0f + expf(-gv));
+        float v = s * u16[i];
+        vals[i] = v;
+        float av = fabsf(v);
+        if (av > amax) amax = av;
+    }
+    float s_f = fminf(fmaxf(global_scale * (amax / 6.0f), -448.0f), 448.0f);
+    uint8_t s_byte = d_f32_to_e4m3(s_f);
+    *dst_scale1 = s_byte;
+
+    float s_val = d_e4m3_to_f32(s_byte);
+    float denom = s_val * input_scale;
+    float inv = (denom != 0.0f) ? (1.0f / denom) : 0.0f;
+
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        float v0 = fminf(fmaxf(vals[2 * b] * inv, -6.0f), 6.0f);
+        float v1 = fminf(fmaxf(vals[2 * b + 1] * inv, -6.0f), 6.0f);
+        dst_codes8[b] = d_f32x2_to_e2m1x2(v0, v1);
+    }
+}
+
+// Decode (m_valid <= 8): Fused gate + up + SiLU*mul + NVFP4 quant.
+// 64 threads (2 warps/CTA): warp 0 = gate (16 rows), warp 1 = up (16 rows).
+// Direct-register K-loop (zero smem, zero __syncthreads() in K-loop).
+// For inter=512, 8 experts -> 256 CTAs (512 warps on 84 SMs).
+__global__ void __launch_bounds__(64) nvfp4_fused_gate_up_silu_quant_decode_kernel(
+    const uint8_t* __restrict__ act_gate_codes,
+    const uint8_t* __restrict__ act_gate_scales,
+    const uint8_t* __restrict__ act_up_codes,
+    const uint8_t* __restrict__ act_up_scales,
+    const Nvfp4GateUpDesc* __restrict__ groups,
+    const Nvfp4TileWork* __restrict__ tiles,
+    int num_tiles,
+    const float* __restrict__ pair_down_scale,
+    uint8_t* __restrict__ mid_codes,
+    uint8_t* __restrict__ mid_scales,
+    int inter,
+    int k16_in,
+    int out_cols_in
+) {
+    const int tile_idx = blockIdx.x;
+    if (tile_idx >= num_tiles) return;
+
+    const Nvfp4TileWork work = tiles[tile_idx];
+    const Nvfp4GateUpDesc desc = groups[work.group_idx];
+
+    const int n_base = static_cast<int>(work.n_tile) * 16;
+    const int m_base = static_cast<int>(work.m_tile) * 8;
+    const int m_valid = min(8, static_cast<int>(desc.m_e) - m_base);
+    if (m_valid <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;   // 0 = gate, 1 = up
+    const int lane = tid & 31;
+    const int group_id = lane >> 2; // 0..7
+    const int lane_t = lane & 3;    // 0..3
+
+    const uint8_t* w_codes = (warp_id == 0) ? desc.gate_codes : desc.up_codes;
+    const uint8_t* w_scales = (warp_id == 0) ? desc.gate_scales : desc.up_scales;
+    const uint8_t* act_c = (warp_id == 0) ? act_gate_codes : act_up_codes;
+    const uint8_t* act_s = (warp_id == 0) ? act_gate_scales : act_up_scales;
+
+    const int k2 = k16_in * 8;
+    const int k_tiles = k16_in >> 2; // k16_in % 4 == 0 guaranteed by caller
+
+    const uint8_t* w0_base = w_codes + static_cast<size_t>(n_base + group_id) * k2;
+    const uint8_t* w1_base = w_codes + static_cast<size_t>(n_base + group_id + 8) * k2;
+    const uint8_t* ws_base = w_scales + static_cast<size_t>(n_base + group_id + (lane & 1) * 8) * out_cols_in;
+
+    const bool x_valid = (group_id < m_valid);
+    const size_t x_pair = static_cast<size_t>(desc.x_offset) + m_base + (x_valid ? group_id : 0);
+    const uint8_t* x_base = act_c + x_pair * k2;
+    const uint8_t* xs_base = act_s + x_pair * k16_in;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    #pragma unroll 4
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        const uint32_t* w0p = reinterpret_cast<const uint32_t*>(w0_base + kt * 32);
+        const uint32_t* w1p = reinterpret_cast<const uint32_t*>(w1_base + kt * 32);
+        uint32_t a0 = w0p[lane_t];
+        uint32_t a1 = w1p[lane_t];
+        uint32_t a2 = w0p[4 + lane_t];
+        uint32_t a3 = w1p[4 + lane_t];
+        uint32_t sfa = *reinterpret_cast<const uint32_t*>(ws_base + kt * 4);
+
+        uint32_t b0 = 0, b1 = 0, sfb = 0;
+        if (x_valid) {
+            const uint32_t* xp = reinterpret_cast<const uint32_t*>(x_base + kt * 32);
+            b0 = xp[lane_t];
+            b1 = xp[4 + lane_t];
+            sfb = *reinterpret_cast<const uint32_t*>(xs_base + kt * 4);
+        }
+        mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+    }
+
+    __shared__ float s_gate[8][16];
+    __shared__ float s_up[8][16];
+
+    const float alpha = (warp_id == 0) ? desc.alpha_gate : desc.alpha_up;
+    float (*s_dst)[16] = (warp_id == 0) ? s_gate : s_up;
+    const int m0 = lane_t * 2;
+    const int m1 = m0 + 1;
+    if (m0 < m_valid) {
+        s_dst[m0][group_id] = d0 * alpha;
+        s_dst[m0][group_id + 8] = d2 * alpha;
+    }
+    if (m1 < m_valid) {
+        s_dst[m1][group_id] = d1 * alpha;
+        s_dst[m1][group_id + 8] = d3 * alpha;
+    }
+
+    __syncthreads();
+
+    if (tid < m_valid) {
+        const size_t p = static_cast<size_t>(desc.x_offset) + m_base + tid;
+        const int k16_mid = inter >> 4;
+        const int g = static_cast<int>(work.n_tile);
+        quantize_silu_mul_16(
+            s_gate[tid],
+            s_up[tid],
+            pair_down_scale[p],
+            mid_codes + (p * k16_mid + g) * 8,
+            mid_scales + (p * k16_mid + g)
+        );
+    }
+}
+
+// Decode (m_valid <= 8): Direct-register grouped NVFP4 GEMM (BM_N = 32, BN_M = 8, 2 warps/CTA).
+// Zero shared memory, zero __syncthreads(). For down (N=2048, 8 experts) -> 512 CTAs (1024 warps).
+__global__ void __launch_bounds__(64) nvfp4_grouped_gemm_decode_direct_kernel(
+    const uint8_t* __restrict__ act_codes,
+    const uint8_t* __restrict__ act_scales,
+    const Nvfp4GroupDesc* __restrict__ groups,
+    const Nvfp4TileWork* __restrict__ tiles,
+    int num_tiles,
+    float* __restrict__ out,
+    int n,
+    int k16,
+    int out_cols
+) {
+    const int tile_idx = blockIdx.x;
+    if (tile_idx >= num_tiles) return;
+
+    const Nvfp4TileWork work = tiles[tile_idx];
+    const Nvfp4GroupDesc desc = groups[work.group_idx];
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;   // 0..1
+    const int lane = tid & 31;
+    const int group_id = lane >> 2; // 0..7
+    const int lane_t = lane & 3;    // 0..3
+
+    const int n_base = static_cast<int>(work.n_tile) * 32 + warp_id * 16;
+    if (n_base >= n) return;
+    const int m_base = static_cast<int>(work.m_tile) * 8;
+    const int m_valid = min(8, static_cast<int>(desc.m_e) - m_base);
+    if (m_valid <= 0) return;
+
+    const int k2 = k16 * 8;
+    const int k_tiles = k16 >> 2; // k16 % 4 == 0 guaranteed by caller
+
+    const uint8_t* w0_base = desc.w_codes + static_cast<size_t>(n_base + group_id) * k2;
+    const uint8_t* w1_base = desc.w_codes + static_cast<size_t>(n_base + group_id + 8) * k2;
+    const uint8_t* ws_base = desc.w_scales + static_cast<size_t>(n_base + group_id + (lane & 1) * 8) * out_cols;
+
+    const bool x_valid = (group_id < m_valid);
+    const size_t x_pair = static_cast<size_t>(desc.x_offset) + m_base + (x_valid ? group_id : 0);
+    const uint8_t* x_base = act_codes + x_pair * k2;
+    const uint8_t* xs_base = act_scales + x_pair * k16;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    #pragma unroll 4
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        const uint32_t* w0p = reinterpret_cast<const uint32_t*>(w0_base + kt * 32);
+        const uint32_t* w1p = reinterpret_cast<const uint32_t*>(w1_base + kt * 32);
+        uint32_t a0 = w0p[lane_t];
+        uint32_t a1 = w1p[lane_t];
+        uint32_t a2 = w0p[4 + lane_t];
+        uint32_t a3 = w1p[4 + lane_t];
+        uint32_t sfa = *reinterpret_cast<const uint32_t*>(ws_base + kt * 4);
+
+        uint32_t b0 = 0, b1 = 0, sfb = 0;
+        if (x_valid) {
+            const uint32_t* xp = reinterpret_cast<const uint32_t*>(x_base + kt * 32);
+            b0 = xp[lane_t];
+            b1 = xp[4 + lane_t];
+            sfb = *reinterpret_cast<const uint32_t*>(xs_base + kt * 4);
+        }
+        mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+    }
+
+    const float alpha = desc.alpha;
+    const int n0 = n_base + group_id;
+    const int n1 = n0 + 8;
+    const int m0 = lane_t * 2;
+    const int m1 = m0 + 1;
+    if (m0 < m_valid) {
+        const size_t p0 = static_cast<size_t>(desc.x_offset) + m_base + m0;
+        if (n0 < n) out[p0 * n + n0] = d0 * alpha;
+        if (n1 < n) out[p0 * n + n1] = d2 * alpha;
+    }
+    if (m1 < m_valid) {
+        const size_t p1 = static_cast<size_t>(desc.x_offset) + m_base + m1;
+        if (n0 < n) out[p1 * n + n0] = d1 * alpha;
+        if (n1 < n) out[p1 * n + n1] = d3 * alpha;
+    }
+}
+
+// Prefill (BM_N = 32, BN_M = 32, 4 warps/CTA, 2-stage cp.async double-buffered):
+// Fused gate + up + SiLU*mul + NVFP4 quant when act_gate == act_up.
+// Warps 0..1 compute gate (32 rows x 32 tokens), warps 2..3 compute up (32 rows x 32 tokens).
+__global__ void __launch_bounds__(128) nvfp4_fused_gate_up_silu_quant_prefill_kernel(
+    const uint8_t* __restrict__ act_codes,
+    const uint8_t* __restrict__ act_scales,
+    const Nvfp4GateUpDesc* __restrict__ groups,
+    const Nvfp4TileWork* __restrict__ tiles,
+    int num_tiles,
+    const float* __restrict__ pair_down_scale,
+    uint8_t* __restrict__ mid_codes,
+    uint8_t* __restrict__ mid_scales,
+    int inter,
+    int k16_in,
+    int out_cols_in
+) {
+    const int tile_idx = blockIdx.x;
+    if (tile_idx >= num_tiles) return;
+
+    const Nvfp4TileWork work = tiles[tile_idx];
+    const Nvfp4GateUpDesc desc = groups[work.group_idx];
+
+    const int n_base = static_cast<int>(work.n_tile) * 32;
+    const int m_base = static_cast<int>(work.m_tile) * 32;
+    const int m_valid = min(32, static_cast<int>(desc.m_e) - m_base);
+    if (m_valid <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;   // 0,1 = gate; 2,3 = up
+    const int lane = tid & 31;
+    const int group_id = lane >> 2; // 0..7
+    const int lane_t = lane & 3;    // 0..3
+
+    const int k2 = k16_in * 8;
+    const int k_tiles = k16_in >> 2;
+
+    union Smem {
+        struct {
+            alignas(16) uint8_t w_gate[2][32][32];
+            alignas(16) uint8_t w_up[2][32][32];
+            alignas(16) uint8_t x[2][32][32];
+            alignas(4) uint8_t ws_gate[2][32][4];
+            alignas(4) uint8_t ws_up[2][32][4];
+            alignas(4) uint8_t xs[2][32][4];
+        } kloop;
+        struct {
+            float gate[32][32];
+            float up[32][32];
+        } epi;
+    };
+    __shared__ Smem smem;
+
+    auto load_stage = [&](int kt, int st) {
+        const int byte_base = kt * 32;
+        const int g_base = kt * 4;
+        // 1. W_gate (threads 0..63) and W_up (threads 64..127), 16B each via cp.async
+        if (tid < 64) {
+            const int r = tid >> 1;
+            const int half = tid & 1;
+            const uint8_t* src = desc.gate_codes + static_cast<size_t>(n_base + r) * k2 + byte_base + half * 16;
+            cp_async_cg_16(&smem.kloop.w_gate[st][r][half * 16], src);
+        } else {
+            const int t2 = tid - 64;
+            const int r = t2 >> 1;
+            const int half = t2 & 1;
+            const uint8_t* src = desc.up_codes + static_cast<size_t>(n_base + r) * k2 + byte_base + half * 16;
+            cp_async_cg_16(&smem.kloop.w_up[st][r][half * 16], src);
+        }
+        // 2. X codes (threads 0..63, 16B each)
+        if (tid < 64) {
+            const int m = tid >> 1;
+            const int half = tid & 1;
+            if (m < m_valid) {
+                const size_t p = static_cast<size_t>(desc.x_offset) + m_base + m;
+                const uint8_t* src = act_codes + p * k2 + byte_base + half * 16;
+                cp_async_cg_16(&smem.kloop.x[st][m][half * 16], src);
+            } else {
+                *reinterpret_cast<uint4*>(&smem.kloop.x[st][m][half * 16]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        // 3. Scales (96 threads: 0..31 ws_gate, 32..63 ws_up, 64..95 xs)
+        if (tid < 32) {
+            const uint8_t* src = desc.gate_scales + static_cast<size_t>(n_base + tid) * out_cols_in + g_base;
+            *reinterpret_cast<uint32_t*>(&smem.kloop.ws_gate[st][tid][0]) = *reinterpret_cast<const uint32_t*>(src);
+        } else if (tid < 64) {
+            const int r = tid - 32;
+            const uint8_t* src = desc.up_scales + static_cast<size_t>(n_base + r) * out_cols_in + g_base;
+            *reinterpret_cast<uint32_t*>(&smem.kloop.ws_up[st][r][0]) = *reinterpret_cast<const uint32_t*>(src);
+        } else if (tid < 96) {
+            const int m = tid - 64;
+            uint32_t sv = 0;
+            if (m < m_valid) {
+                const size_t p = static_cast<size_t>(desc.x_offset) + m_base + m;
+                sv = *reinterpret_cast<const uint32_t*>(act_scales + p * k16_in + g_base);
+            }
+            *reinterpret_cast<uint32_t*>(&smem.kloop.xs[st][m][0]) = sv;
+        }
+        cp_async_commit();
+    };
+
+    float d0[4] = {0, 0, 0, 0};
+    float d1[4] = {0, 0, 0, 0};
+    float d2[4] = {0, 0, 0, 0};
+    float d3[4] = {0, 0, 0, 0};
+
+    const bool is_up = (warp_id >= 2);
+    const int w_sub = warp_id & 1; // 0 or 1 (16 rows each)
+    const int w_row0 = w_sub * 16 + group_id;
+    const int w_row1 = w_row0 + 8;
+    const int sf_row = w_sub * 16 + group_id + (lane & 1) * 8;
+
+    load_stage(0, 0);
+    cp_async_wait_all();
+    __syncthreads();
+
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        const int cur = kt & 1;
+        const int nxt = cur ^ 1;
+        if (kt + 1 < k_tiles) {
+            load_stage(kt + 1, nxt);
+        }
+
+        const uint32_t* w0_ptr = reinterpret_cast<const uint32_t*>(
+            is_up ? smem.kloop.w_up[cur][w_row0] : smem.kloop.w_gate[cur][w_row0]);
+        const uint32_t* w1_ptr = reinterpret_cast<const uint32_t*>(
+            is_up ? smem.kloop.w_up[cur][w_row1] : smem.kloop.w_gate[cur][w_row1]);
+        uint32_t a0 = w0_ptr[lane_t];
+        uint32_t a1 = w1_ptr[lane_t];
+        uint32_t a2 = w0_ptr[4 + lane_t];
+        uint32_t a3 = w1_ptr[4 + lane_t];
+        uint32_t sfa = *reinterpret_cast<const uint32_t*>(
+            is_up ? smem.kloop.ws_up[cur][sf_row] : smem.kloop.ws_gate[cur][sf_row]);
+
+        #pragma unroll
+        for (int ms = 0; ms < 4; ++ms) {
+            const int xm = ms * 8 + group_id;
+            const uint32_t* x_ptr = reinterpret_cast<const uint32_t*>(smem.kloop.x[cur][xm]);
+            uint32_t b0 = x_ptr[lane_t];
+            uint32_t b1 = x_ptr[4 + lane_t];
+            uint32_t sfb = *reinterpret_cast<const uint32_t*>(smem.kloop.xs[cur][xm]);
+            mma_m16n8k64_nvfp4(d0[ms], d1[ms], d2[ms], d3[ms], a0, a1, a2, a3, b0, b1, sfa, sfb);
+        }
+
+        if (kt + 1 < k_tiles) {
+            cp_async_wait_all();
+            __syncthreads();
+        }
+    }
+
+    __syncthreads(); // Ensure K-loop smem reads complete before reusing smem.epi
+
+    const float alpha = is_up ? desc.alpha_up : desc.alpha_gate;
+    float (*s_dst)[32] = is_up ? smem.epi.up : smem.epi.gate;
+    const int n0 = w_sub * 16 + group_id;
+    const int n1 = n0 + 8;
+    #pragma unroll
+    for (int ms = 0; ms < 4; ++ms) {
+        const int m0 = ms * 8 + lane_t * 2;
+        const int m1 = m0 + 1;
+        if (m0 < m_valid) {
+            s_dst[m0][n0] = d0[ms] * alpha;
+            s_dst[m0][n1] = d2[ms] * alpha;
+        }
+        if (m1 < m_valid) {
+            s_dst[m1][n0] = d1[ms] * alpha;
+            s_dst[m1][n1] = d3[ms] * alpha;
+        }
+    }
+
+    __syncthreads();
+
+    if (tid < 64) {
+        const int m = tid >> 1;   // 0..31
+        const int blk = tid & 1;  // 0 or 1 (16-elem block)
+        if (m < m_valid) {
+            const size_t p = static_cast<size_t>(desc.x_offset) + m_base + m;
+            const int k16_mid = inter >> 4;
+            const int g = static_cast<int>(work.n_tile) * 2 + blk;
+            quantize_silu_mul_16(
+                &smem.epi.gate[m][blk * 16],
+                &smem.epi.up[m][blk * 16],
+                pair_down_scale[p],
+                mid_codes + (p * k16_mid + g) * 8,
+                mid_scales + (p * k16_mid + g)
+            );
+        }
+    }
+}
+
+// Prefill (BM_N = 64, BN_M = 32, 4 warps/CTA, 2-stage cp.async double-buffered):
+// Grouped NVFP4 GEMM (4x weight reuse vs BN_M = 8). Used for down_proj (and fallback gate/up).
+__global__ void __launch_bounds__(128) nvfp4_grouped_gemm_prefill_bm32_kernel(
+    const uint8_t* __restrict__ act_codes,
+    const uint8_t* __restrict__ act_scales,
+    const Nvfp4GroupDesc* __restrict__ groups,
+    const Nvfp4TileWork* __restrict__ tiles,
+    int num_tiles,
+    float* __restrict__ out,
+    int n,
+    int k16,
+    int out_cols
+) {
+    const int tile_idx = blockIdx.x;
+    if (tile_idx >= num_tiles) return;
+
+    const Nvfp4TileWork work = tiles[tile_idx];
+    const Nvfp4GroupDesc desc = groups[work.group_idx];
+
+    const int n_base = static_cast<int>(work.n_tile) * 64;
+    const int m_base = static_cast<int>(work.m_tile) * 32;
+    const int m_valid = min(32, static_cast<int>(desc.m_e) - m_base);
+    if (m_valid <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;   // 0..3
+    const int lane = tid & 31;
+    const int group_id = lane >> 2; // 0..7
+    const int lane_t = lane & 3;    // 0..3
+
+    const int k2 = k16 * 8;
+    const int k_tiles = k16 >> 2;
+
+    __shared__ alignas(16) uint8_t s_w[2][64][32];
+    __shared__ alignas(16) uint8_t s_x[2][32][32];
+    __shared__ alignas(4) uint8_t s_ws[2][64][4];
+    __shared__ alignas(4) uint8_t s_xs[2][32][4];
+
+    auto load_stage = [&](int kt, int st) {
+        const int byte_base = kt * 32;
+        const int g_base = kt * 4;
+        // 1. W codes [64, 32] = 128 x 16B (1 cp.async per thread)
+        {
+            const int r = tid >> 1;
+            const int half = tid & 1;
+            const int global_n = n_base + r;
+            if (global_n < n) {
+                const uint8_t* src = desc.w_codes + static_cast<size_t>(global_n) * k2 + byte_base + half * 16;
+                cp_async_cg_16(&s_w[st][r][half * 16], src);
+            } else {
+                *reinterpret_cast<uint4*>(&s_w[st][r][half * 16]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        // 2. X codes [32, 32] = 64 x 16B (threads 0..63)
+        if (tid < 64) {
+            const int m = tid >> 1;
+            const int half = tid & 1;
+            if (m < m_valid) {
+                const size_t p = static_cast<size_t>(desc.x_offset) + m_base + m;
+                const uint8_t* src = act_codes + p * k2 + byte_base + half * 16;
+                cp_async_cg_16(&s_x[st][m][half * 16], src);
+            } else {
+                *reinterpret_cast<uint4*>(&s_x[st][m][half * 16]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        // 3. W scales [64, 4] (threads 0..63) and X scales [32, 4] (threads 64..95)
+        if (tid < 64) {
+            const int global_n = n_base + tid;
+            uint32_t sv = 0;
+            if (global_n < n) {
+                sv = *reinterpret_cast<const uint32_t*>(
+                    desc.w_scales + static_cast<size_t>(global_n) * out_cols + g_base);
+            }
+            *reinterpret_cast<uint32_t*>(&s_ws[st][tid][0]) = sv;
+        } else if (tid < 96) {
+            const int m = tid - 64;
+            uint32_t sv = 0;
+            if (m < m_valid) {
+                const size_t p = static_cast<size_t>(desc.x_offset) + m_base + m;
+                sv = *reinterpret_cast<const uint32_t*>(act_scales + p * k16 + g_base);
+            }
+            *reinterpret_cast<uint32_t*>(&s_xs[st][m][0]) = sv;
+        }
+        cp_async_commit();
+    };
+
+    float d0[4] = {0, 0, 0, 0};
+    float d1[4] = {0, 0, 0, 0};
+    float d2[4] = {0, 0, 0, 0};
+    float d3[4] = {0, 0, 0, 0};
+
+    const int w_row0 = warp_id * 16 + group_id;
+    const int w_row1 = w_row0 + 8;
+    const int sf_row = warp_id * 16 + group_id + (lane & 1) * 8;
+
+    load_stage(0, 0);
+    cp_async_wait_all();
+    __syncthreads();
+
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        const int cur = kt & 1;
+        const int nxt = cur ^ 1;
+        if (kt + 1 < k_tiles) {
+            load_stage(kt + 1, nxt);
+        }
+
+        const uint32_t* w0_ptr = reinterpret_cast<const uint32_t*>(s_w[cur][w_row0]);
+        const uint32_t* w1_ptr = reinterpret_cast<const uint32_t*>(s_w[cur][w_row1]);
+        uint32_t a0 = w0_ptr[lane_t];
+        uint32_t a1 = w1_ptr[lane_t];
+        uint32_t a2 = w0_ptr[4 + lane_t];
+        uint32_t a3 = w1_ptr[4 + lane_t];
+        uint32_t sfa = *reinterpret_cast<const uint32_t*>(s_ws[cur][sf_row]);
+
+        #pragma unroll
+        for (int ms = 0; ms < 4; ++ms) {
+            const int xm = ms * 8 + group_id;
+            const uint32_t* x_ptr = reinterpret_cast<const uint32_t*>(s_x[cur][xm]);
+            uint32_t b0 = x_ptr[lane_t];
+            uint32_t b1 = x_ptr[4 + lane_t];
+            uint32_t sfb = *reinterpret_cast<const uint32_t*>(s_xs[cur][xm]);
+            mma_m16n8k64_nvfp4(d0[ms], d1[ms], d2[ms], d3[ms], a0, a1, a2, a3, b0, b1, sfa, sfb);
+        }
+
+        if (kt + 1 < k_tiles) {
+            cp_async_wait_all();
+            __syncthreads();
+        }
+    }
+
+    const float alpha = desc.alpha;
+    const int n0 = n_base + warp_id * 16 + group_id;
+    const int n1 = n0 + 8;
+    #pragma unroll
+    for (int ms = 0; ms < 4; ++ms) {
+        const int m0 = ms * 8 + lane_t * 2;
+        const int m1 = m0 + 1;
+        if (m0 < m_valid) {
+            const size_t p0 = static_cast<size_t>(desc.x_offset) + m_base + m0;
+            if (n0 < n) out[p0 * n + n0] = d0[ms] * alpha;
+            if (n1 < n) out[p0 * n + n1] = d2[ms] * alpha;
+        }
+        if (m1 < m_valid) {
+            const size_t p1 = static_cast<size_t>(desc.x_offset) + m_base + m1;
+            if (n0 < n) out[p1 * n + n0] = d1[ms] * alpha;
+            if (n1 < n) out[p1 * n + n1] = d3[ms] * alpha;
+        }
+    }
+}
+
+} // namespace
+
+extern "C" int phonon_nvfp4_fused_gate_up_silu_quant_decode_dev(
+    const uint8_t* act_gate_codes_dev,
+    const uint8_t* act_gate_scales_dev,
+    const uint8_t* act_up_codes_dev,
+    const uint8_t* act_up_scales_dev,
+    const void* groups_dev,
+    const void* tiles_dev,
+    int num_tiles,
+    const float* pair_down_scale_dev,
+    uint8_t* mid_codes_dev,
+    uint8_t* mid_scales_dev,
+    int inter,
+    int k16_in,
+    int out_cols_in,
+    void* stream
+) {
+    if (num_tiles <= 0) return 0;
+    nvfp4_fused_gate_up_silu_quant_decode_kernel<<<num_tiles, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        act_gate_codes_dev,
+        act_gate_scales_dev,
+        act_up_codes_dev,
+        act_up_scales_dev,
+        static_cast<const Nvfp4GateUpDesc*>(groups_dev),
+        static_cast<const Nvfp4TileWork*>(tiles_dev),
+        num_tiles,
+        pair_down_scale_dev,
+        mid_codes_dev,
+        mid_scales_dev,
+        inter,
+        k16_in,
+        out_cols_in
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_nvfp4_grouped_gemm_decode_direct_dev(
+    const uint8_t* act_codes_dev,
+    const uint8_t* act_scales_dev,
+    const void* groups_dev,
+    const void* tiles_dev,
+    int num_tiles,
+    float* out_dev,
+    int n,
+    int k16,
+    int out_cols,
+    void* stream
+) {
+    if (num_tiles <= 0) return 0;
+    nvfp4_grouped_gemm_decode_direct_kernel<<<num_tiles, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        act_codes_dev,
+        act_scales_dev,
+        static_cast<const Nvfp4GroupDesc*>(groups_dev),
+        static_cast<const Nvfp4TileWork*>(tiles_dev),
+        num_tiles,
+        out_dev,
+        n,
+        k16,
+        out_cols
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_nvfp4_fused_gate_up_silu_quant_prefill_dev(
+    const uint8_t* act_codes_dev,
+    const uint8_t* act_scales_dev,
+    const void* groups_dev,
+    const void* tiles_dev,
+    int num_tiles,
+    const float* pair_down_scale_dev,
+    uint8_t* mid_codes_dev,
+    uint8_t* mid_scales_dev,
+    int inter,
+    int k16_in,
+    int out_cols_in,
+    void* stream
+) {
+    if (num_tiles <= 0) return 0;
+    nvfp4_fused_gate_up_silu_quant_prefill_kernel<<<num_tiles, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        act_codes_dev,
+        act_scales_dev,
+        static_cast<const Nvfp4GateUpDesc*>(groups_dev),
+        static_cast<const Nvfp4TileWork*>(tiles_dev),
+        num_tiles,
+        pair_down_scale_dev,
+        mid_codes_dev,
+        mid_scales_dev,
+        inter,
+        k16_in,
+        out_cols_in
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_nvfp4_grouped_gemm_prefill_bm32_dev(
+    const uint8_t* act_codes_dev,
+    const uint8_t* act_scales_dev,
+    const void* groups_dev,
+    const void* tiles_dev,
+    int num_tiles,
+    float* out_dev,
+    int n,
+    int k16,
+    int out_cols,
+    void* stream
+) {
+    if (num_tiles <= 0) return 0;
+    nvfp4_grouped_gemm_prefill_bm32_kernel<<<num_tiles, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        act_codes_dev,
+        act_scales_dev,
+        static_cast<const Nvfp4GroupDesc*>(groups_dev),
+        static_cast<const Nvfp4TileWork*>(tiles_dev),
+        num_tiles,
+        out_dev,
+        n,
+        k16,
+        out_cols
+    );
+    return static_cast<int>(cudaGetLastError());
+}

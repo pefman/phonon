@@ -12,9 +12,11 @@ use std::collections::BTreeMap;
 use phonon_kernels::{
     alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async,
     create_event, create_stream, event_record, moe_weighted_reduce_dev, moe_weighted_reduce_meta_ptr,
-    nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,
+    nvfp4_fused_gate_up_silu_quant_decode_meta_ptr, nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr,
+    nvfp4_grouped_gemm_decode_direct_meta_ptr, nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr,
+    nvfp4_grouped_gemm_prefill_bm32_meta_ptr, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,
     nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_meta_ptr, stream_sync, stream_wait_event, CudaEvent,
-    CudaStream, DeviceBuf, MappedPinnedBuf, Nvfp4GroupDesc, Nvfp4TileWork, PinnedBuf,
+    CudaStream, DeviceBuf, MappedPinnedBuf, Nvfp4GateUpDesc, Nvfp4GroupDesc, Nvfp4TileWork, PinnedBuf,
 };
 
 use crate::expert_pool::{ExpertLoc, ExpertPool};
@@ -92,6 +94,31 @@ pub fn build_tile_work(buckets: &[ExpertBucket], n: usize) -> Vec<Nvfp4TileWork>
     let mut tiles = Vec::new();
     for (gi, b) in buckets.iter().enumerate() {
         let m_tiles = (b.m_e as usize).div_ceil(8) as u16;
+        for nt in 0..n_tiles {
+            for mt in 0..m_tiles {
+                tiles.push(Nvfp4TileWork {
+                    group_idx: gi as u16,
+                    n_tile: nt,
+                    m_tile: mt,
+                    _pad: 0,
+                });
+            }
+        }
+    }
+    tiles
+}
+
+/// Build flat CTA tile work items with custom (bm_n, bn_m) tile strides.
+pub fn build_tile_work_stride(
+    buckets: &[ExpertBucket],
+    n: usize,
+    bm_n: usize,
+    bn_m: usize,
+) -> Vec<Nvfp4TileWork> {
+    let n_tiles = n.div_ceil(bm_n) as u16;
+    let mut tiles = Vec::new();
+    for (gi, b) in buckets.iter().enumerate() {
+        let m_tiles = (b.m_e as usize).div_ceil(bn_m) as u16;
         for nt in 0..n_tiles {
             for mt in 0..m_tiles {
                 tiles.push(Nvfp4TileWork {
@@ -1031,15 +1058,150 @@ impl MoeWorkspace {
         let out_cols_in = k16_in.div_ceil(4) * 4;
         let out_cols_mid = k16_mid.div_ceil(4) * 4;
 
-        let tiles_inter = build_tile_work(buckets, self.inter);
-        let tiles_hidden = build_tile_work(buckets, self.hidden);
-
         let as_bytes_desc = |d: &[Nvfp4GroupDesc]| unsafe {
+            std::slice::from_raw_parts(d.as_ptr() as *const u8, std::mem::size_of_val(d))
+        };
+        let as_bytes_gu_desc = |d: &[Nvfp4GateUpDesc]| unsafe {
             std::slice::from_raw_parts(d.as_ptr() as *const u8, std::mem::size_of_val(d))
         };
         let as_bytes_tile = |tw: &[Nvfp4TileWork]| unsafe {
             std::slice::from_raw_parts(tw.as_ptr() as *const u8, std::mem::size_of_val(tw))
         };
+
+        let max_m_e = buckets.iter().map(|b| b.m_e).max().unwrap_or(0);
+        let dims_aligned = (k16_in % 4 == 0) && (k16_mid % 4 == 0);
+
+        if max_m_e <= 8 && dims_aligned && (self.inter % 16 == 0) && (self.hidden % 32 == 0) {
+            // Decode fast path (P4): fused gate+up+SiLU+NVFP4-quant (BM_N=16, BN_M=8, 2 warps/CTA,
+            // zero-smem K-loop) + direct-register down GEMM (BM_N=32, BN_M=8, 2 warps/CTA).
+            let gu_descs: Vec<Nvfp4GateUpDesc> = gate_descs
+                .iter()
+                .zip(up_descs.iter())
+                .map(|(g, u)| Nvfp4GateUpDesc {
+                    gate_codes: g.w_codes,
+                    gate_scales: g.w_scales,
+                    up_codes: u.w_codes,
+                    up_scales: u.w_scales,
+                    x_offset: g.x_offset,
+                    m_e: g.m_e,
+                    alpha_gate: g.alpha,
+                    alpha_up: u.alpha,
+                })
+                .collect();
+            let tiles_gu = build_tile_work_stride(buckets, self.inter, 16, 8);
+            let tiles_down = build_tile_work_stride(buckets, self.hidden, 32, 8);
+
+            let groups_gu_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_gu_desc(&gu_descs))?;
+            let groups_down_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(down_descs))?;
+            let tiles_gu_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_gu))?;
+            let tiles_down_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_down))?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+            let (up_c, up_s) = if all_gate_up_same {
+                (&self.act_gate_codes_dev, &self.act_gate_scales_dev)
+            } else {
+                (&self.act_up_codes_dev, &self.act_up_scales_dev)
+            };
+
+            unsafe {
+                nvfp4_fused_gate_up_silu_quant_decode_meta_ptr(
+                    &self.act_gate_codes_dev,
+                    &self.act_gate_scales_dev,
+                    up_c,
+                    up_s,
+                    groups_gu_ptr,
+                    tiles_gu_ptr,
+                    tiles_gu.len(),
+                    down_scale_ptr,
+                    &mut self.mid_codes_dev,
+                    &mut self.mid_scales_dev,
+                    self.inter,
+                    k16_in,
+                    out_cols_in,
+                    stream,
+                )
+                .map_err(map_err)?;
+
+                nvfp4_grouped_gemm_decode_direct_meta_ptr(
+                    &self.mid_codes_dev,
+                    &self.mid_scales_dev,
+                    groups_down_ptr,
+                    tiles_down_ptr,
+                    tiles_down.len(),
+                    &mut self.down_out_dev,
+                    self.hidden,
+                    k16_mid,
+                    out_cols_mid,
+                    stream,
+                )
+                .map_err(map_err)?;
+            }
+            return Ok(());
+        }
+
+        if max_m_e > 8 && all_gate_up_same && dims_aligned && (self.inter % 32 == 0) && (self.hidden % 64 == 0) {
+            // Prefill fast path (P4): fused gate+up+SiLU+NVFP4-quant (BM_N=32, BN_M=32, 2-stage cp.async)
+            // + BN_M=32 2-stage cp.async down GEMM (4x weight reuse & 4x smaller tile list).
+            let gu_descs: Vec<Nvfp4GateUpDesc> = gate_descs
+                .iter()
+                .zip(up_descs.iter())
+                .map(|(g, u)| Nvfp4GateUpDesc {
+                    gate_codes: g.w_codes,
+                    gate_scales: g.w_scales,
+                    up_codes: u.w_codes,
+                    up_scales: u.w_scales,
+                    x_offset: g.x_offset,
+                    m_e: g.m_e,
+                    alpha_gate: g.alpha,
+                    alpha_up: u.alpha,
+                })
+                .collect();
+            let tiles_gu = build_tile_work_stride(buckets, self.inter, 32, 32);
+            let tiles_down = build_tile_work_stride(buckets, self.hidden, 64, 32);
+
+            let groups_gu_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_gu_desc(&gu_descs))?;
+            let groups_down_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(down_descs))?;
+            let tiles_gu_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_gu))?;
+            let tiles_down_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_down))?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+            unsafe {
+                nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr(
+                    &self.act_gate_codes_dev,
+                    &self.act_gate_scales_dev,
+                    groups_gu_ptr,
+                    tiles_gu_ptr,
+                    tiles_gu.len(),
+                    down_scale_ptr,
+                    &mut self.mid_codes_dev,
+                    &mut self.mid_scales_dev,
+                    self.inter,
+                    k16_in,
+                    out_cols_in,
+                    stream,
+                )
+                .map_err(map_err)?;
+
+                nvfp4_grouped_gemm_prefill_bm32_meta_ptr(
+                    &self.mid_codes_dev,
+                    &self.mid_scales_dev,
+                    groups_down_ptr,
+                    tiles_down_ptr,
+                    tiles_down.len(),
+                    &mut self.down_out_dev,
+                    self.hidden,
+                    k16_mid,
+                    out_cols_mid,
+                    stream,
+                )
+                .map_err(map_err)?;
+            }
+            return Ok(());
+        }
+
+        // General fallback path (unaligned dims or differing gate/up input_scale on prefill).
+        let tiles_inter = build_tile_work(buckets, self.inter);
+        let tiles_hidden = build_tile_work(buckets, self.hidden);
 
         let groups_gate_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(gate_descs))?;
         let groups_up_ptr = Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_desc(up_descs))?;
