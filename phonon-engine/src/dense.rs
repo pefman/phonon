@@ -752,6 +752,9 @@ pub struct ChainWorkspace {
     pub shared_sgate_dev: phonon_kernels::DeviceBuf,
     // Final logits & greedy top-5
     pub logits_dev: phonon_kernels::DeviceBuf,
+    pub batch_logits_dev: Option<phonon_kernels::DeviceBuf>,
+    pub batch_ids_dev: Option<phonon_kernels::DeviceBuf>,
+    pub batch_lps_dev: Option<phonon_kernels::DeviceBuf>,
     pub argmax_scratch_dev: phonon_kernels::DeviceBuf,
     pub argmax_ids_dev: phonon_kernels::DeviceBuf,
     pub argmax_lps_dev: phonon_kernels::DeviceBuf,
@@ -811,6 +814,9 @@ impl ChainWorkspace {
             shared_down_dev: phonon_kernels::alloc_bytes(t * hidden * 4).map_err(map_err)?,
             shared_sgate_dev: phonon_kernels::alloc_bytes(t * 4).map_err(map_err)?,
             logits_dev: phonon_kernels::alloc_bytes(vocab_size * 4).map_err(map_err)?,
+            batch_logits_dev: None,
+            batch_ids_dev: None,
+            batch_lps_dev: None,
             argmax_scratch_dev: phonon_kernels::alloc_bytes(4096).map_err(map_err)?,
             argmax_ids_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
             argmax_lps_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
@@ -825,4 +831,20 @@ impl ChainWorkspace {
             decode_final_fast: None,
         })
     }
+
+    /// Allocate multi-row LM-head output + argmax buffers for continuous batching (max_running > 1).
+    pub fn alloc_batch_buffers(&mut self, max_running: usize, vocab_size: usize) -> EngineResult<usize> {
+        if max_running <= 1 {
+            return Ok(0);
+        }
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let logits_bytes = max_running * vocab_size * 4;
+        let ids_bytes = max_running * 5 * 4;
+        let lps_bytes = max_running * 5 * 4;
+        self.batch_logits_dev = Some(phonon_kernels::alloc_bytes(logits_bytes).map_err(map_err)?);
+        self.batch_ids_dev = Some(phonon_kernels::alloc_bytes(ids_bytes).map_err(map_err)?);
+        self.batch_lps_dev = Some(phonon_kernels::alloc_bytes(lps_bytes).map_err(map_err)?);
+        Ok(logits_bytes + ids_bytes + lps_bytes)
+    }
+
 }

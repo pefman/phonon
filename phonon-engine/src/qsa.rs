@@ -396,6 +396,86 @@ impl QsaGpuWorkspace {
 
     /// Device-to-device QSA forward on caller-supplied stream (zero H2D/D2H/sync).
     #[allow(clippy::too_many_arguments)]
+
+    /// Single-row (t=1) QSA decode step on row row_idx of batched [B, ...] tensors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_row_dev(
+        &mut self,
+        cfg: &QsaConfig,
+        kv: &mut KvCacheGpu,
+        w: &QsaWeightsGpu,
+        q_gate_dev: &DeviceBuf,
+        k_raw_dev: &DeviceBuf,
+        v_raw_dev: &DeviceBuf,
+        out_dev: &mut DeviceBuf,
+        start_pos: usize,
+        row_idx: usize,
+        stream: &CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        if start_pos + 1 > kv.max_seq_len {
+            return Err(EngineError::Invalid(format!(
+                "QSA KV cache overflow: pos {} + 1 > max_seq_len {}",
+                start_pos, kv.max_seq_len
+            )));
+        }
+        let rotary_dim = ((cfg.head_dim as f32) * cfg.partial_rotary_factor).round() as usize;
+        let is_bf16 = kv.mode == KvMode::Bf16;
+
+        phonon_kernels::qsa_prep_and_kv_append_row_dev(
+            q_gate_dev,
+            k_raw_dev,
+            v_raw_dev,
+            &w.q_norm_w,
+            &w.k_norm_w,
+            &mut self.q_rot_dev,
+            &mut self.gate_dev,
+            kv.k_codes.as_mut(),
+            kv.k_scales.as_mut(),
+            kv.v_codes.as_mut(),
+            kv.v_scales.as_mut(),
+            kv.k_bf16.as_mut(),
+            kv.v_bf16.as_mut(),
+            row_idx,
+            start_pos,
+            cfg.num_heads,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            rotary_dim,
+            cfg.rope_theta,
+            cfg.rms_norm_eps,
+            is_bf16,
+            stream,
+        )
+        .map_err(map_err)?;
+
+        kv.seq_len = start_pos + 1;
+
+        phonon_kernels::qsa_gqa_row_dev(
+            &self.q_rot_dev,
+            &self.gate_dev,
+            kv.k_codes.as_ref(),
+            kv.k_scales.as_ref(),
+            kv.v_codes.as_ref(),
+            kv.v_scales.as_ref(),
+            kv.k_bf16.as_ref(),
+            kv.v_bf16.as_ref(),
+            &mut self.partial_acc_dev,
+            &mut self.partial_m_dev,
+            &mut self.partial_l_dev,
+            out_dev,
+            row_idx,
+            start_pos,
+            cfg.num_heads,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            self.max_splits,
+            is_bf16,
+            stream,
+        )
+        .map_err(map_err)
+    }
+
     pub fn forward_chunk_dev(
         &mut self,
         cfg: &QsaConfig,

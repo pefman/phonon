@@ -1079,7 +1079,7 @@ impl MoeWorkspace {
         let max_m_e = buckets.iter().map(|b| b.m_e).max().unwrap_or(0);
         let dims_aligned = (k16_in % 4 == 0) && (k16_mid % 4 == 0);
 
-        if max_m_e <= 8 && dims_aligned && (self.inter % 16 == 0) && (self.hidden % 32 == 0) {
+        if (max_m_e <= 8 || (max_m_e <= 16 && buckets.iter().map(|b| b.m_e as usize).sum::<usize>() <= 16 * self.top_k)) && dims_aligned && (self.inter % 16 == 0) && (self.hidden % 32 == 0) {
             // Decode fast path (P4): fused gate+up+SiLU+NVFP4-quant (BM_N=16, BN_M=8, 2 warps/CTA,
             // zero-smem K-loop) + direct-register down GEMM (BM_N=32, BN_M=8, 2 warps/CTA).
             let gu_descs: Vec<Nvfp4GateUpDesc> = gate_descs
@@ -1316,7 +1316,7 @@ impl MoeWorkspace {
         let mut lru_waited = false;
         let mut vram_entries: Vec<(u32, *const u8, Vec<(usize, usize)>)> = Vec::new();
         let mut stream_entries: Vec<(u32, ExpertLoc, Vec<(usize, usize)>)> = Vec::new();
-        if t <= 4 && pool.lru_active() {
+        if t <= 16 && pool.lru_active() {
             let entries: Vec<(u32, Vec<(usize, usize)>)> = by_exp.into_iter().collect();
             let active_ids: Vec<usize> = entries.iter().map(|(eid, _)| *eid as usize).collect();
             let (transfers, locs) = pool.promote_decode_experts(layer_idx, &active_ids);

@@ -1,10 +1,10 @@
-//! Live request progress line for `phonon serve` (stderr).
+//! Live request progress line for phonon serve (stderr).
 //!
 //! Hot path stays lock-free: request threads only touch atomics; a render
 //! thread redraws one ANSI line at ~10 Hz. No GPU syncs are added.
 
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,13 +27,17 @@ pub struct Progress {
     enabled: bool,
     epoch: Instant,
     queued: AtomicUsize,
-    active: AtomicBool,
+    active_count: AtomicUsize,
+    max_running: AtomicUsize,
     prompt_total: AtomicUsize,
     prefill_done: Arc<AtomicUsize>,
     generated: AtomicUsize,
     /// ns since epoch; 0 = unset.
     start_ns: AtomicU64,
     first_tok_ns: AtomicU64,
+    /// Batch aggregate counters (reset when active_count transitions into >= 2).
+    batch_tokens: AtomicUsize,
+    batch_start_ns: AtomicU64,
     /// Serializes terminal writes (render thread, summary, log lines). Never held on the decode path.
     term: Mutex<bool>, // true = a live line is currently drawn
 }
@@ -42,12 +46,18 @@ pub struct Progress {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Snapshot {
     pub queued: usize,
+    pub active: usize,
+    pub max_running: usize,
     pub prompt_total: usize,
     pub prefill_done: usize,
     pub generated: usize,
     pub elapsed: Duration,
     /// Time from first token to now (decode phase), if decoding.
     pub decode_elapsed: Option<Duration>,
+    /// Aggregate tokens generated across active batch slots (used when active >= 2).
+    pub batch_tokens: usize,
+    /// Elapsed time since the current multi-slot batch started decoding.
+    pub batch_elapsed: Option<Duration>,
 }
 
 impl Progress {
@@ -56,12 +66,15 @@ impl Progress {
             enabled,
             epoch: Instant::now(),
             queued: AtomicUsize::new(0),
-            active: AtomicBool::new(false),
+            active_count: AtomicUsize::new(0),
+            max_running: AtomicUsize::new(1),
             prompt_total: AtomicUsize::new(0),
             prefill_done: Arc::new(AtomicUsize::new(0)),
             generated: AtomicUsize::new(0),
             start_ns: AtomicU64::new(0),
             first_tok_ns: AtomicU64::new(0),
+            batch_tokens: AtomicUsize::new(0),
+            batch_start_ns: AtomicU64::new(0),
             term: Mutex::new(false),
         });
         if enabled {
@@ -85,6 +98,11 @@ impl Progress {
         self.enabled
     }
 
+    /// Record the server's configured --max-running capacity for multi-slot live display.
+    pub fn set_max_running(&self, n: usize) {
+        self.max_running.store(n.max(1), Relaxed);
+    }
+
     /// Counter the engine bumps after each prefill chunk.
     pub fn prefill_counter(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.prefill_done)
@@ -100,35 +118,56 @@ impl Progress {
         QueueTicket(Some(Arc::clone(self)))
     }
 
-    /// The request got the engine; start a live line.
+    /// The request got an engine slot; start tracking its progress.
     pub fn begin(self: &Arc<Self>, ticket: QueueTicket, prompt_tokens: usize) -> RequestProgress {
         drop(ticket);
-        self.prompt_total.store(prompt_tokens, Relaxed);
-        self.prefill_done.store(0, Relaxed);
-        self.generated.store(0, Relaxed);
-        self.first_tok_ns.store(0, Relaxed);
-        self.start_ns.store(self.now_ns(), Relaxed);
-        self.active.store(true, Relaxed);
-        RequestProgress { p: Arc::clone(self), done: false }
+        let now = self.now_ns();
+        let prev_active = self.active_count.fetch_add(1, Relaxed);
+        if prev_active == 0 {
+            self.prompt_total.store(prompt_tokens, Relaxed);
+            self.prefill_done.store(0, Relaxed);
+            self.generated.store(0, Relaxed);
+            self.first_tok_ns.store(0, Relaxed);
+            self.start_ns.store(now, Relaxed);
+            self.batch_tokens.store(0, Relaxed);
+            self.batch_start_ns.store(0, Relaxed);
+        } else if prev_active == 1 {
+            // Entering multi-slot batch mode: reset aggregate batch counters.
+            self.batch_tokens.store(0, Relaxed);
+            self.batch_start_ns.store(0, Relaxed);
+        }
+        RequestProgress {
+            p: Arc::clone(self),
+            prompt_total: prompt_tokens,
+            generated: AtomicUsize::new(0),
+            start_ns: now,
+            first_tok_ns: AtomicU64::new(0),
+            done: false,
+        }
     }
 
     fn snapshot(&self) -> Snapshot {
         let now = self.now_ns();
         let start = self.start_ns.load(Relaxed);
         let first = self.first_tok_ns.load(Relaxed);
+        let bstart = self.batch_start_ns.load(Relaxed);
         Snapshot {
             queued: self.queued.load(Relaxed),
+            active: self.active_count.load(Relaxed),
+            max_running: self.max_running.load(Relaxed),
             prompt_total: self.prompt_total.load(Relaxed),
             prefill_done: self.prefill_done.load(Relaxed),
             generated: self.generated.load(Relaxed),
             elapsed: Duration::from_nanos(now.saturating_sub(start)),
             decode_elapsed: (first != 0).then(|| Duration::from_nanos(now.saturating_sub(first))),
+            batch_tokens: self.batch_tokens.load(Relaxed),
+            batch_elapsed: (bstart != 0).then(|| Duration::from_nanos(now.saturating_sub(bstart))),
         }
     }
 
     fn redraw(&self) {
         let Ok(mut drawn) = self.term.lock() else { return };
-        let line = if self.active.load(Relaxed) {
+        let line = if self.active_count.load(Relaxed) > 0 {
             format_live(&self.snapshot())
         } else {
             let q = self.queued.load(Relaxed);
@@ -163,7 +202,7 @@ impl Progress {
     }
 }
 
-/// Held while a request waits for the engine lock.
+/// Held while a request waits for the engine scheduler.
 pub struct QueueTicket(Option<Arc<Progress>>);
 impl Drop for QueueTicket {
     fn drop(&mut self) {
@@ -173,41 +212,56 @@ impl Drop for QueueTicket {
     }
 }
 
-/// Per-request handle; owned by the request thread.
+/// Per-request handle; owned by the request slot.
 pub struct RequestProgress {
     p: Arc<Progress>,
+    prompt_total: usize,
+    generated: AtomicUsize,
+    start_ns: u64,
+    first_tok_ns: AtomicU64,
     done: bool,
 }
 
 impl RequestProgress {
-    /// Called once per generated token (two relaxed atomics, no locks).
+    /// Called once per generated token (relaxed atomics, no locks).
     #[inline]
     pub fn token(&self) {
+        let now = self.p.now_ns();
+        if self.generated.fetch_add(1, Relaxed) == 0 {
+            self.first_tok_ns.store(now, Relaxed);
+        }
         if self.p.generated.fetch_add(1, Relaxed) == 0 {
-            self.p.first_tok_ns.store(self.p.now_ns(), Relaxed);
+            self.p.first_tok_ns.store(now, Relaxed);
+        }
+        if self.p.active_count.load(Relaxed) >= 2
+            && self.p.batch_tokens.fetch_add(1, Relaxed) == 0
+        {
+            self.p.batch_start_ns.store(now, Relaxed);
         }
     }
 
-    /// End the request: replace the live line with a one-line summary (TTY mode only).
+    /// End the request: decrement active count and print this request's one-line summary (TTY mode only).
     pub fn finish(mut self) {
         self.done = true;
         let p = &self.p;
-        let s = p.snapshot();
-        p.active.store(false, Relaxed);
+        let now = p.now_ns();
+        let gen_count = self.generated.load(Relaxed);
+        let first = self.first_tok_ns.load(Relaxed);
+        let total = Duration::from_nanos(now.saturating_sub(self.start_ns));
+        let ttft = (first != 0).then(|| Duration::from_nanos(first.saturating_sub(self.start_ns)));
+        let decode_elapsed = (first != 0).then(|| Duration::from_nanos(now.saturating_sub(first)));
+        p.active_count.fetch_sub(1, Relaxed);
         if !p.enabled {
             return;
         }
-        let first = p.first_tok_ns.load(Relaxed);
-        let start = p.start_ns.load(Relaxed);
-        let ttft = (first != 0).then(|| Duration::from_nanos(first.saturating_sub(start)));
-        p.log_line(&format_summary(s.prompt_total, s.generated, ttft, s.decode_elapsed, s.elapsed));
+        p.log_line(&format_summary(self.prompt_total, gen_count, ttft, decode_elapsed, total));
     }
 }
 
 impl Drop for RequestProgress {
     fn drop(&mut self) {
         if !self.done {
-            self.p.active.store(false, Relaxed);
+            self.p.active_count.fetch_sub(1, Relaxed);
         }
     }
 }
@@ -229,6 +283,24 @@ fn queued_suffix(q: usize) -> String {
 
 /// The live line (no ANSI control codes).
 pub fn format_live(s: &Snapshot) -> String {
+    if s.active >= 2 {
+        let cap = s.max_running.max(s.active);
+        let rate_str = decode_rate(s.batch_tokens, s.batch_elapsed)
+            .map(|agg| {
+                let per = agg / (s.active as f64);
+                format!("{agg:.1} tok/s ({per:.1}/req)")
+            })
+            .unwrap_or_else(|| "-- tok/s".into());
+        return format!(
+            "phonon: batch {}/{} active  {}  {} tok{}",
+            s.active,
+            cap,
+            rate_str,
+            s.batch_tokens,
+            queued_suffix(s.queued)
+        );
+    }
+
     let secs = s.elapsed.as_secs_f64();
     if s.decode_elapsed.is_none() {
         let pct = if s.prompt_total == 0 { 0 } else { s.prefill_done.min(s.prompt_total) * 100 / s.prompt_total };
@@ -282,11 +354,15 @@ mod tests {
     fn snap(done: usize, gen_: usize, dec: Option<u64>, q: usize) -> Snapshot {
         Snapshot {
             queued: q,
+            active: 1,
+            max_running: 1,
             prompt_total: 2000,
             prefill_done: done,
             generated: gen_,
             elapsed: Duration::from_millis(1500),
             decode_elapsed: dec.map(Duration::from_millis),
+            batch_tokens: 0,
+            batch_elapsed: None,
         }
     }
 
@@ -326,6 +402,42 @@ mod tests {
     }
 
     #[test]
+    fn batch_live_line() {
+        let s = Snapshot {
+            queued: 3,
+            active: 4,
+            max_running: 4,
+            prompt_total: 1024,
+            prefill_done: 1024,
+            generated: 100,
+            elapsed: Duration::from_secs(2),
+            decode_elapsed: Some(Duration::from_secs(1)),
+            batch_tokens: 121,
+            batch_elapsed: Some(Duration::from_secs(1)),
+        };
+        let l = format_live(&s);
+        assert_eq!(l, "phonon: batch 4/4 active  120.0 tok/s (30.0/req)  121 tok  | 3 queued");
+    }
+
+    #[test]
+    fn batch_live_line_before_rate() {
+        let s = Snapshot {
+            queued: 0,
+            active: 2,
+            max_running: 4,
+            prompt_total: 512,
+            prefill_done: 512,
+            generated: 1,
+            elapsed: Duration::from_millis(200),
+            decode_elapsed: None,
+            batch_tokens: 1,
+            batch_elapsed: Some(Duration::ZERO),
+        };
+        let l = format_live(&s);
+        assert_eq!(l, "phonon: batch 2/4 active  -- tok/s  1 tok");
+    }
+
+    #[test]
     fn summary_line() {
         let l = format_summary(
             1024,
@@ -344,20 +456,25 @@ mod tests {
     #[test]
     fn handles_queue_and_counters() {
         let p = Progress::disabled();
+        p.set_max_running(4);
         let t1 = p.enqueue();
         let t2 = p.enqueue();
         assert_eq!(p.snapshot().queued, 2);
-        let r = p.begin(t1, 100);
+        let r1 = p.begin(t1, 100);
         assert_eq!(p.snapshot().queued, 1);
+        assert_eq!(p.snapshot().active, 1);
         p.prefill_counter().store(100, Relaxed);
-        r.token();
-        r.token();
-        let s = p.snapshot();
-        assert_eq!((s.prefill_done, s.generated), (100, 2));
-        assert!(s.decode_elapsed.is_some());
-        r.finish();
-        assert!(!p.active.load(Relaxed));
-        drop(t2);
+        r1.token();
+        r1.token();
+        let r2 = p.begin(t2, 200);
+        assert_eq!(p.snapshot().active, 2);
+        r1.token();
+        r2.token();
+        assert_eq!(p.snapshot().batch_tokens, 2);
+        r1.finish();
+        assert_eq!(p.snapshot().active, 1);
+        r2.finish();
+        assert_eq!(p.snapshot().active, 0);
         assert_eq!(p.snapshot().queued, 0);
     }
 
@@ -366,3 +483,4 @@ mod tests {
         assert_eq!(REDRAW.as_millis(), 100);
     }
 }
+

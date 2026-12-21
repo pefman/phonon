@@ -1032,6 +1032,229 @@ mod cuda {
 
 
     #[allow(clippy::too_many_arguments)]
+
+    /// Single-row (t=1) in-place PLE dilated conv on row row_idx of a batched [B, ch] tensor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_dilated_conv_row_dev(
+        conv_state: &mut DeviceBuf,
+        conv_input: &DeviceBuf,
+        conv_weight: &DeviceBuf,
+        gated: &DeviceBuf,
+        outer_residual: &DeviceBuf,
+        out: &mut DeviceBuf,
+        row_idx: usize,
+        ch: usize,
+        klen: usize,
+        dil: usize,
+        slen: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let off = row_idx * ch;
+        check(unsafe {
+            phonon_ple_dilated_conv_dev(
+                conv_state.as_mut_ptr() as *mut f32,
+                (conv_input.as_ptr() as *const f32).add(off),
+                conv_weight.as_ptr() as *const f32,
+                (gated.as_ptr() as *const f32).add(off),
+                (outer_residual.as_ptr() as *const f32).add(off),
+                (out.as_mut_ptr() as *mut f32).add(off),
+                1,
+                ch as i32,
+                klen as i32,
+                dil as i32,
+                slen as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Single-row (t=1) GDN conv1d+SiLU on row row_idx of a batched [B, qkv_dim] tensor.
+    pub fn gdn_conv1d_silu_row_dev(
+        qkv: &DeviceBuf,
+        conv_state: &mut DeviceBuf,
+        conv_weight: &DeviceBuf,
+        qkv_act: &mut DeviceBuf,
+        row_idx: usize,
+        qkv_dim: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_gdn_conv1d_silu_dev(
+                (qkv.as_ptr() as *const f32).add(row_idx * qkv_dim),
+                conv_state.as_mut_ptr() as *mut f32,
+                conv_weight.as_ptr() as *const f32,
+                qkv_act.as_mut_ptr() as *mut f32,
+                1,
+                qkv_dim as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Single-row (t=1) GDN recurrence + gated norm on row row_idx of batched [B, ...] tensors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_recurrence_gated_norm_row_dev(
+        qkv_act: &DeviceBuf,
+        a: &DeviceBuf,
+        b: &DeviceBuf,
+        z: &DeviceBuf,
+        a_log: &DeviceBuf,
+        dt_bias: &DeviceBuf,
+        norm_weight: &DeviceBuf,
+        ssm_state: &mut DeviceBuf,
+        out: &mut DeviceBuf,
+        row_idx: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        head_k_dim: usize,
+        head_v_dim: usize,
+        rms_norm_eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let z_stride = num_v_heads * head_v_dim;
+        check(unsafe {
+            phonon_gdn_recurrence_gated_norm_dev(
+                qkv_act.as_ptr() as *const f32,
+                (a.as_ptr() as *const f32).add(row_idx * num_v_heads),
+                (b.as_ptr() as *const f32).add(row_idx * num_v_heads),
+                (z.as_ptr() as *const f32).add(row_idx * z_stride),
+                a_log.as_ptr() as *const f32,
+                dt_bias.as_ptr() as *const f32,
+                norm_weight.as_ptr() as *const f32,
+                ssm_state.as_mut_ptr() as *mut f32,
+                (out.as_mut_ptr() as *mut f32).add(row_idx * z_stride),
+                1,
+                num_k_heads as i32,
+                num_v_heads as i32,
+                head_k_dim as i32,
+                head_v_dim as i32,
+                rms_norm_eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Single-row (t=1) QSA prep + KV append on row row_idx of batched [B, ...] tensors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_prep_and_kv_append_row_dev(
+        q_gate: &DeviceBuf,
+        k_raw: &DeviceBuf,
+        v_raw: &DeviceBuf,
+        q_norm_w: &DeviceBuf,
+        k_norm_w: &DeviceBuf,
+        q_out: &mut DeviceBuf,
+        gate_out: &mut DeviceBuf,
+        kv_k_codes: Option<&mut DeviceBuf>,
+        kv_k_scales: Option<&mut DeviceBuf>,
+        kv_v_codes: Option<&mut DeviceBuf>,
+        kv_v_scales: Option<&mut DeviceBuf>,
+        kv_k_bf16: Option<&mut DeviceBuf>,
+        kv_v_bf16: Option<&mut DeviceBuf>,
+        row_idx: usize,
+        start_pos: usize,
+        nh: usize,
+        nkv: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f64,
+        eps: f32,
+        is_bf16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let ptr_u8 = |b: Option<&mut DeviceBuf>| {
+            b.map(|x| x.as_mut_ptr() as *mut u8).unwrap_or(std::ptr::null_mut())
+        };
+        let ptr_u16 = |b: Option<&mut DeviceBuf>| {
+            b.map(|x| x.as_mut_ptr() as *mut u16).unwrap_or(std::ptr::null_mut())
+        };
+        let qg_stride = nh * 2 * head_dim;
+        let kv_stride = nkv * head_dim;
+        check(unsafe {
+            phonon_qsa_prep_and_kv_append_dev(
+                (q_gate.as_ptr() as *const f32).add(row_idx * qg_stride),
+                (k_raw.as_ptr() as *const f32).add(row_idx * kv_stride),
+                (v_raw.as_ptr() as *const f32).add(row_idx * kv_stride),
+                q_norm_w.as_ptr() as *const f32,
+                k_norm_w.as_ptr() as *const f32,
+                q_out.as_mut_ptr() as *mut f32,
+                gate_out.as_mut_ptr() as *mut f32,
+                ptr_u8(kv_k_codes),
+                ptr_u8(kv_k_scales),
+                ptr_u8(kv_v_codes),
+                ptr_u8(kv_v_scales),
+                ptr_u16(kv_k_bf16),
+                ptr_u16(kv_v_bf16),
+                start_pos as i32,
+                1,
+                nh as i32,
+                nkv as i32,
+                head_dim as i32,
+                rotary_dim as i32,
+                rope_theta,
+                eps,
+                if is_bf16 { 1 } else { 0 },
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Single-row (t=1) QSA GQA decode writing into row row_idx of batched out [B, nh*head_dim].
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_row_dev(
+        q_in: &DeviceBuf,
+        gate_in: &DeviceBuf,
+        kv_k_codes: Option<&DeviceBuf>,
+        kv_k_scales: Option<&DeviceBuf>,
+        kv_v_codes: Option<&DeviceBuf>,
+        kv_v_scales: Option<&DeviceBuf>,
+        kv_k_bf16: Option<&DeviceBuf>,
+        kv_v_bf16: Option<&DeviceBuf>,
+        partial_acc: &mut DeviceBuf,
+        partial_m: &mut DeviceBuf,
+        partial_l: &mut DeviceBuf,
+        out: &mut DeviceBuf,
+        row_idx: usize,
+        start_pos: usize,
+        nh: usize,
+        nkv: usize,
+        head_dim: usize,
+        max_splits: usize,
+        is_bf16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let ptr_u8 = |b: Option<&DeviceBuf>| {
+            b.map(|x| x.as_ptr() as *const u8).unwrap_or(std::ptr::null())
+        };
+        let ptr_u16 = |b: Option<&DeviceBuf>| {
+            b.map(|x| x.as_ptr() as *const u16).unwrap_or(std::ptr::null())
+        };
+        let out_stride = nh * head_dim;
+        check(unsafe {
+            phonon_qsa_gqa_dev(
+                q_in.as_ptr() as *const f32,
+                gate_in.as_ptr() as *const f32,
+                ptr_u8(kv_k_codes),
+                ptr_u8(kv_k_scales),
+                ptr_u8(kv_v_codes),
+                ptr_u8(kv_v_scales),
+                ptr_u16(kv_k_bf16),
+                ptr_u16(kv_v_bf16),
+                partial_acc.as_mut_ptr() as *mut f32,
+                partial_m.as_mut_ptr() as *mut f32,
+                partial_l.as_mut_ptr() as *mut f32,
+                (out.as_mut_ptr() as *mut f32).add(row_idx * out_stride),
+                start_pos as i32,
+                1,
+                nh as i32,
+                nkv as i32,
+                head_dim as i32,
+                max_splits as i32,
+                if is_bf16 { 1 } else { 0 },
+                stream.raw(),
+            )
+        })
+    }
+
     pub fn qsa_prep_and_kv_append_dev(
         q_gate: &DeviceBuf,
         k_raw: &DeviceBuf,
@@ -2247,6 +2470,17 @@ mod cuda {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_dilated_conv_row_dev(_cs: &mut DeviceBuf, _ci: &DeviceBuf, _cw: &DeviceBuf, _g: &DeviceBuf, _r: &DeviceBuf, _o: &mut DeviceBuf, _ri: usize, _ch: usize, _k: usize, _d: usize, _s: usize, _st: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    pub fn gdn_conv1d_silu_row_dev(_q: &DeviceBuf, _cs: &mut DeviceBuf, _cw: &DeviceBuf, _qa: &mut DeviceBuf, _ri: usize, _qd: usize, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_recurrence_gated_norm_row_dev(_qa: &DeviceBuf, _a: &DeviceBuf, _b: &DeviceBuf, _z: &DeviceBuf, _al: &DeviceBuf, _dt: &DeviceBuf, _nw: &DeviceBuf, _st: &mut DeviceBuf, _o: &mut DeviceBuf, _ri: usize, _nk: usize, _nv: usize, _dk: usize, _dv: usize, _e: f32, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_prep_and_kv_append_row_dev(_qg: &DeviceBuf, _kr: &DeviceBuf, _vr: &DeviceBuf, _qn: &DeviceBuf, _kn: &DeviceBuf, _qo: &mut DeviceBuf, _go: &mut DeviceBuf, _kc: Option<&mut DeviceBuf>, _ks: Option<&mut DeviceBuf>, _vc: Option<&mut DeviceBuf>, _vs: Option<&mut DeviceBuf>, _kb: Option<&mut DeviceBuf>, _vb: Option<&mut DeviceBuf>, _ri: usize, _sp: usize, _nh: usize, _nkv: usize, _hd: usize, _rd: usize, _th: f64, _eps: f32, _ib: bool, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_row_dev(_q: &DeviceBuf, _g: &DeviceBuf, _kc: Option<&DeviceBuf>, _ks: Option<&DeviceBuf>, _vc: Option<&DeviceBuf>, _vs: Option<&DeviceBuf>, _kb: Option<&DeviceBuf>, _vb: Option<&DeviceBuf>, _pa: &mut DeviceBuf, _pm: &mut DeviceBuf, _pl: &mut DeviceBuf, _o: &mut DeviceBuf, _ri: usize, _sp: usize, _nh: usize, _nkv: usize, _hd: usize, _ms: usize, _ib: bool, _s: &CudaStream) -> Result<(), CudaError> { Err(CudaError(-1)) }
+
     pub fn qsa_prep_and_kv_append_dev(_qg: &DeviceBuf, _kr: &DeviceBuf, _vr: &DeviceBuf, _qn: &DeviceBuf, _kn: &DeviceBuf, _qo: &mut DeviceBuf, _go: &mut DeviceBuf, _kc: Option<&mut DeviceBuf>, _ks: Option<&mut DeviceBuf>, _vc: Option<&mut DeviceBuf>, _vs: Option<&mut DeviceBuf>, _kb: Option<&mut DeviceBuf>, _vb: Option<&mut DeviceBuf>, _sp: usize, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _rd: usize, _th: f64, _eps: f32, _ib: bool, _s: &CudaStream) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
@@ -2360,7 +2594,7 @@ mod cuda {
 }
 
 pub use cuda::{
-    alloc_bytes, alloc_pinned_bytes, gdn_conv1d_silu_dev, qsa_gqa_dev, qsa_prep_and_kv_append_dev, gdn_recurrence_gated_norm_dev, mem_get_info, alloc_pinned_wc_bytes, copy_d2d_async, copy_d2h_async, copy_h2d_async, create_event, create_stream,
+    alloc_bytes, alloc_pinned_bytes, gdn_conv1d_silu_dev, qsa_gqa_dev, qsa_prep_and_kv_append_dev, gdn_recurrence_gated_norm_dev, ple_dilated_conv_row_dev, gdn_conv1d_silu_row_dev, gdn_recurrence_gated_norm_row_dev, qsa_prep_and_kv_append_row_dev, qsa_gqa_row_dev, mem_get_info, alloc_pinned_wc_bytes, copy_d2d_async, copy_d2h_async, copy_h2d_async, create_event, create_stream,
     download_bytes, download_f32, event_record, CudaGraphExec, graph_launch, stream_begin_capture, stream_end_capture_instantiate, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
     hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, linear_bf16_w_dev_async, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
     moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,

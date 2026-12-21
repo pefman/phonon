@@ -206,7 +206,7 @@ int launch_linear_bf16_async_impl(
 ) {
     CublasState& cb = get_cublas_state();
     // Use cuBLAS tensor-core BF16->FP32 GEMM for prefill (m >= 8, n >= 8, k >= 64)
-    if (m >= 16 && n >= 8 && k >= 64 && !cb.exact_prefill && cb.handle) {
+    if (m > 16 && n >= 8 && k >= 64 && !cb.exact_prefill && cb.handle) {
         const size_t need = static_cast<size_t>(m) * static_cast<size_t>(k);
         if (need > cb.a_bf16_cap) {
             if (cb.a_bf16) cudaFree(cb.a_bf16);
@@ -249,17 +249,30 @@ int launch_linear_bf16_async_impl(
 
     static int scalar_gemv = -1; if (scalar_gemv < 0) { const char* e = getenv("PHONON_SCALAR_GEMV"); scalar_gemv = (e && e[0] == '1') ? 1 : 0; }
     if (!scalar_gemv && (k & 7) == 0) {
-        if (m == 2) {
-            linear_bf16_w_warp_multi_kernel<2><<<(n + 7) / 8, 256, 0, st>>>(a_dev, b_bf16_dev, c_dev, n, k);
-            return static_cast<int>(cudaGetLastError());
-        }
-        if (m == 3) {
-            linear_bf16_w_warp_multi_kernel<3><<<(n + 7) / 8, 256, 0, st>>>(a_dev, b_bf16_dev, c_dev, n, k);
-            return static_cast<int>(cudaGetLastError());
-        }
-        if (m == 4) {
-            linear_bf16_w_warp_multi_kernel<4><<<(n + 7) / 8, 256, 0, st>>>(a_dev, b_bf16_dev, c_dev, n, k);
-            return static_cast<int>(cudaGetLastError());
+        if (m >= 2 && m <= 16) {
+            int row = 0;
+            while (row < m) {
+                const int rem = m - row;
+                const float* a_row = a_dev + static_cast<size_t>(row) * static_cast<size_t>(k);
+                float* c_row = c_dev + static_cast<size_t>(row) * static_cast<size_t>(n);
+                if (rem >= 4) {
+                    linear_bf16_w_warp_multi_kernel<4><<<(n + 7) / 8, 256, 0, st>>>(a_row, b_bf16_dev, c_row, n, k);
+                    row += 4;
+                } else if (rem == 3) {
+                    linear_bf16_w_warp_multi_kernel<3><<<(n + 7) / 8, 256, 0, st>>>(a_row, b_bf16_dev, c_row, n, k);
+                    row += 3;
+                } else if (rem == 2) {
+                    linear_bf16_w_warp_multi_kernel<2><<<(n + 7) / 8, 256, 0, st>>>(a_row, b_bf16_dev, c_row, n, k);
+                    row += 2;
+                } else {
+                    dim3 grid((n + 7) / 8, 1);
+                    linear_bf16_w_warp_kernel<<<grid, 256, 0, st>>>(a_row, b_bf16_dev, c_row, 1, n, k);
+                    row += 1;
+                }
+                cudaError_t err = cudaGetLastError();
+                if (err != cudaSuccess) return static_cast<int>(err);
+            }
+            return 0;
         }
         dim3 grid((n + 7) / 8, m);
         linear_bf16_w_warp_kernel<<<grid, 256, 0, st>>>(a_dev, b_bf16_dev, c_dev, m, n, k);
