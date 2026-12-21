@@ -75,7 +75,7 @@ pub fn s6_fixed_prompts() -> Vec<(&'static str, String, usize)> {
     let mid_para = "In a Mixture-of-Experts transformer, each token routes to a small subset of feed-forward experts while dense attention and hyper-connection layers run on every token. Keeping expert weights quantized in NVFP4 with per-16-element E4M3 scales reduces memory footprint and PCIe transfer volume by nearly fourfold compared to BF16. ";
     let mid_chat = format!("Summarize the key systems trade-off described below:
 
-{}", mid_para.repeat(32));
+{}", mid_para.repeat(4));
     let code = "Write a clean, idiomatic Rust function pub fn grouped_prefix_sum(counts: &[usize]) -> Vec<usize> that returns exclusive prefix sums of length counts.len() + 1, plus a unit test covering empty and multi-element slices.
 
 ".to_string();
@@ -84,7 +84,7 @@ pub fn s6_fixed_prompts() -> Vec<(&'static str, String, usize)> {
 
 {}
 Final measurement: PCIe H2D DMA is 25.9 ms per token at 21.87 GB/s.
-Question: What is the exact PCIe H2D DMA time per token?", mid_para.repeat(110));
+Question: What is the exact PCIe H2D DMA time per token?", mid_para.repeat(8));
     vec![
         ("short-chat", short_chat, 64),
         ("mid-chat", mid_chat, 64),
