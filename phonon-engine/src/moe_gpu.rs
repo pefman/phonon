@@ -130,10 +130,12 @@ impl ExpertSlotLayout {
         let dc_len = hidden * k16_mid * 8;
         let ds_len = hidden.div_ceil(128) * 128 * out_cols_mid;
 
+        // Contiguous gate|up layout matching Phonon format v1 on-disk order:
+        // gate_codes, up_codes, gate_scales, up_scales, down_codes, down_scales.
         let gate_codes_off = 0;
-        let gate_scales_off = align16(gate_codes_off + gc_len);
-        let up_codes_off = align16(gate_scales_off + gs_len);
-        let up_scales_off = align16(up_codes_off + gc_len);
+        let up_codes_off = align16(gate_codes_off + gc_len);
+        let gate_scales_off = align16(up_codes_off + gc_len);
+        let up_scales_off = align16(gate_scales_off + gs_len);
         let down_codes_off = align16(up_scales_off + gs_len);
         let down_scales_off = align16(down_codes_off + dc_len);
         let stride_bytes = align16(down_scales_off + ds_len);

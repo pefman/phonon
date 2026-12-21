@@ -223,7 +223,7 @@ fn loader_real_pack_counts() {
     };
     let w = EngineWeights::open(&pack_path, &opts).expect("open real pack");
     let hdr = w.pack().header();
-    assert_eq!(hdr.tensors.len(), 62_490);
+    assert_eq!(hdr.tensors.len(), 62_496);
     assert_eq!(hdr.sections.len(), 4);
     assert_eq!(hdr.experts_layout.len(), 10_240);
 
@@ -232,5 +232,5 @@ fn loader_real_pack_counts() {
         .iter()
         .filter(|(k, v)| k.starts_with("mtp.") && **v == Placement::Unmapped)
         .count();
-    assert_eq!(unmapped_mtp, 31);
+    assert_eq!(unmapped_mtp, 37);
 }

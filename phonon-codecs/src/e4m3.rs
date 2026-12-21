@@ -19,3 +19,43 @@ pub fn e4m3_to_f32(b: u8) -> f32 {
     };
     f32::from_bits(mag | (sign << 24))
 }
+
+/// Round x to nearest FP8 E4M3FN byte (1 sign, 4 exp bias 7, 3 mantissa;
+/// no infinities, max finite = 448.0, 0x7F/0xFF = NaN), ties-to-even.
+pub fn f32_to_e4m3(x: f32) -> u8 {
+    if x.is_nan() {
+        return 0x7F;
+    }
+    let sign: u8 = if x.is_sign_negative() { 0x80 } else { 0 };
+    let ax = x.abs();
+    if ax == 0.0 {
+        return sign;
+    }
+    if ax >= 448.0 {
+        return sign | 0x7E;
+    }
+    let bits = ax.to_bits();
+    let f_exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let f_man = bits & 0x7FFFFF;
+    if f_exp < -6 {
+        let scaled = ax * 512.0;
+        let rounded = scaled.round_ties_even() as u32;
+        if rounded >= 8 {
+            return sign | 0x08;
+        }
+        return sign | (rounded as u8);
+    }
+    let exp_bits = (f_exp + 7) as u32;
+    let top3 = f_man >> 20;
+    let rem = f_man & 0xFFFFF;
+    let half = 0x80000;
+    let inc = rem > half || (rem == half && (top3 & 1) == 1);
+    let mut raw = (exp_bits << 3) | top3;
+    if inc {
+        raw += 1;
+    }
+    if raw >= 0x7F {
+        raw = 0x7E;
+    }
+    sign | (raw as u8)
+}

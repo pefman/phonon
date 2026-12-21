@@ -124,3 +124,94 @@ pub fn dequant(view: &Nvfp4View<'_>, out: &mut [f32]) {
         }
     }
 }
+
+/// Round x (clamped to [-6.0, 6.0]) to an E2M1 4-bit nibble (round-to-nearest-even).
+pub fn f32_to_e2m1(x: f32) -> u8 {
+    let sign: u8 = if x.is_sign_negative() { 0x08 } else { 0 };
+    let ax = x.abs();
+    let code: u8 = if ax <= 0.25 {
+        0
+    } else if ax < 0.75 {
+        1
+    } else if ax <= 1.25 {
+        2
+    } else if ax < 1.75 {
+        3
+    } else if ax <= 2.5 {
+        4
+    } else if ax < 3.5 {
+        5
+    } else if ax <= 5.0 {
+        6
+    } else {
+        7
+    };
+    sign | code
+}
+
+/// Output of NVFP4 weight quantization for one [n, k] matrix (ModelOpt amax recipe).
+#[derive(Debug, Clone)]
+pub struct Nvfp4Quantized {
+    pub codes: Vec<u8>,
+    pub scales_tiled: Vec<u8>,
+    pub scale2: f32,
+}
+
+/// Quantize a row-major [n, k] FP32 weight matrix into NVFP4_PLANES using
+/// NVIDIA ModelOpt amax-based block-scale recipe (group size 16, E4M3FN block
+/// scales, per-tensor FP32 scale2 = tensor_amax / (448.0 * 6.0)).
+pub fn quantize_nvfp4_f32(weights: &[f32], n: usize, k: usize) -> Nvfp4Quantized {
+    assert_eq!(k % GROUP, 0, "quantize_nvfp4_f32: k ({k}) must be a multiple of {GROUP}");
+    assert_eq!(weights.len(), n * k, "quantize_nvfp4_f32: weights len must be n*k");
+    let k16 = k / GROUP;
+    let k2 = k / 2;
+    let mut tensor_amax = 0.0f32;
+    for &v in weights {
+        let av = v.abs();
+        if av > tensor_amax {
+            tensor_amax = av;
+        }
+    }
+    let scale2 = if tensor_amax > 0.0 {
+        tensor_amax / (448.0 * 6.0)
+    } else {
+        1.0
+    };
+    let inv_scale2_6 = if scale2 > 0.0 { 1.0 / (scale2 * 6.0) } else { 0.0 };
+    let mut codes = vec![0u8; n * k2];
+    let mut scales_rm = vec![0u8; n * k16];
+    for r in 0..n {
+        let w_row = &weights[r * k..(r + 1) * k];
+        let c_row = &mut codes[r * k2..(r + 1) * k2];
+        let s_row = &mut scales_rm[r * k16..(r + 1) * k16];
+        for g in 0..k16 {
+            let grp = &w_row[g * GROUP..(g + 1) * GROUP];
+            let mut g_amax = 0.0f32;
+            for &v in grp {
+                let av = v.abs();
+                if av > g_amax {
+                    g_amax = av;
+                }
+            }
+            let s_f = (g_amax * inv_scale2_6).clamp(0.0, 448.0);
+            let s_byte = crate::e4m3::f32_to_e4m3(s_f);
+            s_row[g] = s_byte;
+            let denom = crate::e4m3::e4m3_to_f32(s_byte) * scale2;
+            let inv = if denom != 0.0 { 1.0 / denom } else { 0.0 };
+            for b in 0..8 {
+                let v0 = (grp[2 * b] * inv).clamp(-6.0, 6.0);
+                let v1 = (grp[2 * b + 1] * inv).clamp(-6.0, 6.0);
+                c_row[g * 8 + b] = (f32_to_e2m1(v0) & 0x0F) | ((f32_to_e2m1(v1) & 0x0F) << 4);
+            }
+        }
+    }
+    let scales_tiled = tile_scales(&scales_rm, n, k16);
+    Nvfp4Quantized { codes, scales_tiled, scale2 }
+}
+
+/// Quantize a row-major [n, k] BF16 weight matrix (LE bytes) into NVFP4_PLANES.
+pub fn quantize_nvfp4_bf16(bf16_bytes: &[u8], n: usize, k: usize) -> Nvfp4Quantized {
+    assert_eq!(bf16_bytes.len(), n * k * 2, "quantize_nvfp4_bf16: len must be n*k*2");
+    let f32s = crate::bf16::bf16_bytes_to_f32(bf16_bytes);
+    quantize_nvfp4_f32(&f32s, n, k)
+}

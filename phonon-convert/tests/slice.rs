@@ -76,6 +76,14 @@ fn slice_synthetic_e2e() {
     );
     assert_eq!(
         classify("mtp.layers.0.mlp.experts.gate_up_proj").unwrap(),
+        (SectionKind::Mtp, TensorKind::MtpNvfp4Experts)
+    );
+    assert_eq!(
+        classify("mtp.layers.0.mlp.experts.down_proj").unwrap(),
+        (SectionKind::Mtp, TensorKind::MtpNvfp4Experts)
+    );
+    assert_eq!(
+        classify("mtp.fc_hidden.weight").unwrap(),
         (SectionKind::Mtp, TensorKind::MirrorBf16)
     );
     assert_eq!(
@@ -180,11 +188,12 @@ fn slice_synthetic_e2e() {
     let n = 4usize;
     let k16 = 1usize;
     let k = k16 * 16;
-    // Write-order pin: (layer, expert) asc, gate/up/down, codes-then-scales.
+    // Write-order pin: (layer, expert) asc, contiguous gate|up:
+    // gate_codes, up_codes, gate_scales, up_scales, down_codes, down_scales.
     // Fixture shapes make every projection 32 B codes + 512 B tiled scales.
     assert_eq!(gate.codes_off - base, 0);
-    assert_eq!(gate.scales_off - base, 32);
-    assert_eq!(e.up.codes_off - base, 544);
+    assert_eq!(e.up.codes_off - base, 32);
+    assert_eq!(gate.scales_off - base, 64);
     assert_eq!(e.up.scales_off - base, 576);
     assert_eq!(e.down.codes_off - base, 1088);
     assert_eq!(e.down.scales_off - base, 1120);
@@ -336,7 +345,7 @@ fn plan_inventory_real() {
     // Tensor records = non-Skip names: 122,880 − 61,440 (scale2/input_scale
     // are header-only) = 61,440 expert records, + 891 dense + 31 mtp + 128
     // ngram = 62,490.
-    assert_eq!(header.tensors.len(), 61_440 + 891 + 31 + 128);
+    assert_eq!(header.tensors.len(), 61_440 + 891 + 37 + 128);
 
     // --- section sizes vs index-computed expectation --------------------------
     // Expert members = codes len + *tiled* scales len. Real shapes are exact

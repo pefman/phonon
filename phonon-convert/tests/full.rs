@@ -209,7 +209,7 @@ fn full_pack_real() {
     assert_eq!(visual, 0, "visual leakage into the pack");
     assert_eq!(per_section.get("experts").copied().unwrap_or(0), 61_440, "expert records (scale2/input_scale are header-only): {per_section:?}");
     assert_eq!(per_section.get("dense").copied().unwrap_or(0), 891, "dense records: {per_section:?}");
-    assert_eq!(per_section.get("mtp").copied().unwrap_or(0), 31, "mtp records: {per_section:?}");
+    assert_eq!(per_section.get("mtp").copied().unwrap_or(0), 37, "mtp records: {per_section:?}");
     assert_eq!(per_section.get("ngram").copied().unwrap_or(0), 128, "ngram records: {per_section:?}");
 
     // Section tiers: dense=hot, experts=warm, mtp=hot, ngram=cold.

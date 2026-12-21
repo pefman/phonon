@@ -145,3 +145,45 @@ fn bf16_mirror() {
     let v = bf16_bytes_to_f32(&[0x00, 0x3F, 0x00, 0x40]);
     assert_eq!(v, vec![0.5, 2.0]);
 }
+
+#[test]
+fn quantize_nvfp4_roundtrip() {
+    let n = 128;
+    let k = 64;
+    let mut w = vec![0.0f32; n * k];
+    let mut seed: u64 = 0x1234_5678_9abc_def0;
+    for v in &mut w {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((seed >> 33) as f32) / ((1u64 << 31) as f32) * 2.0 - 1.0;
+        *v = u * 0.25;
+    }
+    let q = phonon_codecs::quantize_nvfp4_f32(&w, n, k);
+    assert_eq!(q.codes.len(), n * (k / 2));
+    assert_eq!(q.scales_tiled.len(), 128 * 4);
+    assert!(q.scale2.is_finite() && q.scale2 > 0.0);
+    let mut dq = vec![0.0f32; n * k];
+    phonon_codecs::dequant(
+        &phonon_codecs::Nvfp4View {
+            codes: &q.codes,
+            scales_tiled: &q.scales_tiled,
+            n,
+            k16: k / 16,
+            scale2: q.scale2,
+        },
+        &mut dq,
+    );
+    let mut dot = 0.0f64;
+    let mut nw = 0.0f64;
+    let mut nd = 0.0f64;
+    for (&a, &b) in w.iter().zip(dq.iter()) {
+        assert!(b.is_finite());
+        dot += (a as f64) * (b as f64);
+        nw += (a as f64) * (a as f64);
+        nd += (b as f64) * (b as f64);
+    }
+    let cos = dot / (nw.sqrt() * nd.sqrt());
+    assert!(cos > 0.995, "NVFP4 roundtrip cosine too low: {cos}");
+    // All-zero matrix edge case
+    let z = phonon_codecs::quantize_nvfp4_f32(&vec![0.0f32; 16 * 16], 16, 16);
+    assert!(z.codes.iter().all(|&b| b == 0));
+}

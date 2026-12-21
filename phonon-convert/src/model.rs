@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use phonon_codecs::tile_scales;
+use phonon_codecs::{quantize_nvfp4_bf16, tile_scales};
 use phonon_core::header::{
     ExpertRecord, Header, ModelInfo, NgramInfo, ProjectionRecord, SectionRecord, TensorRecord,
 };
@@ -64,6 +64,8 @@ pub fn section_name(kind: SectionKind) -> &'static str {
 pub enum TensorKind {
     /// Raw BF16 passthrough (dense, mtp).
     MirrorBf16,
+    /// MTP routed expert BF16 tensor quantized to NVFP4_PLANES (lossy draft head).
+    MtpNvfp4Experts,
     /// Raw FP8 E4M3 passthrough (PLE ngram shards).
     MirrorFp8,
     /// NVFP4 packed E2M1 codes (U8, K-packed row-major).
@@ -134,6 +136,11 @@ const PLE_AUX_NAMES: [&str; 4] = [
 pub fn classify(name: &str) -> Result<(SectionKind, TensorKind)> {
     if name.starts_with("model.visual.") {
         return Ok((SectionKind::Dense, TensorKind::Skip));
+    }
+    if name == "mtp.layers.0.mlp.experts.gate_up_proj"
+        || name == "mtp.layers.0.mlp.experts.down_proj"
+    {
+        return Ok((SectionKind::Mtp, TensorKind::MtpNvfp4Experts));
     }
     if name.starts_with("mtp.") {
         return Ok((SectionKind::Mtp, TensorKind::MirrorBf16));
@@ -269,6 +276,8 @@ pub struct Plan {
     pub mtp_order: Vec<String>,
     /// Ngram shard names in write order (numeric `shard_K`).
     pub ngram_order: Vec<String>,
+    /// Pre-quantized NVFP4_PLANES buffers for MTP routed expert tensor records.
+    pub mtp_quantized: BTreeMap<String, Vec<u8>>,
     /// Per (layer, expert) byte chunks for the experts section.
     pub expert_chunks: BTreeMap<(u32, u32), ExpertChunks>,
 }
@@ -294,6 +303,7 @@ pub fn build_plan(
     // ---- pass 1: classify + group -----------------------------------------
     let mut dense_names: Vec<String> = Vec::new();
     let mut mtp_names: Vec<String> = Vec::new();
+    let mut mtp_expert_names: Vec<String> = Vec::new();
     let mut ngram_names: Vec<String> = Vec::new();
     let mut experts_by_key: BTreeMap<(u32, u32), BTreeMap<(Proj, ScalePart), String>> =
         BTreeMap::new();
@@ -304,6 +314,7 @@ pub fn build_plan(
             (SectionKind::Dense, TensorKind::MirrorBf16) => dense_names.push(name.clone()),
             (SectionKind::Dense, TensorKind::Skip) => {} // visual + aux: no records
             (SectionKind::Mtp, TensorKind::MirrorBf16) => mtp_names.push(name.clone()),
+            (SectionKind::Mtp, TensorKind::MtpNvfp4Experts) => mtp_expert_names.push(name.clone()),
             (SectionKind::Ngram, TensorKind::MirrorFp8) => ngram_names.push(name.clone()),
             (SectionKind::Experts, _) => {
                 let (layer, expert, proj, part) = parse_expert_name(name)
@@ -343,6 +354,7 @@ pub fn build_plan(
     // MTP/ngram sliced out → empty orders (sections still present, size 0).
     if slice.is_some() {
         mtp_names.clear();
+        mtp_expert_names.clear();
         ngram_names.clear();
     }
 
@@ -352,9 +364,78 @@ pub fn build_plan(
     for n in &dense_names {
         dense_size += st.tensor_info(n)?.len;
     }
+    // Quantize MTP routed expert BF16 tensors to NVFP4_PLANES (lossy draft head).
+    let mut mtp_quantized: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut mtp_quant_meta: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
+    mtp_expert_names.sort();
+    for base in &mtp_expert_names {
+        let info = st.tensor_info(base)?;
+        if info.dtype != Dtype::BF16 || info.shape.len() != 3 {
+            return Err(PhError::Config(format!(
+                "{base}: expected 3D BF16 MTP expert tensor, got {:?} {:?}",
+                info.dtype, info.shape
+            )));
+        }
+        let (num_exp, n, k) = (info.shape[0], info.shape[1], info.shape[2]);
+        if k % 16 != 0 {
+            return Err(PhError::Config(format!(
+                "{base}: K ({k}) must be a multiple of 16 for NVFP4_PLANES"
+            )));
+        }
+        let raw = st.tensor_bytes(base)?;
+        let exp_bf16_bytes = n * k * 2;
+        // Parallelize per-expert NVFP4 quantization across up to 8 threads.
+        let threads = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(8).min(num_exp.max(1));
+        let chunk = num_exp.div_ceil(threads);
+        let mut per_exp: Vec<Option<phonon_codecs::Nvfp4Quantized>> = (0..num_exp).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (ti, slot_chunk) in per_exp.chunks_mut(chunk).enumerate() {
+                let start = ti * chunk;
+                handles.push(scope.spawn(move || {
+                    for (local_i, slot) in slot_chunk.iter_mut().enumerate() {
+                        let e = start + local_i;
+                        let slice = &raw[e * exp_bf16_bytes..(e + 1) * exp_bf16_bytes];
+                        *slot = Some(quantize_nvfp4_bf16(slice, n, k));
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("MTP quantizer thread panicked");
+            }
+        });
+        let mut all_codes = Vec::with_capacity(num_exp * n * (k / 2));
+        let scales_per_exp = per_exp[0].as_ref().map(|q| q.scales_tiled.len()).unwrap_or(0);
+        let mut all_scales = Vec::with_capacity(num_exp * scales_per_exp);
+        let mut all_scale2 = Vec::with_capacity(num_exp * 4);
+        let mut all_input_scale = Vec::with_capacity(num_exp * 4);
+        for slot in per_exp {
+            let q = slot.unwrap();
+            all_codes.extend_from_slice(&q.codes);
+            all_scales.extend_from_slice(&q.scales_tiled);
+            all_scale2.extend_from_slice(&q.scale2.to_le_bytes());
+            all_input_scale.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        for (suffix, dtype, shape, buf) in [
+            ("weight", "U8", vec![num_exp, n, k / 2], all_codes),
+            ("weight_scale", "F8_E4M3", vec![num_exp, n, k / 16], all_scales),
+            ("weight_scale_2", "F32", vec![num_exp], all_scale2),
+            ("input_scale", "F32", vec![num_exp], all_input_scale),
+        ] {
+            let rec_name = format!("{base}.{suffix}");
+            mtp_quant_meta.insert(rec_name.clone(), (dtype.to_string(), shape));
+            mtp_quantized.insert(rec_name.clone(), buf);
+            mtp_names.push(rec_name);
+        }
+    }
+    mtp_names.sort();
     let mut mtp_size: usize = 0;
     for n in &mtp_names {
-        mtp_size += st.tensor_info(n)?.len;
+        if let Some(buf) = mtp_quantized.get(n) {
+            mtp_size += buf.len();
+        } else {
+            mtp_size += st.tensor_info(n)?.len;
+        }
     }
     let mut ngram_size: usize = 0;
     for n in &ngram_names {
@@ -535,20 +616,37 @@ pub fn build_plan(
     }
     let mut mtp_off: usize = 0;
     for name in &mtp_names {
-        let info = st.tensor_info(name)?;
-        tensors.insert(
-            name.clone(),
-            TensorRecord {
-                codec: phonon_core::CODEC_BF16,
-                dtype: dtype_str(info.dtype),
-                shape: info.shape.clone(),
-                section: "mtp".to_string(),
-                offset: mtp_off,
-                size: info.len,
-                alias: None,
-            },
-        );
-        mtp_off += info.len;
+        if let Some(buf) = mtp_quantized.get(name) {
+            let (dtype, shape) = mtp_quant_meta.get(name).unwrap();
+            tensors.insert(
+                name.clone(),
+                TensorRecord {
+                    codec: phonon_core::CODEC_NVFP4_PLANES,
+                    dtype: dtype.clone(),
+                    shape: shape.clone(),
+                    section: "mtp".to_string(),
+                    offset: mtp_off,
+                    size: buf.len(),
+                    alias: None,
+                },
+            );
+            mtp_off += buf.len();
+        } else {
+            let info = st.tensor_info(name)?;
+            tensors.insert(
+                name.clone(),
+                TensorRecord {
+                    codec: phonon_core::CODEC_BF16,
+                    dtype: dtype_str(info.dtype),
+                    shape: info.shape.clone(),
+                    section: "mtp".to_string(),
+                    offset: mtp_off,
+                    size: info.len,
+                    alias: None,
+                },
+            );
+            mtp_off += info.len;
+        }
     }
     let mut ngram_off: usize = 0;
     for name in &ngram_names {
@@ -624,6 +722,7 @@ pub fn build_plan(
         dense_order: dense_names,
         mtp_order: mtp_names,
         ngram_order: ngram_names,
+        mtp_quantized,
         expert_chunks,
     })
 }
@@ -815,33 +914,37 @@ pub fn convert_plan(st: &SafetensorsDir, plan: &Plan, out: &Path) -> Result<()> 
         // in write order ((layer, expert) asc, gate/up/down, codes-then-scales)
         // and assign offsets. TensorRecord.offset is section-relative;
         // ProjectionRecord.{codes_off,scales_off} is pack-absolute.
+        // Contiguous gate|up per expert: gate_codes, up_codes, gate_scales, up_scales, down_codes, down_scales.
         let mut cursor: usize = 0;
         for e in &mut header.experts_layout {
-            for p in [&mut e.gate, &mut e.up, &mut e.down] {
-                p.codes_off = expert_base + cursor;
-                cursor += p.codes_len;
-                p.scales_off = expert_base + cursor;
-                cursor += p.scales_len;
-            }
+            e.gate.codes_off = expert_base + cursor;
+            cursor += e.gate.codes_len;
+            e.up.codes_off = expert_base + cursor;
+            cursor += e.up.codes_len;
+            e.gate.scales_off = expert_base + cursor;
+            cursor += e.gate.scales_len;
+            e.up.scales_off = expert_base + cursor;
+            cursor += e.up.scales_len;
+            e.down.codes_off = expert_base + cursor;
+            cursor += e.down.codes_len;
+            e.down.scales_off = expert_base + cursor;
+            cursor += e.down.scales_len;
         }
-        // Tensor records mirror the same order: for each (layer, expert) in
-        // layout order, the 4 parts (codes, scales per projection) get
-        // section-relative offsets.
         let mut tcursor: usize = 0;
         for e in &header.experts_layout {
-            for (proj, p) in [("gate", &e.gate), ("up", &e.up), ("down", &e.down)] {
-                let codes_name =
-                    expert_tensor_name(e.layer, e.expert, proj, "weight");
-                if let Some(rec) = header.tensors.get_mut(&codes_name) {
+            for (proj, part, len) in [
+                ("gate", "weight", e.gate.codes_len),
+                ("up", "weight", e.up.codes_len),
+                ("gate", "weight_scale", e.gate.scales_len),
+                ("up", "weight_scale", e.up.scales_len),
+                ("down", "weight", e.down.codes_len),
+                ("down", "weight_scale", e.down.scales_len),
+            ] {
+                let tname = expert_tensor_name(e.layer, e.expert, proj, part);
+                if let Some(rec) = header.tensors.get_mut(&tname) {
                     rec.offset = tcursor;
                 }
-                tcursor += p.codes_len;
-                let scales_name =
-                    expert_tensor_name(e.layer, e.expert, proj, "weight_scale");
-                if let Some(rec) = header.tensors.get_mut(&scales_name) {
-                    rec.offset = tcursor;
-                }
-                tcursor += p.scales_len;
+                tcursor += len;
             }
         }
         debug_assert_eq!(tcursor, cursor, "record walk and layout walk must agree");
@@ -876,8 +979,8 @@ pub fn convert_plan(st: &SafetensorsDir, plan: &Plan, out: &Path) -> Result<()> 
     let mut expert_chunks: Vec<&[u8]> = Vec::new();
     for (_, chunks) in &plan.expert_chunks {
         expert_chunks.push(&chunks.gate_codes);
-        expert_chunks.push(&chunks.gate_scales_tiled);
         expert_chunks.push(&chunks.up_codes);
+        expert_chunks.push(&chunks.gate_scales_tiled);
         expert_chunks.push(&chunks.up_scales_tiled);
         expert_chunks.push(&chunks.down_codes);
         expert_chunks.push(&chunks.down_scales_tiled);
@@ -888,7 +991,13 @@ pub fn convert_plan(st: &SafetensorsDir, plan: &Plan, out: &Path) -> Result<()> 
     let mtp_chunks: Vec<&[u8]> = plan
         .mtp_order
         .iter()
-        .map(|n| st.tensor_bytes(n).unwrap())
+        .map(|n| {
+            if let Some(buf) = plan.mtp_quantized.get(n) {
+                buf.as_slice()
+            } else {
+                st.tensor_bytes(n).unwrap()
+            }
+        })
         .collect();
     writer.write_section("mtp", &mtp_chunks)?;
 
