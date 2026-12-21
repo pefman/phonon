@@ -36,6 +36,12 @@ impl Tok {
         Ok(Self { inner })
     }
 
+    /// Look up the vocabulary ID for a token string (including special tokens
+    /// such as `<|im_end|>`, `<think>`, `</think>`).
+    pub fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.inner.token_to_id(token)
+    }
+
     /// Encode raw prompt text into token IDs (no special tokens added).
     pub fn encode_ids(&self, text: &str) -> EngineResult<Vec<u32>> {
         let mut opts = EncodeOptions::default();
@@ -55,5 +61,16 @@ impl Tok {
         self.inner
             .decode(ids, &opts)
             .map_err(|e| EngineError::Tokenizer(format!("decode failed: {e}")))
+    }
+
+    /// Decode generated token IDs preserving special tokens (`<think>`,
+    /// `</think>`, `<tool_call>`, `</tool_call>`, `<|im_end|>`), used by
+    /// `phonon-server` so thinking and tool-call markers are parsed accurately.
+    pub fn decode_ids_raw(&self, ids: &[u32]) -> EngineResult<String> {
+        let mut opts = DecodeOptions::default();
+        opts.skip_special_tokens = false;
+        self.inner
+            .decode(ids, &opts)
+            .map_err(|e| EngineError::Tokenizer(format!("decode_raw failed: {e}")))
     }
 }

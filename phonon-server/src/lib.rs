@@ -2,6 +2,7 @@
 
 pub mod chat_template;
 pub mod openai;
+pub mod parser;
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,16 +18,18 @@ use axum::{Json, Router};
 use phonon_engine::engine::{Engine, GenerateOpts, SamplingOpts};
 use phonon_engine::hooks::HookBus;
 use phonon_engine::tokenizer::Tok;
+use serde_json::Value;
 use tokio::sync::{mpsc, Mutex};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
-use crate::chat_template::{render_qwen4_chatml, ChatMessage};
+use crate::chat_template::{render_qwen4_prompt, resolve_effort, RenderOpts};
 use crate::openai::{
     ChatChoice, ChatChunkChoice, ChatCompletionChunk, ChatCompletionRequest,
-    ChatCompletionResponse, ChatDelta, ErrorBody, ErrorResponse, HealthResponse, ModelObject,
-    ModelsResponse, Usage,
+    ChatCompletionResponse, ChatDelta, ChatResponseMessage, ErrorBody, ErrorResponse,
+    HealthResponse, ModelObject, ModelsResponse, ToolCallDelta, ToolCallFunctionDelta, Usage,
 };
+use crate::parser::{OutputParser, ParseOutput};
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -36,17 +39,31 @@ pub struct AppState {
     pub tok: Arc<Tok>,
     pub model_id: String,
     pub max_seq_len: usize,
+    pub default_thinking: bool,
+    pub im_end_id: Option<u32>,
     pub created_ts: u64,
 }
 
 impl AppState {
     pub fn new(engine: Engine, tok: Tok, model_id: impl Into<String>) -> Self {
+        Self::with_thinking(engine, tok, model_id, true)
+    }
+
+    pub fn with_thinking(
+        engine: Engine,
+        tok: Tok,
+        model_id: impl Into<String>,
+        default_thinking: bool,
+    ) -> Self {
         let max_seq_len = engine.max_seq_len();
+        let im_end_id = tok.token_to_id("<|im_end|>");
         Self {
             engine: Arc::new(Mutex::new(engine)),
             tok: Arc::new(tok),
             model_id: model_id.into(),
             max_seq_len,
+            default_thinking,
+            im_end_id,
             created_ts: now_unix(),
         }
     }
@@ -90,6 +107,7 @@ async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
         status: "ok",
         model: state.model_id,
         context: state.max_seq_len,
+        thinking: if state.default_thinking { "on" } else { "off" },
     })
 }
 
@@ -107,6 +125,103 @@ async fn handle_models(State(state): State<AppState>) -> Json<ModelsResponse> {
     })
 }
 
+fn emit_parse_output(
+    tx: &mpsc::UnboundedSender<Event>,
+    req_id: &str,
+    created: u64,
+    model: &str,
+    out: ParseOutput,
+    next_stream_tool_idx: &mut usize,
+) -> bool {
+    if !out.reasoning.is_empty() {
+        let chunk = ChatCompletionChunk {
+            id: req_id.to_string(),
+            object: "chat.completion.chunk",
+            created,
+            model: model.to_string(),
+            choices: vec![ChatChunkChoice {
+                index: 0,
+                delta: ChatDelta {
+                    reasoning_content: Some(out.reasoning),
+                    ..Default::default()
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+        };
+        if let Ok(s) = serde_json::to_string(&chunk) {
+            if tx.send(Event::default().data(s)).is_err() {
+                return false;
+            }
+        }
+    }
+
+    if !out.content.is_empty() {
+        let chunk = ChatCompletionChunk {
+            id: req_id.to_string(),
+            object: "chat.completion.chunk",
+            created,
+            model: model.to_string(),
+            choices: vec![ChatChunkChoice {
+                index: 0,
+                delta: ChatDelta {
+                    content: Some(out.content),
+                    ..Default::default()
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+        };
+        if let Ok(s) = serde_json::to_string(&chunk) {
+            if tx.send(Event::default().data(s)).is_err() {
+                return false;
+            }
+        }
+    }
+
+    if !out.tool_calls.is_empty() {
+        let deltas: Vec<ToolCallDelta> = out
+            .tool_calls
+            .into_iter()
+            .map(|tc| {
+                let idx = *next_stream_tool_idx;
+                *next_stream_tool_idx += 1;
+                ToolCallDelta {
+                    index: idx,
+                    id: Some(tc.id),
+                    call_type: Some(tc.call_type),
+                    function: Some(ToolCallFunctionDelta {
+                        name: Some(tc.function.name),
+                        arguments: Some(tc.function.arguments),
+                    }),
+                }
+            })
+            .collect();
+        let chunk = ChatCompletionChunk {
+            id: req_id.to_string(),
+            object: "chat.completion.chunk",
+            created,
+            model: model.to_string(),
+            choices: vec![ChatChunkChoice {
+                index: 0,
+                delta: ChatDelta {
+                    tool_calls: Some(deltas),
+                    ..Default::default()
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+        };
+        if let Ok(s) = serde_json::to_string(&chunk) {
+            if tx.send(Event::default().data(s)).is_err() {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
 async fn handle_chat_completions(
     State(state): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
@@ -115,7 +230,47 @@ async fn handle_chat_completions(
         return api_error(StatusCode::BAD_REQUEST, "messages must not be empty");
     }
 
-    let max_tokens = req.max_tokens.unwrap_or(256).clamp(1, state.max_seq_len);
+    let kwargs = req.chat_template_kwargs.unwrap_or_default();
+    let req_effort = kwargs
+        .reasoning_effort
+        .as_deref()
+        .or(req.reasoning_effort.as_deref());
+    let effort = match resolve_effort(kwargs.enable_thinking, req_effort, state.default_thinking) {
+        Ok(e) => e,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let preserve_thinking = kwargs.preserve_thinking.unwrap_or(true);
+
+    let tool_choice_is_none = req
+        .tool_choice
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+    let active_tools: Vec<Value> = if tool_choice_is_none {
+        Vec::new()
+    } else {
+        req.tools.unwrap_or_default()
+    };
+
+    let prompt_text = match render_qwen4_prompt(
+        &req.messages,
+        &RenderOpts {
+            effort,
+            preserve_thinking,
+            tools: &active_tools,
+            add_generation_prompt: true,
+        },
+    ) {
+        Ok(p) => p,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+    };
+
+    let max_tokens = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .unwrap_or(4096)
+        .clamp(1, state.max_seq_len);
     let temperature = req.temperature.unwrap_or(0.0);
     let top_p = req.top_p.unwrap_or(1.0);
     let seed = req.seed.unwrap_or(1);
@@ -130,54 +285,123 @@ async fn handle_chat_completions(
     };
     let stop_seqs: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
     let stream = req.stream.unwrap_or(false);
+    let include_usage = req
+        .stream_options
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
     let model = req.model.unwrap_or_else(|| state.model_id.clone());
-    let prompt_text = render_qwen4_chatml(&req.messages, true);
     let req_id = next_req_id();
     let created = now_unix();
+    let pre_opened_think = effort.thinking_enabled();
+    let im_end_id = state.im_end_id;
 
     if !stream {
         let engine_arc = state.engine.clone();
         let tok_arc = state.tok.clone();
-        let res = tokio::task::spawn_blocking(move || -> Result<(String, usize, usize, String), String> {
-            let prompt_ids = tok_arc
-                .encode_ids(&prompt_text)
-                .map_err(|e| format!("tokenize: {e}"))?;
-            let prompt_len = prompt_ids.len();
-            let mut eng = engine_arc.blocking_lock();
-            let eos_id = eng.eos_token_id();
-            let gen_opts = GenerateOpts {
-                max_tokens,
-                stop_on_eos: true,
-                record_routed_experts: false,
-                sampling,
-            };
-            let out = eng
-                .generate(&prompt_ids, gen_opts, &mut HookBus::disabled())
+        let req_id_bg = req_id.clone();
+        let tools_bg = active_tools;
+
+        let res = tokio::task::spawn_blocking(
+            move || -> Result<(ChatResponseMessage, usize, usize, String), String> {
+                let prompt_ids = tok_arc
+                    .encode_ids(&prompt_text)
+                    .map_err(|e| format!("tokenize: {e}"))?;
+                let prompt_len = prompt_ids.len();
+                let mut eng = engine_arc.blocking_lock();
+                let eos_id = eng.eos_token_id();
+                let gen_opts = GenerateOpts {
+                    max_tokens,
+                    stop_on_eos: true,
+                    record_routed_experts: false,
+                    sampling,
+                };
+
+                let mut acc_ids: Vec<u32> = Vec::with_capacity(max_tokens.min(4096));
+                let mut total_gen = 0usize;
+                let mut hit_stop = false;
+
+                eng.generate_streaming(
+                    &prompt_ids,
+                    gen_opts,
+                    &mut HookBus::disabled(),
+                    |tid, _lp| {
+                        total_gen += 1;
+                        if tid == eos_id || Some(tid) == im_end_id {
+                            hit_stop = true;
+                            return false;
+                        }
+                        acc_ids.push(tid);
+                        if !stop_seqs.is_empty() {
+                            if let Ok(full) = tok_arc.decode_ids_raw(&acc_ids) {
+                                if stop_seqs.iter().any(|s| !s.is_empty() && full.ends_with(s)) {
+                                    hit_stop = true;
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    },
+                )
                 .map_err(|e| format!("generate: {e}"))?;
-            let hit_eos = out.token_ids.last().copied() == Some(eos_id);
-            let visible_ids: &[u32] = if hit_eos {
-                &out.token_ids[..out.token_ids.len().saturating_sub(1)]
-            } else {
-                &out.token_ids
-            };
-            let mut text = tok_arc
-                .decode_ids(visible_ids)
-                .map_err(|e| format!("decode: {e}"))?;
-            let mut finish_reason = if hit_eos { "stop" } else { "length" }.to_string();
-            for s in &stop_seqs {
-                if !s.is_empty() {
-                    if let Some(idx) = text.find(s) {
-                        text.truncate(idx);
-                        finish_reason = "stop".to_string();
+
+                let mut raw_text = tok_arc
+                    .decode_ids_raw(&acc_ids)
+                    .map_err(|e| format!("decode: {e}"))?;
+                for s in &stop_seqs {
+                    if !s.is_empty() {
+                        if let Some(idx) = raw_text.find(s) {
+                            raw_text.truncate(idx);
+                            hit_stop = true;
+                        }
                     }
                 }
-            }
-            Ok((text, prompt_len, out.token_ids.len(), finish_reason))
-        })
+
+                let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
+                let mut parsed = parser.feed(&raw_text);
+                let tail = parser.finish();
+                parsed.reasoning.push_str(&tail.reasoning);
+                parsed.content.push_str(&tail.content);
+                parsed.tool_calls.extend(tail.tool_calls);
+
+                let has_tools = !parsed.tool_calls.is_empty();
+                let finish_reason = if has_tools {
+                    "tool_calls"
+                } else if hit_stop {
+                    "stop"
+                } else {
+                    "length"
+                }
+                .to_string();
+
+                let content = if has_tools && parsed.content.trim().is_empty() {
+                    None
+                } else {
+                    Some(parsed.content)
+                };
+                let reasoning_content = if parsed.reasoning.is_empty() {
+                    None
+                } else {
+                    Some(parsed.reasoning)
+                };
+                let tool_calls = if parsed.tool_calls.is_empty() {
+                    None
+                } else {
+                    Some(parsed.tool_calls)
+                };
+
+                let msg = ChatResponseMessage {
+                    role: "assistant".into(),
+                    content,
+                    reasoning_content,
+                    tool_calls,
+                };
+                Ok((msg, prompt_len, total_gen, finish_reason))
+            },
+        )
         .await;
 
         match res {
-            Ok(Ok((text, prompt_tokens, completion_tokens, finish_reason))) => Json(
+            Ok(Ok((message, prompt_tokens, completion_tokens, finish_reason))) => Json(
                 ChatCompletionResponse {
                     id: req_id,
                     object: "chat.completion",
@@ -185,10 +409,7 @@ async fn handle_chat_completions(
                     model,
                     choices: vec![ChatChoice {
                         index: 0,
-                        message: ChatMessage {
-                            role: "assistant".into(),
-                            content: text,
-                        },
+                        message,
                         finish_reason,
                     }],
                     usage: Usage {
@@ -208,6 +429,7 @@ async fn handle_chat_completions(
         let tok_arc = state.tok.clone();
         let req_id_bg = req_id.clone();
         let model_bg = model.clone();
+        let tools_bg = active_tools;
 
         tokio::task::spawn_blocking(move || {
             let prompt_ids = match tok_arc.encode_ids(&prompt_text) {
@@ -217,6 +439,7 @@ async fn handle_chat_completions(
                     return;
                 }
             };
+            let prompt_tokens = prompt_ids.len();
 
             let mut eng = engine_arc.blocking_lock();
             let eos_id = eng.eos_token_id();
@@ -230,10 +453,11 @@ async fn handle_chat_completions(
                     index: 0,
                     delta: ChatDelta {
                         role: Some("assistant".into()),
-                        content: None,
+                        ..Default::default()
                     },
                     finish_reason: None,
                 }],
+                usage: None,
             };
             if let Ok(s) = serde_json::to_string(&init_chunk) {
                 if tx.send(Event::default().data(s)).is_err() {
@@ -241,9 +465,12 @@ async fn handle_chat_completions(
                 }
             }
 
-            let mut acc_ids: Vec<u32> = Vec::with_capacity(max_tokens);
+            let mut acc_ids: Vec<u32> = Vec::with_capacity(max_tokens.min(4096));
             let mut prev_text = String::new();
             let mut hit_stop = false;
+            let mut completion_tokens = 0usize;
+            let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
+            let mut next_stream_tool_idx = 0usize;
 
             let gen_opts = GenerateOpts {
                 max_tokens,
@@ -257,12 +484,13 @@ async fn handle_chat_completions(
                 gen_opts,
                 &mut HookBus::disabled(),
                 |tid, _lp| {
-                    if tid == eos_id {
+                    completion_tokens += 1;
+                    if tid == eos_id || Some(tid) == im_end_id {
                         hit_stop = true;
                         return false;
                     }
                     acc_ids.push(tid);
-                    let Ok(full) = tok_arc.decode_ids(&acc_ids) else {
+                    let Ok(full) = tok_arc.decode_ids_raw(&acc_ids) else {
                         return true;
                     };
                     if full.len() <= prev_text.len() || !full.is_char_boundary(prev_text.len()) {
@@ -283,52 +511,80 @@ async fn handle_chat_completions(
                     }
 
                     if !delta.is_empty() {
-                        let chunk = ChatCompletionChunk {
-                            id: req_id_bg.clone(),
-                            object: "chat.completion.chunk",
-                            created,
-                            model: model_bg.clone(),
-                            choices: vec![ChatChunkChoice {
-                                index: 0,
-                                delta: ChatDelta {
-                                    role: None,
-                                    content: Some(delta),
-                                },
-                                finish_reason: None,
-                            }],
-                        };
-                        if let Ok(s) = serde_json::to_string(&chunk) {
-                            if tx.send(Event::default().data(s)).is_err() {
-                                return false;
-                            }
+                        let parsed = parser.feed(&delta);
+                        if !parsed.is_empty()
+                            && !emit_parse_output(
+                                &tx,
+                                &req_id_bg,
+                                created,
+                                &model_bg,
+                                parsed,
+                                &mut next_stream_tool_idx,
+                            )
+                        {
+                            return false;
                         }
                     }
                     !hit_stop
                 },
             );
 
-            let finish_reason = match gen_res {
-                Ok(_) if hit_stop => "stop",
-                Ok(_) => "length",
-                Err(_) => "stop",
+            let tail = parser.finish();
+            if !tail.is_empty() {
+                let _ = emit_parse_output(
+                    &tx,
+                    &req_id_bg,
+                    created,
+                    &model_bg,
+                    tail,
+                    &mut next_stream_tool_idx,
+                );
+            }
+
+            let finish_reason = if parser.tool_call_count() > 0 {
+                "tool_calls"
+            } else {
+                match gen_res {
+                    Ok(_) if hit_stop => "stop",
+                    Ok(_) => "length",
+                    Err(_) => "stop",
+                }
             };
+
             let final_chunk = ChatCompletionChunk {
-                id: req_id_bg,
+                id: req_id_bg.clone(),
                 object: "chat.completion.chunk",
                 created,
-                model: model_bg,
+                model: model_bg.clone(),
                 choices: vec![ChatChunkChoice {
                     index: 0,
-                    delta: ChatDelta {
-                        role: None,
-                        content: None,
-                    },
+                    delta: ChatDelta::default(),
                     finish_reason: Some(finish_reason.into()),
                 }],
+                usage: None,
             };
             if let Ok(s) = serde_json::to_string(&final_chunk) {
                 let _ = tx.send(Event::default().data(s));
             }
+
+            if include_usage {
+                let usage_chunk = ChatCompletionChunk {
+                    id: req_id_bg,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: model_bg,
+                    choices: vec![],
+                    usage: Some(Usage {
+                        prompt_tokens,
+                        completion_tokens,
+                        total_tokens: prompt_tokens + completion_tokens,
+                    }),
+                };
+                if let Ok(s) = serde_json::to_string(&usage_chunk) {
+                    let _ = tx.send(Event::default().data(s));
+                }
+            }
+
             let _ = tx.send(Event::default().data("[DONE]"));
         });
 

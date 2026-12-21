@@ -1,8 +1,25 @@
 //! OpenAI-compatible request/response/SSE types for /v1/chat/completions, /v1/models, /health.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::chat_template::ChatMessage;
+use crate::chat_template::{ChatMessage, ToolCall};
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ChatTemplateKwargs {
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub preserve_thinking: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: Option<bool>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatCompletionRequest {
@@ -12,15 +29,27 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub max_tokens: Option<usize>,
     #[serde(default)]
+    pub max_completion_tokens: Option<usize>,
+    #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
     pub seed: Option<u64>,
     #[serde(default)]
     pub stop: Option<StopSeq>,
+    #[serde(default)]
+    pub tools: Option<Vec<Value>>,
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
+    #[serde(default)]
+    pub chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -47,9 +76,19 @@ pub struct Usage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatResponseMessage {
+    pub role: String,
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatChoice {
     pub index: usize,
-    pub message: ChatMessage,
+    pub message: ChatResponseMessage,
     pub finish_reason: String,
 }
 
@@ -64,11 +103,34 @@ pub struct ChatCompletionResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallFunctionDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallDelta {
+    pub index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub call_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<ToolCallFunctionDelta>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +147,8 @@ pub struct ChatCompletionChunk {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChatChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +172,7 @@ pub struct HealthResponse {
     pub status: &'static str,
     pub model: String,
     pub context: usize,
+    pub thinking: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,14 +199,17 @@ mod tests {
         assert_eq!(minimal.messages.len(), 1);
         assert!(minimal.stream.is_none());
         assert!(minimal.max_tokens.is_none());
+        assert!(minimal.chat_template_kwargs.is_none());
 
         let full: ChatCompletionRequest = serde_json::from_str(
-            r#"{"model":"qwen4","messages":[{"role":"user","content":"Hi"}],"max_tokens":32,"temperature":0.7,"top_p":0.9,"stream":true,"seed":42,"stop":["\n\n"]}"#,
+            r#"{"model":"qwen4","messages":[{"role":"user","content":"Hi"}],"max_completion_tokens":32,"temperature":0.7,"top_p":0.9,"stream":true,"stream_options":{"include_usage":true},"seed":42,"stop":["\n\n"],"chat_template_kwargs":{"enable_thinking":false}}"#,
         )
         .unwrap();
-        assert_eq!(full.max_tokens, Some(32));
+        assert_eq!(full.max_completion_tokens, Some(32));
         assert_eq!(full.stream, Some(true));
+        assert_eq!(full.stream_options.unwrap().include_usage, Some(true));
         assert_eq!(full.stop.unwrap().into_vec(), vec!["\n\n".to_string()]);
+        assert_eq!(full.chat_template_kwargs.unwrap().enable_thinking, Some(false));
     }
 
     #[test]
@@ -154,14 +222,18 @@ mod tests {
             choices: vec![ChatChunkChoice {
                 index: 0,
                 delta: ChatDelta {
-                    role: None,
                     content: Some("Hello".into()),
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
+            usage: None,
         };
         let s = serde_json::to_string(&chunk).unwrap();
         assert!(!s.contains("\"role\""));
+        assert!(!s.contains("\"reasoning_content\""));
+        assert!(!s.contains("\"tool_calls\""));
+        assert!(!s.contains("\"usage\""));
         assert!(s.contains("\"content\":\"Hello\""));
     }
 
@@ -191,9 +263,11 @@ mod tests {
             status: "ok",
             model: "qwen4-35b-a3b-nvfp4".into(),
             context: 131072,
+            thinking: "on",
         };
         let hv: serde_json::Value = serde_json::to_value(&health).unwrap();
         assert_eq!(hv["status"], "ok");
         assert_eq!(hv["context"], 131072);
+        assert_eq!(hv["thinking"], "on");
     }
 }

@@ -16,14 +16,23 @@ const USAGE: &str = "phonon-server — OpenAI-compatible HTTP server for Phonon\
 Usage:\n\
   phonon-server --model <PATH> [OPTIONS]\n\n\
 Options:\n\
-  --model PATH         Path to .phonon model file (legacy .pp1 accepted) [required]\n\
-  --host ADDR          Bind host (default: 127.0.0.1)\n\
-  --port PORT          Bind port (default: 8080)\n\
-  --tokenizer DIR      Path to tokenizer directory (default: models/source/nvfp4-official/tokenizer-compat)\n\
-  --served-name NAME   Model name reported by /v1/models (default: qwen4-35b-a3b-nvfp4)\n\
+  --model PATH          Path to .phonon model file (legacy .pp1 accepted) [required]\n\
+  --host ADDR           Bind host (default: 127.0.0.1)\n\
+  --port PORT           Bind port (default: 8080)\n\
+  --tokenizer DIR       Path to tokenizer directory (default: models/source/nvfp4-official/tokenizer-compat)\n\
+  --served-name NAME    Model name reported by /v1/models (default: qwen4-35b-a3b-nvfp4)\n\
   --kv-cache nvfp4|bf16 KV cache mode (default: nvfp4)\n\
-  --context TOKENS     Context / KV cache length in tokens (default: 8192; 131072 for 128K)\n\
-  -h, --help           Show this help";
+  --context TOKENS      Context / KV cache length in tokens (default: 8192; 131072 for 128K)\n\
+  --thinking on|off     Default thinking mode when request does not specify (env: PHONON_THINKING; default: on)\n\
+  -h, --help            Show this help";
+
+fn parse_thinking_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -35,6 +44,16 @@ async fn main() -> ExitCode {
     let mut model_id = "qwen4-35b-a3b-nvfp4".to_string();
     let mut kv_mode = KvMode::Nvfp4;
     let mut context = 8192usize;
+    let mut default_thinking = match std::env::var("PHONON_THINKING") {
+        Ok(val) if !val.trim().is_empty() => match parse_thinking_flag(&val) {
+            Some(b) => b,
+            None => {
+                eprintln!("phonon-server: invalid PHONON_THINKING value: {val:?} (expected on|off)");
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => true,
+    };
 
     let mut i = 0;
     while i < args.len() {
@@ -114,6 +133,17 @@ async fn main() -> ExitCode {
                 }
                 i += 2;
             }
+            "--thinking" => {
+                match args.get(i + 1).and_then(|s| parse_thinking_flag(s)) {
+                    Some(b) => default_thinking = b,
+                    None => {
+                        let other = args.get(i + 1);
+                        eprintln!("phonon-server: invalid --thinking value: {other:?} (expected on|off)\n\n{USAGE}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             other => {
                 eprintln!("phonon-server: unknown argument: {other}\n\n{USAGE}");
                 return ExitCode::FAILURE;
@@ -150,7 +180,13 @@ async fn main() -> ExitCode {
         }
     };
 
-    eprintln!("phonon-server: loading {} (kv={:?}, context={})...", model.display(), kv_mode, context);
+    eprintln!(
+        "phonon-server: loading {} (kv={:?}, context={}, thinking={})...",
+        model.display(),
+        kv_mode,
+        context,
+        if default_thinking { "on" } else { "off" }
+    );
     let engine = match Engine::load(
         &model,
         Some(&tokenizer),
@@ -169,7 +205,7 @@ async fn main() -> ExitCode {
     };
 
     let addr: SocketAddr = format!("{host}:{port}").parse().expect("valid host:port");
-    let state = AppState::new(engine, tok, model_id);
+    let state = AppState::with_thinking(engine, tok, model_id, default_thinking);
     let app = build_router(state);
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
