@@ -270,122 +270,201 @@ impl ExpertPool {
         let mut stats = PoolStats::default();
         let mut demoted_from_vram: Vec<(usize, usize)> = Vec::new();
 
-        // 1. Allocate and populate VRAM slabs in 256 MiB chunks, re-checking mem_get_info before each slab.
-        if !plan.vram_order.is_empty() && has_cuda() {
-            let stage_experts = (32 * MIB / stride).max(1).min(per_slab);
-            let mut stage_bufs = [
-                alloc_pinned_bytes(stage_experts * stride)
-                    .map_err(|e| EngineError::Cuda(format!("vram staging buf 0: {e}")))?,
-                alloc_pinned_bytes(stage_experts * stride)
-                    .map_err(|e| EngineError::Cuda(format!("vram staging buf 1: {e}")))?,
-            ];
-            let copy_stream = create_stream()
-                .map_err(|e| EngineError::Cuda(format!("vram load stream: {e}")))?;
+        // Proposal A (v0.5.0, approved 2026-12-21): overlap cudaMallocHost RAM-slab allocation &
+        // packing for plan.ram_order with VRAM expert slab allocation & PCIe H2D upload.
+        let vram_threads = (num_threads / 2).max(1);
+        let ram_threads = (num_threads - vram_threads).max(1);
 
-            let mut vram_oom = false;
-            for chunk in plan.vram_order.chunks(per_slab) {
-                if vram_oom {
-                    demoted_from_vram.extend_from_slice(chunk);
-                    continue;
-                }
-                let slab_bytes = chunk.len() * stride;
-                if let Ok((free_now, _)) = mem_get_info() {
-                    if free_now.saturating_sub(slab_bytes) < plan.vram_reserve_bytes {
-                        warnings.push(format!(
-                            "VRAM reserve hit during slab load (free {} MiB, slab {} MiB, reserve {} MiB); demoting {} experts to RAM/SSD",
-                            free_now / MIB,
-                            slab_bytes / MIB,
-                            plan.vram_reserve_bytes / MIB,
-                            plan.vram_order.len().saturating_sub(stats.n_vram),
-                        ));
-                        vram_oom = true;
-                        demoted_from_vram.extend_from_slice(chunk);
-                        continue;
-                    }
-                }
-                let mut slab = match alloc_bytes(slab_bytes) {
-                    Ok(buf) => buf,
-                    Err(e) if e.is_oom() => {
-                        warnings.push(format!(
-                            "cudaMalloc OOM allocating {} MiB VRAM expert slab; demoting remaining experts to RAM/SSD",
-                            slab_bytes / MIB
-                        ));
-                        vram_oom = true;
-                        demoted_from_vram.extend_from_slice(chunk);
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(EngineError::Cuda(format!("alloc VRAM expert slab: {e}")));
-                    }
-                };
+        let mut planned_ram_slabs: Vec<(PinnedBuf, Vec<(usize, usize)>)> = Vec::new();
+        let mut ram_warnings: Vec<String> = Vec::new();
+        let mut ram_oom = false;
+        let mut ram_demoted_planned = 0usize;
 
-                // Double-buffered pack + async H2D upload into slab.
-                let mut sub_off = 0usize;
-                let mut cur_stage = 0usize;
-                let mut in_flight = false;
-                for sub in chunk.chunks(stage_experts) {
-                    let sub_bytes = sub.len() * stride;
-                    // Wait for previous transfer on this stage buffer before overwriting it?
-                    // With 2 stage buffers, sync before reusing cur_stage after the first 2 batches.
-                    if in_flight {
-                        stream_sync(&copy_stream)
-                            .map_err(|e| EngineError::Cuda(format!("vram load sync: {e}")))?;
-                    }
-                    pack_batch_parallel(
-                        weights,
-                        sub,
-                        &layout,
-                        &mut stage_bufs[cur_stage].as_mut_slice()[..sub_bytes],
-                        num_threads,
-                    )?;
-                    copy_h2d_async(
-                        &mut slab,
-                        sub_off,
-                        &stage_bufs[cur_stage].as_slice()[..sub_bytes],
-                        &copy_stream,
-                    )
-                    .map_err(|e| EngineError::Cuda(format!("vram slab h2d: {e}")))?;
-                    in_flight = true;
-                    sub_off += sub_bytes;
-                    cur_stage ^= 1;
-                }
-                if in_flight {
-                    stream_sync(&copy_stream)
-                        .map_err(|e| EngineError::Cuda(format!("vram slab final sync: {e}")))?;
-                }
+        let mut vram_result: EngineResult<()> = Ok(());
+        let mut ram_result: EngineResult<()> = Ok(());
 
-                let slab_idx = vram_slabs.len();
-                let base_ptr = slab.as_ptr() as *const u8;
-                for (i, &(l, e)) in chunk.iter().enumerate() {
-                    let byte_off = i * stride;
-                    locs[l][e] = ExpertLoc::Vram {
-                        slab: slab_idx,
-                        byte_off,
-                        ptr: unsafe { base_ptr.add(byte_off) },
+        std::thread::scope(|scope| {
+            // Worker thread: allocate cudaMallocHost slabs and pack plan.ram_order in parallel.
+            let ram_handle = scope.spawn(|| -> EngineResult<(Vec<(PinnedBuf, Vec<(usize, usize)>)>, Vec<String>, bool, usize)> {
+                let mut slabs = Vec::new();
+                let mut warns = Vec::new();
+                let mut oom = false;
+                let mut demoted = 0usize;
+                if !plan.ram_order.is_empty() && has_cuda() {
+                    let limit = if plan.ram_capped {
+                        plan.n_ram_experts.min(plan.ram_order.len())
+                    } else {
+                        plan.ram_order.len()
                     };
+                    for chunk in plan.ram_order[..limit].chunks(per_slab) {
+                        if oom {
+                            demoted += chunk.len();
+                            continue;
+                        }
+                        let slab_bytes = chunk.len() * stride;
+                        let mut slab = match alloc_pinned_bytes(slab_bytes) {
+                            Ok(buf) => buf,
+                            Err(e) => {
+                                warns.push(format!(
+                                    "cudaMallocHost failed allocating {} MiB pinned RAM slab ({e}); spilling remaining experts to SSD",
+                                    slab_bytes / MIB
+                                ));
+                                oom = true;
+                                demoted += chunk.len();
+                                continue;
+                            }
+                        };
+                        pack_batch_parallel(weights, chunk, &layout, slab.as_mut_slice(), ram_threads)?;
+                        slabs.push((slab, chunk.to_vec()));
+                    }
                 }
-                stats.n_vram += chunk.len();
-                stats.vram_bytes += slab_bytes;
-                vram_slabs.push(slab);
+                Ok((slabs, warns, oom, demoted))
+            });
+
+            // Main thread: allocate and populate VRAM slabs in 256 MiB chunks, re-checking mem_get_info before each slab.
+            vram_result = (|| -> EngineResult<()> {
+                if !plan.vram_order.is_empty() && has_cuda() {
+                    let stage_experts = (32 * MIB / stride).max(1).min(per_slab);
+                    let mut stage_bufs = [
+                        alloc_pinned_bytes(stage_experts * stride)
+                            .map_err(|e| EngineError::Cuda(format!("vram staging buf 0: {e}")))?,
+                        alloc_pinned_bytes(stage_experts * stride)
+                            .map_err(|e| EngineError::Cuda(format!("vram staging buf 1: {e}")))?,
+                    ];
+                    let copy_stream = create_stream()
+                        .map_err(|e| EngineError::Cuda(format!("vram load stream: {e}")))?;
+
+                    let mut vram_oom = false;
+                    for chunk in plan.vram_order.chunks(per_slab) {
+                        if vram_oom {
+                            demoted_from_vram.extend_from_slice(chunk);
+                            continue;
+                        }
+                        let slab_bytes = chunk.len() * stride;
+                        if let Ok((free_now, _)) = mem_get_info() {
+                            if free_now.saturating_sub(slab_bytes) < plan.vram_reserve_bytes {
+                                warnings.push(format!(
+                                    "VRAM reserve hit during slab load (free {} MiB, slab {} MiB, reserve {} MiB); demoting {} experts to RAM/SSD",
+                                    free_now / MIB,
+                                    slab_bytes / MIB,
+                                    plan.vram_reserve_bytes / MIB,
+                                    plan.vram_order.len().saturating_sub(stats.n_vram),
+                                ));
+                                vram_oom = true;
+                                demoted_from_vram.extend_from_slice(chunk);
+                                continue;
+                            }
+                        }
+                        let mut slab = match alloc_bytes(slab_bytes) {
+                            Ok(buf) => buf,
+                            Err(e) if e.is_oom() => {
+                                warnings.push(format!(
+                                    "cudaMalloc OOM allocating {} MiB VRAM expert slab; demoting remaining experts to RAM/SSD",
+                                    slab_bytes / MIB
+                                ));
+                                vram_oom = true;
+                                demoted_from_vram.extend_from_slice(chunk);
+                                continue;
+                            }
+                            Err(e) => {
+                                return Err(EngineError::Cuda(format!("alloc VRAM expert slab: {e}")));
+                            }
+                        };
+
+                        // Double-buffered pack + async H2D upload into slab.
+                        let mut sub_off = 0usize;
+                        let mut cur_stage = 0usize;
+                        let mut in_flight = false;
+                        for sub in chunk.chunks(stage_experts) {
+                            let sub_bytes = sub.len() * stride;
+                            if in_flight {
+                                stream_sync(&copy_stream)
+                                    .map_err(|e| EngineError::Cuda(format!("vram load sync: {e}")))?;
+                            }
+                            pack_batch_parallel(
+                                weights,
+                                sub,
+                                &layout,
+                                &mut stage_bufs[cur_stage].as_mut_slice()[..sub_bytes],
+                                vram_threads,
+                            )?;
+                            copy_h2d_async(
+                                &mut slab,
+                                sub_off,
+                                &stage_bufs[cur_stage].as_slice()[..sub_bytes],
+                                &copy_stream,
+                            )
+                            .map_err(|e| EngineError::Cuda(format!("vram slab h2d: {e}")))?;
+                            in_flight = true;
+                            sub_off += sub_bytes;
+                            cur_stage ^= 1;
+                        }
+                        if in_flight {
+                            stream_sync(&copy_stream)
+                                .map_err(|e| EngineError::Cuda(format!("vram slab final sync: {e}")))?;
+                        }
+
+                        let slab_idx = vram_slabs.len();
+                        let base_ptr = slab.as_ptr() as *const u8;
+                        for (i, &(l, e)) in chunk.iter().enumerate() {
+                            let byte_off = i * stride;
+                            locs[l][e] = ExpertLoc::Vram {
+                                slab: slab_idx,
+                                byte_off,
+                                ptr: unsafe { base_ptr.add(byte_off) },
+                            };
+                        }
+                        stats.n_vram += chunk.len();
+                        stats.vram_bytes += slab_bytes;
+                        vram_slabs.push(slab);
+                    }
+                } else if !plan.vram_order.is_empty() {
+                    demoted_from_vram.extend_from_slice(&plan.vram_order);
+                }
+                Ok(())
+            })();
+
+            match ram_handle.join() {
+                Ok(Ok((slabs, warns, oom, demoted))) => {
+                    planned_ram_slabs = slabs;
+                    ram_warnings = warns;
+                    ram_oom = oom;
+                    ram_demoted_planned = demoted;
+                }
+                Ok(Err(e)) => ram_result = Err(e),
+                Err(_) => ram_result = Err(EngineError::Invalid("RAM slab worker panicked".into())),
             }
-        } else if !plan.vram_order.is_empty() {
-            demoted_from_vram.extend_from_slice(&plan.vram_order);
-        }
+        });
+
+        vram_result?;
+        ram_result?;
         stats.demoted_from_vram = demoted_from_vram.len();
+        stats.demoted_from_ram += ram_demoted_planned;
+        warnings.extend(ram_warnings);
 
-        // 2. Allocate and populate page-locked host RAM slabs (cudaMallocHost).
-        // If RAM is capped, keep total pinned experts <= plan.n_ram_experts (spilling excess to SSD).
-        let mut ram_candidates: Vec<(usize, usize)> =
-            Vec::with_capacity(demoted_from_vram.len() + plan.ram_order.len());
-        ram_candidates.extend_from_slice(&demoted_from_vram);
-        ram_candidates.extend_from_slice(&plan.ram_order);
-        if plan.ram_capped && ram_candidates.len() > plan.n_ram_experts {
-            ram_candidates.truncate(plan.n_ram_experts);
+        // Register planned RAM slabs in locs.
+        for (slab, chunk) in planned_ram_slabs {
+            let slab_idx = ram_slabs.len();
+            for (i, &(l, e)) in chunk.iter().enumerate() {
+                locs[l][e] = ExpertLoc::PinnedRam {
+                    slab: slab_idx,
+                    byte_off: i * stride,
+                };
+            }
+            stats.n_ram += chunk.len();
+            stats.ram_bytes += chunk.len() * stride;
+            ram_slabs.push(slab);
         }
 
-        if !ram_candidates.is_empty() && has_cuda() {
-            let mut ram_oom = false;
-            for chunk in ram_candidates.chunks(per_slab) {
+        // Pack any experts demoted from VRAM into additional RAM slabs (respecting ram_capped).
+        if !demoted_from_vram.is_empty() && has_cuda() {
+            let allowed = if plan.ram_capped {
+                plan.n_ram_experts.saturating_sub(stats.n_ram)
+            } else {
+                demoted_from_vram.len()
+            };
+            let to_ram = &demoted_from_vram[..allowed.min(demoted_from_vram.len())];
+            for chunk in to_ram.chunks(per_slab) {
                 if ram_oom {
                     stats.demoted_from_ram += chunk.len();
                     continue;
@@ -415,8 +494,6 @@ impl ExpertPool {
                 stats.ram_bytes += slab_bytes;
                 ram_slabs.push(slab);
             }
-        } else if !ram_candidates.is_empty() {
-            stats.demoted_from_ram = ram_candidates.len();
         }
 
         stats.n_ssd = plan.total_experts().saturating_sub(stats.n_vram + stats.n_ram);
