@@ -268,6 +268,8 @@ Commands:
   bench [--out DIR] [--label LABEL] [--engine] [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv-cache nvfp4|bf16] [--warmups N] [--runs N]
       Write one benchmark log entry into DIR (default: <repo root>/docs/benchmarks).
   golden [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv-cache nvfp4|bf16]
-      Grade the phonon engine against the frozen golden trace (docs/TESTING.md)."
+      Grade the phonon engine against the frozen golden trace (docs/TESTING.md).
+  quality [--v1 PATH] [--v2 PATH] [--tokenizer DIR] [--suite PATH] [--tasks PATH] [--rebuild-ref] [--skip-tasks] [--tasks-only]
+      Run Gate Q1 (teacher-forced KLD/Top-1/PPL) and Gate Q2 (greedy task accuracy) on a v2 pack vs v1."
     );
 }

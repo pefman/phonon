@@ -1,0 +1,263 @@
+{
+  "version": 1,
+  "description": "Fixed greedy task-accuracy suite (Gate Q2) covering arithmetic, logic/reasoning, and small Python code tracing & generation tasks with exact/assert checks.",
+  "tasks": [
+    {
+      "id": "arith_01",
+      "category": "arithmetic",
+      "prompt": "What is 347 + 589? Reply with only the integer.",
+      "check": "exact",
+      "expected": "936",
+      "max_tokens": 32
+    },
+    {
+      "id": "arith_02",
+      "category": "arithmetic",
+      "prompt": "What is 1024 - 379? Reply with only the integer.",
+      "check": "exact",
+      "expected": "645",
+      "max_tokens": 32
+    },
+    {
+      "id": "arith_03",
+      "category": "arithmetic",
+      "prompt": "What is 37 * 24? Reply with only the integer.",
+      "check": "exact",
+      "expected": "888",
+      "max_tokens": 32
+    },
+    {
+      "id": "arith_04",
+      "category": "arithmetic",
+      "prompt": "What is 1440 / 15? Reply with only the integer.",
+      "check": "exact",
+      "expected": "96",
+      "max_tokens": 32
+    },
+    {
+      "id": "arith_05",
+      "category": "arithmetic",
+      "prompt": "What is (18 + 7) * (12 - 5)? Reply with only the integer.",
+      "check": "exact",
+      "expected": "175",
+      "max_tokens": 32
+    },
+    {
+      "id": "arith_06",
+      "category": "arithmetic",
+      "prompt": "What is 2 to the power of 13? Reply with only the integer.",
+      "check": "exact",
+      "expected": "8192",
+      "max_tokens": 32
+    },
+    {
+      "id": "arith_07",
+      "category": "arithmetic",
+      "prompt": "What is the remainder when 1000 is divided by 17? Reply with only the integer.",
+      "check": "exact",
+      "expected": "14",
+      "max_tokens": 32
+    },
+    {
+      "id": "arith_08",
+      "category": "arithmetic",
+      "prompt": "What is the greatest common divisor (GCD) of 84 and 126? Reply with only the integer.",
+      "check": "exact",
+      "expected": "42",
+      "max_tokens": 32
+    },
+    {
+      "id": "arith_09",
+      "category": "arithmetic",
+      "prompt": "What is the least common multiple (LCM) of 12 and 18? Reply with only the integer.",
+      "check": "exact",
+      "expected": "36",
+      "max_tokens": 32
+    },
+    {
+      "id": "arith_10",
+      "category": "arithmetic",
+      "prompt": "What is 15% of 240? Reply with only the integer.",
+      "check": "exact",
+      "expected": "36",
+      "max_tokens": 32
+    },
+    {
+      "id": "arith_11",
+      "category": "arithmetic",
+      "prompt": "A train travels at 90 km/h for 2.5 hours. How many kilometers does it travel? Reply with only the integer.",
+      "check": "exact",
+      "expected": "225",
+      "max_tokens": 32
+    },
+    {
+      "id": "arith_12",
+      "category": "arithmetic",
+      "prompt": "What is the sum of the integers from 1 to 20 inclusive? Reply with only the integer.",
+      "check": "exact",
+      "expected": "210",
+      "max_tokens": 32
+    },
+    {
+      "id": "logic_01",
+      "category": "logic",
+      "prompt": "All blips are blops. All blops are bleeps. Are all blips bleeps? Reply with only Yes or No.",
+      "check": "exact",
+      "expected": "yes",
+      "max_tokens": 16
+    },
+    {
+      "id": "logic_02",
+      "category": "logic",
+      "prompt": "If it rains, the ground gets wet. The ground is dry. Did it rain? Reply with only Yes or No.",
+      "check": "exact",
+      "expected": "no",
+      "max_tokens": 16
+    },
+    {
+      "id": "logic_03",
+      "category": "logic",
+      "prompt": "Alice is taller than Bob. Charlie is shorter than Bob. Who is the tallest? Reply with only the name.",
+      "check": "exact",
+      "expected": "alice",
+      "max_tokens": 16
+    },
+    {
+      "id": "logic_04",
+      "category": "logic",
+      "prompt": "What is the next number in the sequence: 2, 6, 12, 20, 30, ? Reply with only the integer.",
+      "check": "exact",
+      "expected": "42",
+      "max_tokens": 32
+    },
+    {
+      "id": "logic_05",
+      "category": "logic",
+      "prompt": "If today is Wednesday, what day of the week will it be 10 days from today? Reply with only the day name.",
+      "check": "exact",
+      "expected": "saturday",
+      "max_tokens": 16
+    },
+    {
+      "id": "logic_06",
+      "category": "logic",
+      "prompt": "In a race, you overtake the person in 2nd place. What place are you in now? Reply with only the ordinal (e.g., 1st, 2nd, 3rd).",
+      "check": "exact",
+      "expected": "2nd",
+      "max_tokens": 16
+    },
+    {
+      "id": "logic_07",
+      "category": "logic",
+      "prompt": "Evaluate the boolean expression: (True and False) or (not False and True). Reply with only True or False.",
+      "check": "exact",
+      "expected": "true",
+      "max_tokens": 16
+    },
+    {
+      "id": "logic_08",
+      "category": "logic",
+      "prompt": "A box contains 3 red balls and 5 blue balls. What is the minimum number of balls you must draw without looking to guarantee having at least 2 balls of the same color? Reply with only the integer.",
+      "check": "exact",
+      "expected": "3",
+      "max_tokens": 16
+    },
+    {
+      "id": "logic_09",
+      "category": "logic",
+      "prompt": "If 5 machines take 5 minutes to make 5 widgets, how many minutes does it take 100 machines to make 100 widgets? Reply with only the integer.",
+      "check": "exact",
+      "expected": "5",
+      "max_tokens": 16
+    },
+    {
+      "id": "logic_10",
+      "category": "logic",
+      "prompt": "In a class of 30 students, 18 study French, 15 study Spanish, and 5 study neither. How many students study both French and Spanish? Reply with only the integer.",
+      "check": "exact",
+      "expected": "8",
+      "max_tokens": 16
+    },
+    {
+      "id": "code_trace_01",
+      "category": "code",
+      "prompt": "What does this Python code print?\n```python\nx = [1, 2, 3, 4]\nprint(sum(i * i for i in x if i % 2 == 0))\n```\nReply with only the printed integer.",
+      "check": "exact",
+      "expected": "20",
+      "max_tokens": 32
+    },
+    {
+      "id": "code_trace_02",
+      "category": "code",
+      "prompt": "What does this Python code print?\n```python\ns = 'abcdef'\nprint(s[1:5][::-1])\n```\nReply with only the printed string.",
+      "check": "exact",
+      "expected": "edcb",
+      "max_tokens": 32
+    },
+    {
+      "id": "code_trace_03",
+      "category": "code",
+      "prompt": "What does this Python code print?\n```python\ndef f(n):\n    return 1 if n <= 1 else n * f(n - 2)\nprint(f(7))\n```\nReply with only the printed integer.",
+      "check": "exact",
+      "expected": "105",
+      "max_tokens": 32
+    },
+    {
+      "id": "code_trace_04",
+      "category": "code",
+      "prompt": "What does this Python code print?\n```python\nd = {'a': 1, 'b': 2, 'c': 3}\nprint(len([k for k, v in d.items() if v > 1]))\n```\nReply with only the printed integer.",
+      "check": "exact",
+      "expected": "2",
+      "max_tokens": 32
+    },
+    {
+      "id": "code_py_01",
+      "category": "code",
+      "prompt": "Write a Python function `is_palindrome(s: str) -> bool` that returns True if `s` is a palindrome ignoring case and spaces, and False otherwise. Reply with only the Python code.",
+      "check": "python_assert",
+      "asserts": [
+        "assert is_palindrome('Race car') is True",
+        "assert is_palindrome('hello') is False",
+        "assert is_palindrome('A man a plan a canal Panama') is True",
+        "assert is_palindrome('') is True"
+      ],
+      "max_tokens": 192
+    },
+    {
+      "id": "code_py_02",
+      "category": "code",
+      "prompt": "Write a Python function `two_sum(nums: list[int], target: int) -> tuple[int, int]` that returns the 0-based indices `(i, j)` with `i < j` of the two elements summing to `target`. Reply with only the Python code.",
+      "check": "python_assert",
+      "asserts": [
+        "assert two_sum([2, 7, 11, 15], 9) == (0, 1)",
+        "assert two_sum([3, 2, 4], 6) == (1, 2)",
+        "assert two_sum([3, 3], 6) == (0, 1)"
+      ],
+      "max_tokens": 192
+    },
+    {
+      "id": "code_py_03",
+      "category": "code",
+      "prompt": "Write a Python function `flatten(nested: list) -> list` that recursively flattens arbitrarily nested lists of integers into a single flat list. Reply with only the Python code.",
+      "check": "python_assert",
+      "asserts": [
+        "assert flatten([1, [2, [3, 4], 5], []]) == [1, 2, 3, 4, 5]",
+        "assert flatten([]) == []",
+        "assert flatten([[[7]]]) == [7]"
+      ],
+      "max_tokens": 192
+    },
+    {
+      "id": "code_py_04",
+      "category": "code",
+      "prompt": "Write a Python function `rle_encode(s: str) -> list[tuple[str, int]]` that performs run-length encoding on a string, returning a list of `(char, count)` tuples. Reply with only the Python code.",
+      "check": "python_assert",
+      "asserts": [
+        "assert rle_encode('aaabbc') == [('a', 3), ('b', 2), ('c', 1)]",
+        "assert rle_encode('') == []",
+        "assert rle_encode('x') == [('x', 1)]"
+      ],
+      "max_tokens": 192
+    }
+  ]
+}

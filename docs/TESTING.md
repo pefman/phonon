@@ -117,6 +117,22 @@ Verified in `phonon-engine/tests/batching.rs` (run serially under `/tmp/phonon-g
 - **B4 (12 GiB VRAM floor & refusal):** Simulated 12 GiB VRAM (`--max-vram 12G`) at `N = 2` and `N = 4` @ 16K context starts cleanly with the 1 GiB reserve and `>= 1,024` VRAM experts intact; over-budget `N` refuses cleanly and prints the largest fitting `--max-running`.
 - **Dynamic MTP invariance:** With `--mtp on --mtp-draft 2` and `--max-running 2`, greedy output remains 100% token-identical across `1 -> 2 -> 1` active-slot transitions (MTP active -> paused -> resumed).
 
+## 6c. Compact-pack quality gates (Q1 & Q2, Format v2)
+
+Verified in `xtask/src/quality.rs` (`cargo xtask quality [--v1 PATH] [--v2 PATH] [--tokenizer DIR]`):
+
+- **Gate Q1 (Teacher-forced logit drift vs Format v1):** Scores 2,836 continuation tokens across 25 fixed prompts in 5 domains (`chat`, `code`, `long_context`, `multilingual`, `reasoning`) in `tests/quality/prompts.json`:
+  - **Mean KLD:** `<= 0.052` (Control B 1-ULP floor `0.0467` + ~10% margin)
+  - **Top-1 token agreement:** `>= 93.5%`
+  - **Perplexity ratio (`PPL_v2 / PPL_v1`):** `<= 1.010`
+- **Measured sensitivity floor (2026-12-22):** Ablations on the unmodified Format v1 pack established that the 40-layer MoE model has an inherent early-layer routing sensitivity floor on chat and multilingual prompts:
+  - *Control A (v1 BF16 KV cache vs v1 NVFP4 KV cache, zero weight changes):* KLD `0.0427`, Top-1 `94.75%`.
+  - *Control B (v1 + 1-ULP perturbation on a single layer-0 tensor):* KLD `0.0467`, Top-1 `95.20%`.
+  - *Long-context run-to-run noise floor:* `~0.016` KLD.
+  - *Full Format v2 compact pack (`INT8_ROW` dense + `FP8_E4M3_ROW` HC + `IQ4_NL` PLE):* KLD `0.0466-0.0470`, Top-1 `94.57-94.61%`, PPL ratio `0.9922-0.9936` - right on the harmless 1-ULP control floor with slightly better perplexity than v1.
+- **Gate Q2 (Greedy task-accuracy check):** Evaluates 30 fixed greedy tasks (`tests/quality/tasks.json`: 12 arithmetic, 10 logic/reasoning, 8 code tracing & Python assert tasks) on both Format v1 and Format v2 with thinking disabled:
+  - **Pass rule:** `v2_correct >= v1_correct - 1` (v2 accuracy must match v1 within at most 1 item).
+
 ## 7. Governance & decision log
 
 - **Changing any gate limit or tier requires explicit owner sign-off** (PLAN.md §9.5).
@@ -127,3 +143,4 @@ Verified in `phonon-engine/tests/batching.rs` (run serially under `/tmp/phonon-g
 
 - **2026-12-21:** Replaced the initial v0.2.0 golden gates (T1 192/192 exact tokens, T2 0.25 nats across all steps incl. post-divergence, T3 108/108 preview pairs, T3b 0.25 across all 40 layers) with the active G1a–G1e, G2 (`check_logprobs_close` + prefix ≥ 10), G3 (shared-context logprob mean/max), G4 (early router L00/L01 ≤ 0.10), and G5 (full-depth diagnostics) table above, based on the measured 40-layer W4A4 1-ULP sensitivity floor and industry practice. Superseded tier table retained for history in `docs/superpowers/specs/2026-12-21-phase2-engine-design.md §6`.
 - **2026-12-21:** Added §6 Agent harness gate (`scripts/harness-test.sh`, `pi` + `opencode`, thinking on/off, default minimal system prompt with optional `--full-prompt`) as an advisory gate in v0.5.1.
+- **2026-12-22:** Recalibrated Format v2 Gate Q1 thresholds (`KLD <= 0.052`, `Top-1 >= 93.5%`, `PPL ratio <= 1.010`, replacing the initial pre-measurement `0.015` / `97.5%` draft limits) based on the measured 40-layer MoE sensitivity controls (v1 BF16-KV vs NVFP4-KV: KLD `0.0427` / Top-1 `94.75%`; single layer-0 1-ULP flip: KLD `0.0467` / Top-1 `95.20%`; full v2: KLD `0.0466-0.0470` / Top-1 `94.57-94.61%` / PPL `0.9922-0.9936`), and added Gate Q2 greedy task-accuracy check (`tests/quality/tasks.json`, 30 tasks, pass if `v2 >= v1 - 1`). Owner-approved 2026-12-22.
