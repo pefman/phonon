@@ -183,6 +183,7 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
                         max_tokens: cli.max_tokens,
                         stop_on_eos: true,
                         record_routed_experts: false,
+                        sampling: None,
                     },
                     &mut hooks,
                 )
@@ -230,6 +231,7 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
                             max_tokens: cli.max_tokens,
                             stop_on_eos: true,
                             record_routed_experts: false,
+                        sampling: None,
                         },
                         &mut hooks,
                     )

@@ -610,6 +610,7 @@ pub fn run_golden(
                     max_tokens: want_ids.len(),
                     stop_on_eos: false,
                     record_routed_experts: true,
+                    sampling: None,
                 },
                 hooks,
             )

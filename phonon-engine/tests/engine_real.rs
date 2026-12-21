@@ -86,6 +86,7 @@ fn engine_real_pack_smoke() {
                 max_tokens: 4,
                 stop_on_eos: false,
                 record_routed_experts: true,
+                    sampling: None,
             },
             &mut hooks,
         )
