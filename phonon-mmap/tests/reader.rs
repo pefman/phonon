@@ -206,3 +206,13 @@ fn unknown_section_tolerated_at_open() {
     );
     fs::remove_file(&p).ok();
 }
+
+#[test]
+fn extension_warning_for_non_phonon_names() {
+    use phonon_mmap::extension_warning;
+    use std::path::Path;
+    assert!(extension_warning(Path::new("models/m.phonon")).is_none());
+    let w = extension_warning(Path::new("models/m.pp1")).expect("pp1 warns");
+    assert!(w.starts_with("warning: models/m.pp1 does not use the .phonon extension"));
+    assert!(extension_warning(Path::new("m.phonon.bak")).is_some());
+}

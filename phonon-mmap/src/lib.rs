@@ -3,4 +3,4 @@
 
 mod pack;
 
-pub use pack::{Pack, VerifyReport};
+pub use pack::{extension_warning, Pack, VerifyReport};

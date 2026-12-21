@@ -31,10 +31,26 @@ pub struct Pack {
     header_json_len: usize,
 }
 
+/// Warning text for a pack path whose name does not end in `.phonon`, else `None`.
+pub fn extension_warning(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    if name.ends_with(".phonon") {
+        return None;
+    }
+    Some(format!(
+        "warning: {} does not use the .phonon extension; the old .pp1 name is deprecated — rename it to .phonon",
+        path.display()
+    ))
+}
+
 impl Pack {
     /// Open `path`: preheader checks → JSON header → section span checks.
-    /// The file extension is not checked; only the header decides.
+    /// Only the header decides validity; a name not ending in `.phonon`
+    /// (e.g. the deprecated `.pp1`) still loads but prints one stderr warning.
     pub fn open(path: &Path) -> Result<Pack> {
+        if let Some(w) = extension_warning(path) {
+            eprintln!("{w}");
+        }
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
         let len = mmap.len();

@@ -12,7 +12,7 @@
 | CPU | Intel(R) Core(TM) i7-14700K |
 | Threads | 28 |
 | RAM | 62.5 GiB |
-| Kernel | 6.x-linux |
+| Kernel | Linux 7.3 |
 | CUDA toolkit | 13.5 |
 | Recorded | 2026-12-20 |
 
