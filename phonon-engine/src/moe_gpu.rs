@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use phonon_kernels::{
-    alloc_bytes, alloc_pinned_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
+    alloc_bytes, alloc_pinned_bytes, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
     event_record, moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_quant_grouped_act_dev,
     nvfp4_silu_mul_quant_dev, stream_sync, stream_wait_event, CudaEvent, CudaStream, DeviceBuf,
     Nvfp4GroupDesc, Nvfp4TileWork, PinnedBuf,
@@ -150,6 +150,115 @@ impl ExpertSlotLayout {
 }
 
 /// Persistent GPU + pinned-RAM workspace for grouped NVFP4 MoE layers.
+
+/// Lightweight persistent thread pool for parallel mmap -> pinned-RAM expert copies.
+/// Zero external dependencies and zero per-call allocations.
+struct CopyJob {
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+}
+unsafe impl Send for CopyJob {}
+unsafe impl Sync for CopyJob {}
+
+struct CopyPoolState {
+    epoch: u64,
+    shutdown: bool,
+    jobs: Vec<CopyJob>,
+    remaining: usize,
+}
+
+struct CopyPool {
+    num_threads: usize,
+    shared: std::sync::Arc<(std::sync::Mutex<CopyPoolState>, std::sync::Condvar, std::sync::Condvar)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl CopyPool {
+    fn new(num_threads: usize) -> Self {
+        let n = num_threads.max(1);
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(CopyPoolState {
+                epoch: 0,
+                shutdown: false,
+                jobs: Vec::new(),
+                remaining: 0,
+            }),
+            std::sync::Condvar::new(), // wake workers
+            std::sync::Condvar::new(), // wake caller
+        ));
+        let mut workers = Vec::with_capacity(n);
+        for tid in 0..n {
+            let sh = std::sync::Arc::clone(&shared);
+            workers.push(std::thread::spawn(move || {
+                let mut seen_epoch = 0u64;
+                loop {
+                    let (jobs_ptr, jobs_len, epoch) = {
+                        let mut st = sh.0.lock().unwrap();
+                        while !st.shutdown && st.epoch == seen_epoch {
+                            st = sh.1.wait(st).unwrap();
+                        }
+                        if st.shutdown {
+                            return;
+                        }
+                        (st.jobs.as_ptr(), st.jobs.len(), st.epoch)
+                    };
+                    seen_epoch = epoch;
+                    // Copy disjoint slice range assigned to this worker
+                    let start = tid * jobs_len / n;
+                    let end = (tid + 1) * jobs_len / n;
+                    for i in start..end {
+                        unsafe {
+                            let j = &*jobs_ptr.add(i);
+                            std::ptr::copy_nonoverlapping(j.src, j.dst, j.len);
+                        }
+                    }
+                    let mut st = sh.0.lock().unwrap();
+                    st.remaining -= 1;
+                    if st.remaining == 0 {
+                        sh.2.notify_one();
+                    }
+                }
+            }));
+        }
+        Self { num_threads: n, shared, workers }
+    }
+
+    fn execute(&self, jobs: Vec<CopyJob>) {
+        if jobs.is_empty() {
+            return;
+        }
+        if self.num_threads <= 1 || jobs.len() <= 1 {
+            for j in &jobs {
+                unsafe { std::ptr::copy_nonoverlapping(j.src, j.dst, j.len); }
+            }
+            return;
+        }
+        let mut st = self.shared.0.lock().unwrap();
+        st.jobs = jobs;
+        st.remaining = self.num_threads;
+        st.epoch += 1;
+        self.shared.1.notify_all();
+        while st.remaining > 0 {
+            st = self.shared.2.wait(st).unwrap();
+        }
+        st.jobs.clear();
+    }
+}
+
+impl Drop for CopyPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.0.lock().unwrap();
+            st.shutdown = true;
+            self.shared.1.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct MoeWorkspace {
     hidden: usize,
     inter: usize,
@@ -194,6 +303,7 @@ pub struct MoeWorkspace {
 
     // Small pinned host buffer for mlp_in / mlp_out / metadata
     pinned_io: PinnedBuf,
+    copy_pool: CopyPool,
 }
 
 impl MoeWorkspace {
@@ -217,8 +327,8 @@ impl MoeWorkspace {
             alloc_bytes(slot_bytes).map_err(map_err)?,
         ];
         let pinned_slots = [
-            alloc_pinned_bytes(slot_bytes).map_err(map_err)?,
-            alloc_pinned_bytes(slot_bytes).map_err(map_err)?,
+            alloc_pinned_wc_bytes(slot_bytes).map_err(map_err)?,
+            alloc_pinned_wc_bytes(slot_bytes).map_err(map_err)?,
         ];
         let copy_stream = create_stream().map_err(map_err)?;
         let compute_stream = create_stream().map_err(map_err)?;
@@ -262,6 +372,11 @@ impl MoeWorkspace {
         let tiles_hidden_dev = alloc_bytes(max_tiles_hidden.max(1024) * tile_size).map_err(map_err)?;
 
         let pinned_io = alloc_pinned_bytes(max_chunk_tokens * hidden * 4).map_err(map_err)?;
+        let copy_threads = std::env::var("PHONON_COPY_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4);
+        let copy_pool = CopyPool::new(copy_threads);
 
         Ok(Self {
             hidden,
@@ -299,6 +414,7 @@ impl MoeWorkspace {
             tiles_inter_dev,
             tiles_hidden_dev,
             pinned_io,
+            copy_pool,
         })
     }
 
@@ -447,7 +563,9 @@ impl MoeWorkspace {
             let mut gate_descs = Vec::with_capacity(n_exp);
             let mut up_descs = Vec::with_capacity(n_exp);
             let mut down_descs = Vec::with_capacity(n_exp);
+            let mut jobs = Vec::with_capacity(n_exp * 6);
             let vram_base = self.vram_slots[s].as_ptr() as *const u8;
+            let pinned_ptr = pinned_bytes.as_mut_ptr();
 
             for (ei, b) in bucket_chunk.iter().enumerate() {
                 let erec = weights.expert_record(layer_idx, b.expert_id as usize).ok_or_else(|| {
@@ -458,18 +576,14 @@ impl MoeWorkspace {
                 let (dc, ds) = weights.expert_slices(&erec.down)?;
 
                 let base = ei * stride;
-                pinned_bytes[base + self.layout.gate_codes_off..base + self.layout.gate_codes_off + gc.len()]
-                    .copy_from_slice(gc);
-                pinned_bytes[base + self.layout.gate_scales_off..base + self.layout.gate_scales_off + gs.len()]
-                    .copy_from_slice(gs);
-                pinned_bytes[base + self.layout.up_codes_off..base + self.layout.up_codes_off + uc.len()]
-                    .copy_from_slice(uc);
-                pinned_bytes[base + self.layout.up_scales_off..base + self.layout.up_scales_off + us.len()]
-                    .copy_from_slice(us);
-                pinned_bytes[base + self.layout.down_codes_off..base + self.layout.down_codes_off + dc.len()]
-                    .copy_from_slice(dc);
-                pinned_bytes[base + self.layout.down_scales_off..base + self.layout.down_scales_off + ds.len()]
-                    .copy_from_slice(ds);
+                unsafe {
+                    jobs.push(CopyJob { src: gc.as_ptr(), dst: pinned_ptr.add(base + self.layout.gate_codes_off), len: gc.len() });
+                    jobs.push(CopyJob { src: gs.as_ptr(), dst: pinned_ptr.add(base + self.layout.gate_scales_off), len: gs.len() });
+                    jobs.push(CopyJob { src: uc.as_ptr(), dst: pinned_ptr.add(base + self.layout.up_codes_off), len: uc.len() });
+                    jobs.push(CopyJob { src: us.as_ptr(), dst: pinned_ptr.add(base + self.layout.up_scales_off), len: us.len() });
+                    jobs.push(CopyJob { src: dc.as_ptr(), dst: pinned_ptr.add(base + self.layout.down_codes_off), len: dc.len() });
+                    jobs.push(CopyJob { src: ds.as_ptr(), dst: pinned_ptr.add(base + self.layout.down_scales_off), len: ds.len() });
+                }
 
                 unsafe {
                     let e_ptr = vram_base.add(base);
@@ -499,6 +613,8 @@ impl MoeWorkspace {
                     });
                 }
             }
+
+            self.copy_pool.execute(jobs);
 
             // 2. Async H2D of expert weights on copy_stream -> vram_slots[s]
             copy_h2d_async(

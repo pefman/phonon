@@ -9,7 +9,7 @@ use phonon_kernels::DeviceBuf;
 
 use crate::dense::{
     bf16_slice_to_f32, hc_combine_cpu, hc_mix_cpu, linear_bf16_cpu, linear_bf16_gpu_dev, sigmoid,
-    silu_and_mul_cpu, HcWorkspace,
+    silu_and_mul_cpu, HcWorkspace, LinearWorkspace,
 };
 use crate::gdn::{gdn_core_seq, GdnConfig, GdnState, GdnWeights};
 use crate::hooks::HookBus;
@@ -109,6 +109,7 @@ pub struct Engine {
     ple_state: PleState,
     moe_ws: Option<MoeWorkspace>,
     hc_ws: Option<HcWorkspace>,
+    linear_ws: Option<std::cell::RefCell<LinearWorkspace>>,
     pos_cursor: usize,
 }
 
@@ -139,10 +140,11 @@ impl Engine {
                 continue;
             }
             let (rec, bytes) = weights.tensor_bytes(name)?;
-            let is_hc = name.contains("hyper_connection");
+            let is_hc_inject = name.ends_with("block_inject_weight.weight");
+            let is_hc = name.contains("hyper_connection") && !is_hc_inject;
             let use_gpu_hc = is_hc && opts.upload_dense_to_vram && phonon_kernels::has_cuda();
             let is_small_f32 = (!use_gpu_hc)
-                && (rec.shape.len() <= 1 || name.ends_with(".conv1d.weight") || is_hc);
+                && (rec.shape.len() <= 1 || name.ends_with(".conv1d.weight") || is_hc || is_hc_inject);
             if is_small_f32 {
                 f32_weights.insert(name.to_string(), bf16_slice_to_f32(bytes));
             } else if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
@@ -208,6 +210,15 @@ impl Engine {
             None
         };
 
+        let linear_ws = if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+            Some(std::cell::RefCell::new(LinearWorkspace::new(
+                512 * reg.dims.hidden_size * 4,
+                (reg.dims.vocab_size * 4).max(512 * reg.dims.hidden_size * 4),
+            )?))
+        } else {
+            None
+        };
+
         Ok(Self {
             reg,
             weights,
@@ -220,6 +231,7 @@ impl Engine {
             ple_state,
             moe_ws,
             hc_ws,
+            linear_ws,
             pos_cursor: 0,
         })
     }
@@ -247,6 +259,9 @@ impl Engine {
     /// Run a BF16 linear projection `x [m, k] @ W[n, k]^T -> [m, n]` (VRAM if uploaded, else CPU).
     fn linear(&self, name: &str, x: &[f32], m: usize, n: usize, k: usize) -> EngineResult<Vec<f32>> {
         if let Some(DenseMat::Vram(buf)) = self.vram_mats.get(name) {
+            if let Some(lws) = &self.linear_ws {
+                return lws.borrow_mut().linear_bf16(x, buf, m, n, k);
+            }
             return linear_bf16_gpu_dev(x, buf, m, n, k);
         }
         let (_, bytes) = self.weights.tensor_bytes(name)?;

@@ -530,3 +530,59 @@ impl HcWorkspace {
         Ok(out_all)
     }
 }
+
+
+/// Persistent GPU scratch workspace for BF16-weight dense linear layers (zero per-call cudaMalloc/cudaFree).
+pub struct LinearWorkspace {
+    stream: phonon_kernels::CudaStream,
+    a_dev: phonon_kernels::DeviceBuf,
+    c_dev: phonon_kernels::DeviceBuf,
+    pinned_io: phonon_kernels::PinnedBuf,
+}
+
+impl LinearWorkspace {
+    pub fn new(init_a_bytes: usize, init_c_bytes: usize) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let io_bytes = init_a_bytes.max(init_c_bytes);
+        Ok(Self {
+            stream: phonon_kernels::create_stream().map_err(map_err)?,
+            a_dev: phonon_kernels::alloc_bytes(init_a_bytes).map_err(map_err)?,
+            c_dev: phonon_kernels::alloc_bytes(init_c_bytes).map_err(map_err)?,
+            pinned_io: phonon_kernels::alloc_pinned_bytes(io_bytes).map_err(map_err)?,
+        })
+    }
+
+    pub fn linear_bf16(
+        &mut self,
+        a_host: &[f32],
+        w_bf16_dev: &DeviceBuf,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EngineResult<Vec<f32>> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let a_bytes = m * k * 4;
+        let c_bytes = m * n * 4;
+        if a_bytes > self.a_dev.len_bytes() {
+            self.a_dev = phonon_kernels::alloc_bytes(a_bytes).map_err(map_err)?;
+        }
+        if c_bytes > self.c_dev.len_bytes() {
+            self.c_dev = phonon_kernels::alloc_bytes(c_bytes).map_err(map_err)?;
+        }
+        let need_io = a_bytes.max(c_bytes);
+        if need_io > self.pinned_io.len_bytes() {
+            self.pinned_io = phonon_kernels::alloc_pinned_bytes(need_io).map_err(map_err)?;
+        }
+        let a_slice = unsafe { std::slice::from_raw_parts(a_host.as_ptr() as *const u8, a_bytes) };
+        self.pinned_io.as_mut_slice()[..a_bytes].copy_from_slice(a_slice);
+        phonon_kernels::copy_h2d_async(&mut self.a_dev, 0, &self.pinned_io.as_slice()[..a_bytes], &self.stream)
+            .map_err(map_err)?;
+        phonon_kernels::linear_bf16_w_dev_async(&self.a_dev, w_bf16_dev, &mut self.c_dev, m, n, k, &self.stream)
+            .map_err(map_err)?;
+        phonon_kernels::copy_d2h_async(&self.c_dev, 0, &mut self.pinned_io.as_mut_slice()[..c_bytes], &self.stream)
+            .map_err(map_err)?;
+        phonon_kernels::stream_sync(&self.stream).map_err(map_err)?;
+        let out_f32 = unsafe { std::slice::from_raw_parts(self.pinned_io.as_ptr() as *const f32, m * n) };
+        Ok(out_f32.to_vec())
+    }
+}

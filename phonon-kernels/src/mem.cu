@@ -21,6 +21,13 @@ extern "C" int phonon_cuda_malloc_host(void** out, size_t bytes) {
     return static_cast<int>(cudaMallocHost(out, bytes));
 }
 
+extern "C" int phonon_cuda_malloc_host_wc(void** out, size_t bytes) {
+    if (out == nullptr) return 1;
+    *out = nullptr;
+    if (bytes == 0) return 0;
+    return static_cast<int>(cudaHostAlloc(out, bytes, cudaHostAllocWriteCombined));
+}
+
 extern "C" int phonon_cuda_free_host(void* ptr) {
     if (ptr == nullptr) return 0;
     return static_cast<int>(cudaFreeHost(ptr));

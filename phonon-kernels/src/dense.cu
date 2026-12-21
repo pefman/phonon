@@ -148,6 +148,18 @@ extern "C" int phonon_linear_bf16_w_dev(
     return static_cast<int>(err);
 }
 
+extern "C" int phonon_linear_bf16_w_dev_async(
+    const float* a_dev, const void* b_bf16_dev, float* c_dev, int m, int n, int k, void* stream
+) {
+    if (!a_dev || !b_bf16_dev || !c_dev || m <= 0 || n <= 0 || k <= 0) return 1;
+    int threads = (k >= 256) ? 256 : ((k >= 128) ? 128 : 64);
+    dim3 grid(n, m);
+    linear_bf16_w_kernel<<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        a_dev, static_cast<const __nv_bfloat16*>(b_bf16_dev), c_dev, m, n, k
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
 extern "C" int phonon_gemma_rmsnorm_host(
     const float* x, const float* w, float* out, int rows, int dim, float eps
 ) {

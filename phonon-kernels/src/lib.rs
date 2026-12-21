@@ -199,6 +199,7 @@ mod cuda {
         fn phonon_cuda_malloc(out: *mut *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_free(ptr: *mut c_void) -> i32;
         fn phonon_cuda_malloc_host(out: *mut *mut c_void, bytes: usize) -> i32;
+        fn phonon_cuda_malloc_host_wc(out: *mut *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_free_host(ptr: *mut c_void) -> i32;
         fn phonon_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         fn phonon_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
@@ -215,6 +216,7 @@ mod cuda {
         fn phonon_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> i32;
         fn phonon_gemm_f32_host(a: *const f32, b: *const f32, c: *mut f32, m: i32, n: i32, k: i32) -> i32;
         fn phonon_linear_bf16_w_dev(a_dev: *const f32, b_bf16_dev: *const c_void, c_dev: *mut f32, m: i32, n: i32, k: i32) -> i32;
+        fn phonon_linear_bf16_w_dev_async(a_dev: *const f32, b_bf16_dev: *const c_void, c_dev: *mut f32, m: i32, n: i32, k: i32, stream: *mut c_void) -> i32;
         fn phonon_gemma_rmsnorm_host(x: *const f32, w: *const f32, out: *mut f32, rows: i32, dim: i32, eps: f32) -> i32;
         fn phonon_silu_mul_host(gate: *const f32, up: *const f32, out: *mut f32, n: i32) -> i32;
         fn phonon_w4a4_expert_host(
@@ -372,6 +374,15 @@ mod cuda {
         })
     }
 
+    pub fn alloc_pinned_wc_bytes(bytes: usize) -> Result<PinnedBuf, CudaError> {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        check(unsafe { phonon_cuda_malloc_host_wc(&mut ptr, bytes) })?;
+        Ok(PinnedBuf {
+            ptr: ptr as *mut u8,
+            len_bytes: bytes,
+        })
+    }
+
     pub fn create_stream() -> Result<CudaStream, CudaError> {
         let mut raw: *mut c_void = std::ptr::null_mut();
         check(unsafe { phonon_cuda_stream_create(&mut raw) })?;
@@ -503,6 +514,27 @@ mod cuda {
         })
     }
 
+    pub fn linear_bf16_w_dev_async(
+        a_dev: &DeviceBuf,
+        b_bf16_dev: &DeviceBuf,
+        c_dev: &mut DeviceBuf,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_linear_bf16_w_dev_async(
+                a_dev.as_ptr() as *const f32,
+                b_bf16_dev.as_ptr(),
+                c_dev.as_mut_ptr() as *mut f32,
+                m as i32,
+                n as i32,
+                k as i32,
+                stream.raw(),
+            )
+        })
+    }
     pub fn linear_bf16_w_dev(a_dev: &DeviceBuf, b_bf16_dev: &DeviceBuf, c_dev: &mut DeviceBuf, m: usize, n: usize, k: usize) -> Result<(), CudaError> {
         if a_dev.len_bytes() < m * k * 4 || b_bf16_dev.len_bytes() < n * k * 2 || c_dev.len_bytes() < m * n * 4 {
             return Err(CudaError(1));
@@ -787,6 +819,9 @@ mod cuda {
     pub fn alloc_pinned_bytes(_bytes: usize) -> Result<PinnedBuf, CudaError> {
         Err(CudaError(-1))
     }
+    pub fn alloc_pinned_wc_bytes(_bytes: usize) -> Result<PinnedBuf, CudaError> {
+        Err(CudaError(-1))
+    }
     pub fn create_stream() -> Result<CudaStream, CudaError> {
         Err(CudaError(-1))
     }
@@ -831,6 +866,11 @@ mod cuda {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_f32_host(_a: &[f32], _b: &[f32], _c: &mut [f32], _m: usize, _n: usize, _k: usize) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn linear_bf16_w_dev_async(
+        _a: &DeviceBuf, _b: &DeviceBuf, _c: &mut DeviceBuf, _m: usize, _n: usize, _k: usize, _s: &CudaStream
+    ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     pub fn linear_bf16_w_dev(_a_dev: &DeviceBuf, _b_bf16_dev: &DeviceBuf, _c_dev: &mut DeviceBuf, _m: usize, _n: usize, _k: usize) -> Result<(), CudaError> {
@@ -885,9 +925,9 @@ mod cuda {
 }
 
 pub use cuda::{
-    alloc_bytes, alloc_pinned_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
+    alloc_bytes, alloc_pinned_bytes, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
     download_bytes, download_f32, event_record, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
-    hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
+    hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, linear_bf16_w_dev_async, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
     moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,
     nvfp4_quant_grouped_act_dev, nvfp4_silu_mul_quant_dev, upload_bytes, upload_f32, w4a4_expert_host,
 };
