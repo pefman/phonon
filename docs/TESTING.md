@@ -18,10 +18,9 @@ cargo test --workspace --locked
 
 The dev box (`dev-machine`: i7-14700K, 62 GiB RAM, 8 GiB swap, RTX 5080 16 GiB VRAM) uses standard DDR4 host RAM — load times (`cudaMallocHost` pinning/packing of ~8.7 GiB) and RAM-tier throughput numbers measured here are therefore likely pessimistic versus dual-channel systems. `systemd-oomd` is enabled on `app.slice` (graphical terminals die at >60% memory PSI for 10s).
 
-1. **Stop any other GPU server first** (wrapper-first so the supervisor does not respawn it):
+1. **Free the GPU first.** Stop any other inference server that holds VRAM, and confirm nothing else is using the card:
    ```bash
-   pkill -f serve.server; pkill -f 'other-gpu-server'
-   pgrep -af 'other-gpu-server'   # must return nothing
+   nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
    ```
 2. **Run outside `app.slice`** — either from a TTY/SSH session, or wrapped in `background.slice`:
    ```bash
