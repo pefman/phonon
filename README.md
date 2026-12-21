@@ -14,7 +14,7 @@
 
 A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-written CUDA on the hot path and its own open weight format, [Phonon format v1](docs/spec/phonon-format-v1.md) (`.phonon`).
 
-**Pre-alpha (v0.5.0).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single RTX 5080 (16 GB VRAM) with GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
+**v1.0.0 (stable).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single RTX 5080 (16 GB VRAM) with GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
 
 ## Quick start
 
@@ -49,6 +49,7 @@ cargo build --release
 ./target/release/ph convert <source-dir> qwen4-35b-a3b-nvfp4.phonon
 ./target/release/ph inspect qwen4-35b-a3b-nvfp4.phonon
 ./target/release/ph verify qwen4-35b-a3b-nvfp4.phonon --sample 8
+./target/release/ph card qwen4-35b-a3b-nvfp4.phonon        # quality card (also written by convert)
 
 # Run one-shot generation, interactive REPL, or OpenAI-compatible server (--model is required)
 ./target/release/phonon --model models/packs/qwen4-35b-a3b-nvfp4.phonon run "Explain what a phonon is."
@@ -63,6 +64,15 @@ The v1 checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidi
 - **Endpoints:** `GET /health`, `GET /v1/models` (reports `context_length` and `max_model_len`), `POST /v1/chat/completions` (JSON and SSE streaming, including `stream_options: {"include_usage": true}`).
 - **Thinking on/off:** Set the startup default with `--thinking on|off` (or `PHONON_THINKING=on|off`, default `on`), or override per request via `chat_template_kwargs: {"enable_thinking": false}` (or `reasoning_effort`). Thinking text is returned in `reasoning_content` (and SSE `delta.reasoning_content`), separate from the final answer in `content`.
 - **Tool calling:** Supports OpenAI `tools`, `tool_choice`, assistant `tool_calls`, and `role: "tool"` messages (both JSON and streaming) using Qwen4's native chat template and XML tool-call format. Verified end-to-end with `pi` and `opencode` via `./scripts/harness-test.sh`.
+
+## Documentation
+
+- [docs/BUILD.md](docs/BUILD.md): requirements, building, tests, converting a pack, the quality card
+- [docs/RUN.md](docs/RUN.md): server and CLI flags, environment overrides, using Phonon with pi and opencode
+- [docs/TIERING.md](docs/TIERING.md): the VRAM / RAM / SSD memory policy, overrides, `--calibrate`, the support floor
+- [docs/BENCHMARKING.md](docs/BENCHMARKING.md): running and logging the benchmark suite
+- [docs/TESTING.md](docs/TESTING.md): the test gate and golden-output suite
+- [docs/spec/phonon-format-v1.md](docs/spec/phonon-format-v1.md): the Phonon format v1 spec
 
 ## Design
 
@@ -84,7 +94,7 @@ Text only, one GPU, Linux only. A version ships when its exit gate passes. There
 | Under 12 GB VRAM | Out of scope. A smaller pack is a later, demand-driven option. |
 | 12 GB VRAM, 16 GB RAM | Support floor. It runs, slower. |
 | 16 GB VRAM, 32 GB RAM | The mainstream case (RTX 5070 Ti / 5080 class). |
-| 16 GB VRAM, 64 GB RAM | Experts and the n-gram table fit in host RAM. This is the dev and test machine (RTX 5080, i7-14700K, 62 GiB RAM). |
+| 16 GB VRAM, 64 GB RAM | Experts and the n-gram table fit in host RAM. This is the test machine (RTX 5080, i7-14700K, 64 GB RAM). |
 
 ## Roadmap
 
@@ -97,11 +107,11 @@ Text only, one GPU, Linux only. A version ships when its exit gate passes. There
 | **v0.5.0** | OpenAI-compatible chat completions, 128K context, GPU attention. | Done | 58.18 | 24.47 | 155 ms | RTX 5080 16 GB, `--kv nvfp4` | [v0.5.0-e35f531](docs/benchmarks/v0.5.0-e35f531.md) ([OPT-3](docs/notes/OPT-3-gpu-attention.md)) |
 | **v0.5.1** | Contiguous gate\|up expert layout & NVFP4 MTP routed experts (41.75 GiB pack). | Done | 57.10 | 24.12 | 158 ms | RTX 5080 16 GB, `--kv-cache nvfp4` | [v0.5.1-layout](docs/benchmarks/v0.5.1-layout.md) ([OPT-4](docs/notes/OPT-4-pack-layout-mtp-nvfp4.md)) |
 | **v0.6.0** | GPU activation chaining, tensor-core prefill, Flash-GQA, per-layer LRU VRAM cache & CUDA graphs. | Done | 143.06 (1,344 @ 2K) | 55.70 (62.3 @ 8K) | 63 ms | RTX 5080 16 GB, `--kv-cache nvfp4` | [v0.6.0-26cbf7d](docs/benchmarks/v0.6.0-26cbf7d.md) ([OPT-5](docs/notes/OPT-5-gpu-chaining.md)) |
-| v1.0.0 | Anthropic-compatible messages and an MCP server. | — | — | — | — | — | — |
+| **v1.0.0** | Stable: support floor documented, OpenAI-compatible server passes the pi and opencode harnesses, complete docs, quality card from the pack builder. | Done | 143.06 (1,344 @ 2K) | 55.70 (62.3 @ 8K) | 63 ms | RTX 5080 16 GB, `--kv-cache nvfp4` (no engine change since v0.6.0; v0.6.0 medians) | [v0.6.0-26cbf7d](docs/benchmarks/v0.6.0-26cbf7d.md) |
 
 Speeds are the median of 5 timed runs (after 3 warmups) on the fixed prompt set, per [docs/TESTING.md](docs/TESTING.md) §5. TTFT is the mean across the 3 prompts. Rows are append-only. In the v0.3.0 benchmark, the §6 mid-chat and long-context results are **reduced size (approved by Peter 2026-12-21)**: mid-chat ran at 293 prompt tokens instead of ~2K and long-context at 620 instead of ~8K (commit 1f2dc99), because GDN/QSA attention still runs single-threaded on the CPU and the full-size prompts were impractically slow. The full ~2K / ~8K prompts returned in v0.5.0 once GDN/QSA attention moved to the GPU. The reduced-size v0.3.0/v0.4.0 mid-chat and long-context rows are not comparable to the full-size v0.5.0+ §6 results. The table numbers above (3 golden prompts) are unaffected.
 
-**Hardware note:** The dev box (`dev-machine`: RTX 5080 16 GB, i7-14700K, 62 GiB RAM) uses standard DDR4 host RAM. Load times (`cudaMallocHost` pinning and packing of ~8.7 GiB of experts) and RAM-tier throughput numbers in the table above are therefore likely pessimistic compared to dual-channel systems.
+**Hardware note:** All speeds above were measured on an RTX 5080 16 GB with an i7-14700K and 64 GB RAM. Load times and RAM-tier throughput depend on host memory bandwidth and will vary between systems.
 
 Later, and only if someone needs them: speculative decoding, a slim pack, the vision tower, multi-GPU.
 

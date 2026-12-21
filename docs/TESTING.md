@@ -14,9 +14,9 @@ cargo test --workspace --locked
 - Hermetic unit and integration tests must pass with zero skips on every commit and in CI.
 - Real-pack and full-model GPU tests are marked `#[ignore]` so the default workspace gate stays fast and safe in any terminal.
 
-## 2. Real-pack and GPU test rules (Linux dev machine)
+## 2. Real-pack and GPU test rules (GPU machine)
 
-The dev box (`dev-machine`: i7-14700K, 62 GiB RAM, 8 GiB swap, RTX 5080 16 GiB VRAM) uses standard DDR4 host RAM — load times (`cudaMallocHost` pinning/packing of ~8.7 GiB) and RAM-tier throughput numbers measured here are therefore likely pessimistic versus dual-channel systems. `systemd-oomd` is enabled on `app.slice` (graphical terminals die at >60% memory PSI for 10s).
+The reference test machine is an RTX 5080 16 GB with an i7-14700K and 64 GB RAM. Where `systemd-oomd` watches `app.slice` (common on systemd desktops), graphical terminals can be killed at >60% memory PSI for 10s; run heavy tests from a TTY or SSH session.
 
 1. **Free the GPU first.** Stop any other inference server that holds VRAM, and confirm nothing else is using the card:
    ```bash
@@ -40,7 +40,7 @@ The golden reference is a frozen capture from vLLM (`0.36.0rc1.dev461+gdd32042a1
 
 ```bash
 systemd-run --user --scope --slice=background.slice \
-  cargo xtask golden --kv-cache nvfp4
+  cargo run --release -p xtask -- golden --kv-cache nvfp4
 ```
 
 Optional flags: `--trace DIR`, `--model PATH`, `--tokenizer DIR`, `--kv-cache nvfp4|bf16`.
@@ -83,7 +83,7 @@ Speed history is append-only under `docs/benchmarks/vX.Y.Z-<commit>.md`.
 
 ```bash
 systemd-run --user --scope --slice=background.slice \
-  cargo xtask bench --label v0.2.0-<sha> --engine
+  cargo run --release -p xtask -- bench --label v0.2.0-<sha> --engine
 ```
 
 - **Fixed prompt set:** the 3 golden prompts (additions documented in the entry).
