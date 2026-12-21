@@ -699,6 +699,104 @@ mod cuda {
             eps: f32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_linear_int8_row_dev_async(
+            a_dev: *const f32,
+            weight_blob_dev: *const c_void,
+            scales_byte_offset: usize,
+            c_dev: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_linear_fp8_row_dev_async(
+            a_dev: *const f32,
+            weight_blob_dev: *const c_void,
+            scales_byte_offset: usize,
+            c_dev: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_hc_mix_fp8_row_dev(
+            hyper_in_dev: *const f32,
+            hc_norm_bf16_dev: *const c_void,
+            mix_down_blob_dev: *const c_void,
+            mix_down_scales_off: usize,
+            mix_up_blob_dev: *const c_void,
+            mix_up_scales_off: usize,
+            normed_dev: *mut f32,
+            gate_down_dev: *mut f32,
+            gate_up_dev: *mut f32,
+            mixed_out_dev: *mut f32,
+            t: i32,
+            hc_count: i32,
+            hidden: i32,
+            lowrank: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_hc_mix_fp8_row_offset_dev(
+            hyper_in_dev: *const f32,
+            hyper_in_elem_offset: usize,
+            hc_norm_bf16_dev: *const c_void,
+            mix_down_blob_dev: *const c_void,
+            mix_down_scales_off: usize,
+            mix_up_blob_dev: *const c_void,
+            mix_up_scales_off: usize,
+            normed_dev: *mut f32,
+            gate_down_dev: *mut f32,
+            gate_up_dev: *mut f32,
+            mixed_out_dev: *mut f32,
+            t: i32,
+            hc_count: i32,
+            hidden: i32,
+            lowrank: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_hc_combine_fp8_row_dev(
+            hyper_in_dev: *const f32,
+            normed_dev: *const f32,
+            block_out_dev: *const f32,
+            block_inject_blob_dev: *const c_void,
+            block_inject_scales_off: usize,
+            out_dev: *mut f32,
+            t: i32,
+            hc_count: i32,
+            hidden: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_shared_add_hc_combine_fp8_row_dev(
+            hyper_in_dev: *const f32,
+            normed_dev: *const f32,
+            block_out_dev: *const f32,
+            shared_down_dev: *const f32,
+            shared_gate_dev: *const f32,
+            block_inject_blob_dev: *const c_void,
+            block_inject_scales_off: usize,
+            out_dev: *mut f32,
+            t: i32,
+            hc_count: i32,
+            hidden: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_shared_expert_gate_up_silu_sgate_int8_row_dev(
+            x_dev: *const f32,
+            gate_blob_dev: *const c_void,
+            gate_scales_off: usize,
+            up_blob_dev: *const c_void,
+            up_scales_off: usize,
+            sgate_blob_dev: *const c_void,
+            sgate_scales_off: usize,
+            mid_out_dev: *mut f32,
+            sgate_out_dev: *mut f32,
+            t: i32,
+            inter: i32,
+            hidden: i32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_argmax_top5_row_dev(
             logits_dev: *const f32,
             logits_row_offset: usize,
@@ -2386,6 +2484,237 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_int8_row_dev_async(
+        a_dev: &DeviceBuf,
+        weight_blob_dev: &DeviceBuf,
+        scales_byte_offset: usize,
+        c_dev: &mut DeviceBuf,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_linear_int8_row_dev_async(
+                a_dev.as_ptr() as *const f32,
+                weight_blob_dev.as_ptr(),
+                scales_byte_offset,
+                c_dev.as_mut_ptr() as *mut f32,
+                m as i32,
+                n as i32,
+                k as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_row_dev_async(
+        a_dev: &DeviceBuf,
+        weight_blob_dev: &DeviceBuf,
+        scales_byte_offset: usize,
+        c_dev: &mut DeviceBuf,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_linear_fp8_row_dev_async(
+                a_dev.as_ptr() as *const f32,
+                weight_blob_dev.as_ptr(),
+                scales_byte_offset,
+                c_dev.as_mut_ptr() as *mut f32,
+                m as i32,
+                n as i32,
+                k as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_fp8_row_dev(
+        hyper_in_dev: &DeviceBuf,
+        hc_norm_bf16_dev: &DeviceBuf,
+        mix_down_blob_dev: &DeviceBuf,
+        mix_down_scales_off: usize,
+        mix_up_blob_dev: &DeviceBuf,
+        mix_up_scales_off: usize,
+        normed_dev: &mut DeviceBuf,
+        gate_down_dev: &mut DeviceBuf,
+        gate_up_dev: &mut DeviceBuf,
+        mixed_out_dev: &mut DeviceBuf,
+        t: usize,
+        hc_count: usize,
+        hidden: usize,
+        lowrank: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_hc_mix_fp8_row_dev(
+                hyper_in_dev.as_ptr() as *const f32,
+                hc_norm_bf16_dev.as_ptr(),
+                mix_down_blob_dev.as_ptr(),
+                mix_down_scales_off,
+                mix_up_blob_dev.as_ptr(),
+                mix_up_scales_off,
+                normed_dev.as_mut_ptr() as *mut f32,
+                gate_down_dev.as_mut_ptr() as *mut f32,
+                gate_up_dev.as_mut_ptr() as *mut f32,
+                mixed_out_dev.as_mut_ptr() as *mut f32,
+                t as i32,
+                hc_count as i32,
+                hidden as i32,
+                lowrank as i32,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_fp8_row_offset_dev(
+        hyper_in_dev: &DeviceBuf,
+        hyper_in_elem_offset: usize,
+        hc_norm_bf16_dev: &DeviceBuf,
+        mix_down_blob_dev: &DeviceBuf,
+        mix_down_scales_off: usize,
+        mix_up_blob_dev: &DeviceBuf,
+        mix_up_scales_off: usize,
+        normed_dev: &mut DeviceBuf,
+        gate_down_dev: &mut DeviceBuf,
+        gate_up_dev: &mut DeviceBuf,
+        mixed_out_dev: &mut DeviceBuf,
+        t: usize,
+        hc_count: usize,
+        hidden: usize,
+        lowrank: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_hc_mix_fp8_row_offset_dev(
+                hyper_in_dev.as_ptr() as *const f32,
+                hyper_in_elem_offset,
+                hc_norm_bf16_dev.as_ptr(),
+                mix_down_blob_dev.as_ptr(),
+                mix_down_scales_off,
+                mix_up_blob_dev.as_ptr(),
+                mix_up_scales_off,
+                normed_dev.as_mut_ptr() as *mut f32,
+                gate_down_dev.as_mut_ptr() as *mut f32,
+                gate_up_dev.as_mut_ptr() as *mut f32,
+                mixed_out_dev.as_mut_ptr() as *mut f32,
+                t as i32,
+                hc_count as i32,
+                hidden as i32,
+                lowrank as i32,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_fp8_row_dev(
+        hyper_in_dev: &DeviceBuf,
+        normed_dev: &DeviceBuf,
+        block_out_dev: &DeviceBuf,
+        block_inject_blob_dev: &DeviceBuf,
+        block_inject_scales_off: usize,
+        out_dev: &mut DeviceBuf,
+        t: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_hc_combine_fp8_row_dev(
+                hyper_in_dev.as_ptr() as *const f32,
+                normed_dev.as_ptr() as *const f32,
+                block_out_dev.as_ptr() as *const f32,
+                block_inject_blob_dev.as_ptr(),
+                block_inject_scales_off,
+                out_dev.as_mut_ptr() as *mut f32,
+                t as i32,
+                hc_count as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_add_hc_combine_fp8_row_dev(
+        hyper_in_dev: &DeviceBuf,
+        normed_dev: &DeviceBuf,
+        block_out_dev: &DeviceBuf,
+        shared_down_dev: &DeviceBuf,
+        shared_gate_dev: &DeviceBuf,
+        block_inject_blob_dev: &DeviceBuf,
+        block_inject_scales_off: usize,
+        out_dev: &mut DeviceBuf,
+        t: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_shared_add_hc_combine_fp8_row_dev(
+                hyper_in_dev.as_ptr() as *const f32,
+                normed_dev.as_ptr() as *const f32,
+                block_out_dev.as_ptr() as *const f32,
+                shared_down_dev.as_ptr() as *const f32,
+                shared_gate_dev.as_ptr() as *const f32,
+                block_inject_blob_dev.as_ptr(),
+                block_inject_scales_off,
+                out_dev.as_mut_ptr() as *mut f32,
+                t as i32,
+                hc_count as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_expert_gate_up_silu_sgate_int8_row_dev(
+        x_dev: &DeviceBuf,
+        gate_blob_dev: &DeviceBuf,
+        gate_scales_off: usize,
+        up_blob_dev: &DeviceBuf,
+        up_scales_off: usize,
+        sgate_blob_dev: &DeviceBuf,
+        sgate_scales_off: usize,
+        mid_out_dev: &mut DeviceBuf,
+        sgate_out_dev: &mut DeviceBuf,
+        t: usize,
+        inter: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_shared_expert_gate_up_silu_sgate_int8_row_dev(
+                x_dev.as_ptr() as *const f32,
+                gate_blob_dev.as_ptr(),
+                gate_scales_off,
+                up_blob_dev.as_ptr(),
+                up_scales_off,
+                sgate_blob_dev.as_ptr(),
+                sgate_scales_off,
+                mid_out_dev.as_mut_ptr() as *mut f32,
+                sgate_out_dev.as_mut_ptr() as *mut f32,
+                t as i32,
+                inter as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
+
     pub fn argmax_top5_row_dev(
         logits_dev: &DeviceBuf,
         logits_row_offset: usize,
@@ -2814,6 +3143,127 @@ mod cuda {
     ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_int8_row_dev_async(
+        _a: &DeviceBuf,
+        _w: &DeviceBuf,
+        _so: usize,
+        _c: &mut DeviceBuf,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_row_dev_async(
+        _a: &DeviceBuf,
+        _w: &DeviceBuf,
+        _so: usize,
+        _c: &mut DeviceBuf,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_fp8_row_dev(
+        _hi: &DeviceBuf,
+        _hn: &DeviceBuf,
+        _md: &DeviceBuf,
+        _mds: usize,
+        _mu: &DeviceBuf,
+        _mus: usize,
+        _n: &mut DeviceBuf,
+        _gd: &mut DeviceBuf,
+        _gu: &mut DeviceBuf,
+        _mo: &mut DeviceBuf,
+        _t: usize,
+        _hc: usize,
+        _h: usize,
+        _lr: usize,
+        _eps: f32,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_fp8_row_offset_dev(
+        _hi: &DeviceBuf,
+        _off: usize,
+        _hn: &DeviceBuf,
+        _md: &DeviceBuf,
+        _mds: usize,
+        _mu: &DeviceBuf,
+        _mus: usize,
+        _n: &mut DeviceBuf,
+        _gd: &mut DeviceBuf,
+        _gu: &mut DeviceBuf,
+        _mo: &mut DeviceBuf,
+        _t: usize,
+        _hc: usize,
+        _h: usize,
+        _lr: usize,
+        _eps: f32,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_fp8_row_dev(
+        _hi: &DeviceBuf,
+        _n: &DeviceBuf,
+        _bo: &DeviceBuf,
+        _bi: &DeviceBuf,
+        _bis: usize,
+        _o: &mut DeviceBuf,
+        _t: usize,
+        _hc: usize,
+        _h: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_add_hc_combine_fp8_row_dev(
+        _hi: &DeviceBuf,
+        _n: &DeviceBuf,
+        _bo: &DeviceBuf,
+        _sd: &DeviceBuf,
+        _sg: &DeviceBuf,
+        _bi: &DeviceBuf,
+        _bis: usize,
+        _o: &mut DeviceBuf,
+        _t: usize,
+        _hc: usize,
+        _h: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_expert_gate_up_silu_sgate_int8_row_dev(
+        _x: &DeviceBuf,
+        _g: &DeviceBuf,
+        _gs: usize,
+        _u: &DeviceBuf,
+        _us: usize,
+        _sg: &DeviceBuf,
+        _sgs: usize,
+        _mo: &mut DeviceBuf,
+        _so: &mut DeviceBuf,
+        _t: usize,
+        _inter: usize,
+        _h: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
     pub fn linear_bf16_w_dev_async(
         _a: &DeviceBuf,
         _b: &DeviceBuf,
@@ -3243,19 +3693,22 @@ pub use cuda::{
     event_record, gdn_conv1d_silu_dev, gdn_conv1d_silu_row_dev, gdn_conv1d_silu_step_dev,
     gdn_decode_split_step_dev, gdn_recurrence_gated_norm_dev, gdn_recurrence_gated_norm_row_dev,
     gemm_f32_host, gemma_rmsnorm_dev, gemma_rmsnorm_host, graph_launch, hc_add_broadcast_dev,
-    hc_combine_bf16_dev, hc_mix_bf16_dev, hc_mix_bf16_offset_dev, hello_inplace, linear_bf16_w_dev,
-    linear_bf16_w_dev_async, mem_get_info, memset_zero_async, moe_weighted_reduce_dev,
-    moe_weighted_reduce_meta_ptr, nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
+    hc_combine_bf16_dev, hc_combine_fp8_row_dev, hc_mix_bf16_dev, hc_mix_bf16_offset_dev,
+    hc_mix_fp8_row_dev, hc_mix_fp8_row_offset_dev, hello_inplace, linear_bf16_w_dev,
+    linear_bf16_w_dev_async, linear_fp8_row_dev_async, linear_int8_row_dev_async, mem_get_info,
+    memset_zero_async, moe_weighted_reduce_dev, moe_weighted_reduce_meta_ptr,
+    nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_meta_ptr,
     nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr,
     nvfp4_mma_tile_test_host, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,
     nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr,
     ple_dilated_conv_dev, ple_dilated_conv_row_dev, ple_dilated_conv_step_dev, ple_gate_dev,
     qsa_gqa_dev, qsa_gqa_row_dev, qsa_prep_and_kv_append_dev, qsa_prep_and_kv_append_row_dev,
-    router_topk_softmax_dev, shared_add_hc_combine_bf16_dev, shared_expert_add_dev,
-    shared_expert_gate_up_silu_sgate_dev, silu_mul_dev, silu_mul_host, stream_begin_capture,
-    stream_end_capture_instantiate, stream_sync, stream_wait_event, sync, upload_bytes, upload_f32,
-    w4a4_expert_host,
+    router_topk_softmax_dev, shared_add_hc_combine_bf16_dev, shared_add_hc_combine_fp8_row_dev,
+    shared_expert_add_dev, shared_expert_gate_up_silu_sgate_dev,
+    shared_expert_gate_up_silu_sgate_int8_row_dev, silu_mul_dev, silu_mul_host,
+    stream_begin_capture, stream_end_capture_instantiate, stream_sync, stream_wait_event, sync,
+    upload_bytes, upload_f32, w4a4_expert_host,
 };
 
 #[cfg(test)]

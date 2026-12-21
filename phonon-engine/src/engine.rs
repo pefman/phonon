@@ -8,8 +8,9 @@ use phonon_codecs::bf16_to_f32;
 use phonon_kernels::DeviceBuf;
 
 use crate::dense::{
-    ChainWorkspace, HcWorkspace, LinearWorkspace, bf16_slice_to_f32, hc_combine_cpu, hc_mix_cpu,
-    linear_bf16_cpu, linear_bf16_gpu_dev, sigmoid, silu_and_mul_cpu,
+    ChainWorkspace, DenseMat, HcWorkspace, LinearWorkspace, bf16_slice_to_f32, hc_combine_cpu,
+    hc_mix_cpu, linear_bf16_cpu, linear_bf16_gpu_dev, shared_expert_gate_up_silu_sgate_mat_dev,
+    sigmoid, silu_and_mul_cpu,
 };
 use crate::expert_pool::ExpertPool;
 use crate::gdn::{
@@ -148,10 +149,7 @@ pub struct Generation {
 }
 
 /// Cached dense weight: either resident BF16 in VRAM or raw mmap bytes (fallback).
-enum DenseMat {
-    Vram(DeviceBuf),
-    HostOnly,
-}
+// DenseMat is defined in crate::dense.
 
 enum ForwardOut {
     Logits(Vec<f32>),
@@ -364,12 +362,38 @@ impl Engine {
                     || is_hc
                     || is_hc_inject);
             if is_small_f32 {
-                f32_weights.insert(name.to_string(), bf16_slice_to_f32(bytes));
+                let decoded = match rec.codec {
+                    phonon_core::CODEC_INT8_ROW => {
+                        phonon_codecs::dequant_int8_row(bytes, rec.shape[0], rec.shape[1])
+                    }
+                    phonon_core::CODEC_FP8_E4M3_ROW => {
+                        phonon_codecs::dequant_fp8_row(bytes, rec.shape[0], rec.shape[1])
+                    }
+                    _ => bf16_slice_to_f32(bytes),
+                };
+                f32_weights.insert(name.to_string(), decoded);
             } else if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
                 let buf = phonon_kernels::upload_bytes(bytes)
                     .map_err(|e| EngineError::Cuda(format!("upload {name}: {e}")))?;
                 dense_vram_bytes += bytes.len();
-                vram_mats.insert(name.to_string(), DenseMat::Vram(buf));
+                let mat = match rec.codec {
+                    phonon_core::CODEC_INT8_ROW => DenseMat::VramInt8Row {
+                        buf,
+                        scales_off: phonon_codecs::int8_row_scales_offset(
+                            rec.shape[0],
+                            rec.shape[1],
+                        ),
+                    },
+                    phonon_core::CODEC_FP8_E4M3_ROW => DenseMat::VramFp8Row {
+                        buf,
+                        scales_off: phonon_codecs::fp8_row_scales_offset(
+                            rec.shape[0],
+                            rec.shape[1],
+                        ),
+                    },
+                    _ => DenseMat::Vram(buf),
+                };
+                vram_mats.insert(name.to_string(), mat);
             } else {
                 vram_mats.insert(name.to_string(), DenseMat::HostOnly);
             }
@@ -723,7 +747,9 @@ impl Engine {
                 mtp_runtime = Some(mtp_rt);
             }
         } else if opts.mtp && !weights.has_mtp() {
-            eprintln!("mtp: requested but pack has no mtp.* tensors; running with MTP off");
+            return Err(EngineError::Invalid(
+                "--mtp on is not supported for this pack: pack has no MTP weights (Format v2 omits MTP)".into(),
+            ));
         }
 
         // Construct placeholder engine first (with all-SSD temp pool only if --calibrate is enabled).
@@ -1057,8 +1083,38 @@ impl Engine {
             }
             return linear_bf16_gpu_dev(x, buf, m, n, k);
         }
-        let (_, bytes) = self.weights.tensor_bytes(name)?;
-        Ok(linear_bf16_cpu(x, bytes, m, n, k))
+        let (rec, bytes) = self.weights.tensor_bytes(name)?;
+        match rec.codec {
+            phonon_core::CODEC_INT8_ROW => {
+                let w = phonon_codecs::dequant_int8_row(bytes, n, k);
+                let mut out = vec![0.0f32; m * n];
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut acc = 0.0f32;
+                        for i in 0..k {
+                            acc += x[r * k + i] * w[c * k + i];
+                        }
+                        out[r * n + c] = acc;
+                    }
+                }
+                Ok(out)
+            }
+            phonon_core::CODEC_FP8_E4M3_ROW => {
+                let w = phonon_codecs::dequant_fp8_row(bytes, n, k);
+                let mut out = vec![0.0f32; m * n];
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut acc = 0.0f32;
+                        for i in 0..k {
+                            acc += x[r * k + i] * w[c * k + i];
+                        }
+                        out[r * n + c] = acc;
+                    }
+                }
+                Ok(out)
+            }
+            _ => Ok(linear_bf16_cpu(x, bytes, m, n, k)),
+        }
     }
 
     fn f32_w(&self, name: &str) -> &[f32] {
@@ -1232,9 +1288,13 @@ impl Engine {
         let ple_w = self.ple_weights_gpu.as_ref().expect("ple_weights_gpu");
         let vram_mats = &self.vram_mats;
 
-        let get_vram = |name: &str| -> EngineResult<&DeviceBuf> {
+        let get_mat = |name: &str| -> EngineResult<&DenseMat> {
             match vram_mats.get(name) {
-                Some(DenseMat::Vram(b)) => Ok(b),
+                Some(
+                    m @ (DenseMat::Vram(_)
+                    | DenseMat::VramInt8Row { .. }
+                    | DenseMat::VramFp8Row { .. }),
+                ) => Ok(m),
                 _ => Err(EngineError::Invalid(format!("missing VRAM mat {name}"))),
             }
         };
@@ -1320,26 +1380,22 @@ impl Engine {
                 )
                 .map_err(map_err)?;
 
-                phonon_kernels::linear_bf16_w_dev_async(
+                get_mat(&ple.key_proj)?.linear_dev_async(
                     &chain.ple_emb_dev,
-                    get_vram(&ple.key_proj)?,
                     &mut chain.ple_key_dev,
                     t,
                     hdim,
                     h,
                     &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(
+                )?;
+                get_mat(&ple.value_proj)?.linear_dev_async(
                     &chain.ple_emb_dev,
-                    get_vram(&ple.value_proj)?,
                     &mut chain.ple_val_dev,
                     t,
                     h,
                     h,
                     &chain.stream,
-                )
-                .map_err(map_err)?;
+                )?;
 
                 if hooks.is_enabled() {
                     let key_h = Self::download_dev_f32_for_hook(
@@ -1482,11 +1538,11 @@ impl Engine {
                     } else {
                         &chain.hidden_b_dev
                     };
-                    hc_ws.hc_mix_dev(
+                    hc_ws.hc_mix_mat_dev(
                         h_cur,
-                        get_vram(&layer.attn_hc.hc_norm)?,
-                        get_vram(&layer.attn_hc.input_mix_weight_down)?,
-                        get_vram(&layer.attn_hc.input_mix_weight_up)?,
+                        get_mat(&layer.attn_hc.hc_norm)?,
+                        get_mat(&layer.attn_hc.input_mix_weight_down)?,
+                        get_mat(&layer.attn_hc.input_mix_weight_up)?,
                         &mut chain.normed_dev,
                         &mut chain.block_in_dev,
                         t,
@@ -1499,46 +1555,38 @@ impl Engine {
                 match layer.kind {
                     LayerKind::Gdn => {
                         let g = layer.gdn.as_ref().unwrap();
-                        phonon_kernels::linear_bf16_w_dev_async(
+                        get_mat(&g.in_proj_qkv)?.linear_dev_async(
                             &chain.block_in_dev,
-                            get_vram(&g.in_proj_qkv)?,
                             &mut chain.attn_qkv_dev,
                             t,
                             8192,
                             h,
                             &chain.stream,
-                        )
-                        .map_err(map_err)?;
-                        phonon_kernels::linear_bf16_w_dev_async(
+                        )?;
+                        get_mat(&g.in_proj_a)?.linear_dev_async(
                             &chain.block_in_dev,
-                            get_vram(&g.in_proj_a)?,
                             &mut chain.attn_a_dev,
                             t,
                             32,
                             h,
                             &chain.stream,
-                        )
-                        .map_err(map_err)?;
-                        phonon_kernels::linear_bf16_w_dev_async(
+                        )?;
+                        get_mat(&g.in_proj_b)?.linear_dev_async(
                             &chain.block_in_dev,
-                            get_vram(&g.in_proj_b)?,
                             &mut chain.attn_b_dev,
                             t,
                             32,
                             h,
                             &chain.stream,
-                        )
-                        .map_err(map_err)?;
-                        phonon_kernels::linear_bf16_w_dev_async(
+                        )?;
+                        get_mat(&g.in_proj_z)?.linear_dev_async(
                             &chain.block_in_dev,
-                            get_vram(&g.in_proj_z)?,
                             &mut chain.attn_z_dev,
                             t,
                             4096,
                             h,
                             &chain.stream,
-                        )
-                        .map_err(map_err)?;
+                        )?;
                         if is_mtp_verify {
                             let (cs, ss) = self.mtp_gdn_snaps[li].as_mut().unwrap();
                             gdn_ws.forward_chunk_dev_snap_ext(
@@ -1567,49 +1615,41 @@ impl Engine {
                                 &chain.stream,
                             )?;
                         }
-                        phonon_kernels::linear_bf16_w_dev_async(
+                        get_mat(&g.out_proj)?.linear_dev_async(
                             &chain.attn_core_dev,
-                            get_vram(&g.out_proj)?,
                             &mut chain.block_out_dev,
                             t,
                             h,
                             4096,
                             &chain.stream,
-                        )
-                        .map_err(map_err)?;
+                        )?;
                     }
                     LayerKind::Qsa => {
                         let q = layer.qsa.as_ref().unwrap();
-                        phonon_kernels::linear_bf16_w_dev_async(
+                        get_mat(&q.q_proj)?.linear_dev_async(
                             &chain.block_in_dev,
-                            get_vram(&q.q_proj)?,
                             &mut chain.attn_qkv_dev,
                             t,
                             8192,
                             h,
                             &chain.stream,
-                        )
-                        .map_err(map_err)?;
-                        phonon_kernels::linear_bf16_w_dev_async(
+                        )?;
+                        get_mat(&q.k_proj)?.linear_dev_async(
                             &chain.block_in_dev,
-                            get_vram(&q.k_proj)?,
                             &mut chain.attn_a_dev,
                             t,
                             512,
                             h,
                             &chain.stream,
-                        )
-                        .map_err(map_err)?;
-                        phonon_kernels::linear_bf16_w_dev_async(
+                        )?;
+                        get_mat(&q.v_proj)?.linear_dev_async(
                             &chain.block_in_dev,
-                            get_vram(&q.v_proj)?,
                             &mut chain.attn_b_dev,
                             t,
                             512,
                             h,
                             &chain.stream,
-                        )
-                        .map_err(map_err)?;
+                        )?;
                         qsa_ws.forward_chunk_dev(
                             &qsa_cfg,
                             slot.kv_caches_gpu[li].as_mut().unwrap(),
@@ -1622,16 +1662,14 @@ impl Engine {
                             t,
                             &chain.stream,
                         )?;
-                        phonon_kernels::linear_bf16_w_dev_async(
+                        get_mat(&q.o_proj)?.linear_dev_async(
                             &chain.attn_core_dev,
-                            get_vram(&q.o_proj)?,
                             &mut chain.block_out_dev,
                             t,
                             h,
                             4096,
                             &chain.stream,
-                        )
-                        .map_err(map_err)?;
+                        )?;
                     }
                 }
 
@@ -1642,11 +1680,11 @@ impl Engine {
                     } else {
                         (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
                     };
-                    hc_ws.hc_combine_dev(
+                    hc_ws.hc_combine_mat_dev(
                         h_cur,
                         &chain.normed_dev,
                         &chain.block_out_dev,
-                        get_vram(layer.attn_hc.block_inject_weight.as_ref().unwrap())?,
+                        get_mat(layer.attn_hc.block_inject_weight.as_ref().unwrap())?,
                         h_nxt,
                         t,
                         &chain.stream,
@@ -1676,11 +1714,11 @@ impl Engine {
                     } else {
                         &chain.hidden_b_dev
                     };
-                    hc_ws.hc_mix_dev(
+                    hc_ws.hc_mix_mat_dev(
                         h_cur,
-                        get_vram(&layer.mlp_hc.hc_norm)?,
-                        get_vram(&layer.mlp_hc.input_mix_weight_down)?,
-                        get_vram(&layer.mlp_hc.input_mix_weight_up)?,
+                        get_mat(&layer.mlp_hc.hc_norm)?,
+                        get_mat(&layer.mlp_hc.input_mix_weight_down)?,
+                        get_mat(&layer.mlp_hc.input_mix_weight_up)?,
                         &mut chain.normed_dev,
                         &mut chain.block_in_dev,
                         t,
@@ -1690,16 +1728,14 @@ impl Engine {
                 }
 
                 // Router gate + GPU topk_softmax (16x smaller D2H: [t, 8] u32 + [t, 8] f32)
-                phonon_kernels::linear_bf16_w_dev_async(
+                get_mat(&layer.moe_dense.router_gate)?.linear_dev_async(
                     &chain.block_in_dev,
-                    get_vram(&layer.moe_dense.router_gate)?,
                     &mut chain.router_logits_dev,
                     t,
                     num_experts,
                     h,
                     &chain.stream,
-                )
-                .map_err(map_err)?;
+                )?;
 
                 if hooks.is_enabled() {
                     let rdump = Self::download_dev_f32_for_hook(
@@ -1775,50 +1811,43 @@ impl Engine {
                     phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
                 }
                 if t <= 16 && (h & 7) == 0 {
-                    phonon_kernels::shared_expert_gate_up_silu_sgate_dev(
+                    shared_expert_gate_up_silu_sgate_mat_dev(
                         &chain.block_in_dev,
-                        get_vram(&layer.moe_dense.shared_gate_proj)?,
-                        get_vram(&layer.moe_dense.shared_up_proj)?,
-                        get_vram(&layer.moe_dense.shared_expert_gate)?,
+                        get_mat(&layer.moe_dense.shared_gate_proj)?,
+                        get_mat(&layer.moe_dense.shared_up_proj)?,
+                        get_mat(&layer.moe_dense.shared_expert_gate)?,
                         &mut chain.shared_mid_dev,
                         &mut chain.shared_sgate_dev,
                         t,
                         sh_inter,
                         h,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    )?;
+                    get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
                         &chain.shared_mid_dev,
-                        get_vram(&layer.moe_dense.shared_down_proj)?,
                         &mut chain.shared_down_dev,
                         t,
                         h,
                         sh_inter,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
+                    )?;
                 } else {
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    get_mat(&layer.moe_dense.shared_gate_proj)?.linear_dev_async(
                         &chain.block_in_dev,
-                        get_vram(&layer.moe_dense.shared_gate_proj)?,
                         &mut chain.shared_gate_dev,
                         t,
                         sh_inter,
                         h,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    )?;
+                    get_mat(&layer.moe_dense.shared_up_proj)?.linear_dev_async(
                         &chain.block_in_dev,
-                        get_vram(&layer.moe_dense.shared_up_proj)?,
                         &mut chain.shared_up_dev,
                         t,
                         sh_inter,
                         h,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
+                    )?;
                     phonon_kernels::silu_mul_dev(
                         &chain.shared_gate_dev,
                         &chain.shared_up_dev,
@@ -1827,26 +1856,22 @@ impl Engine {
                         &chain.stream,
                     )
                     .map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
                         &chain.shared_mid_dev,
-                        get_vram(&layer.moe_dense.shared_down_proj)?,
                         &mut chain.shared_down_dev,
                         t,
                         h,
                         sh_inter,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    )?;
+                    get_mat(&layer.moe_dense.shared_expert_gate)?.linear_dev_async(
                         &chain.block_in_dev,
-                        get_vram(&layer.moe_dense.shared_expert_gate)?,
                         &mut chain.shared_sgate_dev,
                         t,
                         1,
                         h,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
+                    )?;
                 }
                 if use_graphs {
                     let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
@@ -1898,13 +1923,13 @@ impl Engine {
                     } else {
                         (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
                     };
-                    hc_ws.shared_add_hc_combine_dev(
+                    hc_ws.shared_add_hc_combine_mat_dev(
                         h_cur,
                         &chain.normed_dev,
                         &mut chain.block_out_dev,
                         &chain.shared_down_dev,
                         &chain.shared_sgate_dev,
-                        get_vram(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?,
+                        get_mat(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?,
                         h_nxt,
                         t,
                         &chain.stream,
@@ -1941,27 +1966,25 @@ impl Engine {
                 &chain.stream,
             )
             .map_err(map_err)?;
-            hc_ws.hc_mix_dev(
+            hc_ws.hc_mix_mat_dev(
                 h_cur,
-                get_vram(&self.reg.final_hc_mixer.hc_norm)?,
-                get_vram(&self.reg.final_hc_mixer.input_mix_weight_down)?,
-                get_vram(&self.reg.final_hc_mixer.input_mix_weight_up)?,
+                get_mat(&self.reg.final_hc_mixer.hc_norm)?,
+                get_mat(&self.reg.final_hc_mixer.input_mix_weight_down)?,
+                get_mat(&self.reg.final_hc_mixer.input_mix_weight_up)?,
                 &mut chain.normed_dev,
                 &mut chain.block_in_dev,
                 t,
                 eps,
                 &chain.stream,
             )?;
-            phonon_kernels::linear_bf16_w_dev_async(
+            get_mat(&self.reg.lm_head)?.linear_dev_async(
                 &chain.block_in_dev,
-                get_vram(&self.reg.lm_head)?,
                 &mut mtp.verify_logits_dev,
                 t,
                 vocab_size,
                 h,
                 &chain.stream,
-            )
-            .map_err(map_err)?;
+            )?;
 
             if fast_greedy {
                 for tok in 0..t {
@@ -2036,12 +2059,12 @@ impl Engine {
             } else {
                 &chain.hidden_b_dev
             };
-            hc_ws.hc_mix_offset_dev(
+            hc_ws.hc_mix_mat_offset_dev(
                 h_cur,
                 (t - 1) * hdim,
-                get_vram(&self.reg.final_hc_mixer.hc_norm)?,
-                get_vram(&self.reg.final_hc_mixer.input_mix_weight_down)?,
-                get_vram(&self.reg.final_hc_mixer.input_mix_weight_up)?,
+                get_mat(&self.reg.final_hc_mixer.hc_norm)?,
+                get_mat(&self.reg.final_hc_mixer.input_mix_weight_down)?,
+                get_mat(&self.reg.final_hc_mixer.input_mix_weight_up)?,
                 &mut chain.normed_dev,
                 &mut chain.block_in_dev,
                 1,
@@ -2051,16 +2074,14 @@ impl Engine {
         }
 
         // 4. LM head -> vocab logits [248320]
-        phonon_kernels::linear_bf16_w_dev_async(
+        get_mat(&self.reg.lm_head)?.linear_dev_async(
             &chain.block_in_dev,
-            get_vram(&self.reg.lm_head)?,
             &mut chain.logits_dev,
             1,
             vocab_size,
             h,
             &chain.stream,
-        )
-        .map_err(map_err)?;
+        )?;
 
         slot.pos_cursor += t;
 
@@ -3747,9 +3768,13 @@ impl Engine {
         let vocab_size = self.reg.dims.vocab_size;
         let qsa_cfg = QsaConfig::qwen4_default();
         let vram_mats = &self.vram_mats;
-        let get_vram = |name: &str| -> EngineResult<&DeviceBuf> {
+        let get_mat = |name: &str| -> EngineResult<&DenseMat> {
             match vram_mats.get(name) {
-                Some(DenseMat::Vram(b)) => Ok(b),
+                Some(
+                    m @ (DenseMat::Vram(_)
+                    | DenseMat::VramInt8Row { .. }
+                    | DenseMat::VramFp8Row { .. }),
+                ) => Ok(m),
                 _ => Err(EngineError::Invalid(format!("missing VRAM mat {name}"))),
             }
         };
@@ -3838,26 +3863,22 @@ impl Engine {
                 )
                 .map_err(map_err)?;
 
-                phonon_kernels::linear_bf16_w_dev_async(
+                get_mat(&ple.key_proj)?.linear_dev_async(
                     &chain.ple_emb_dev,
-                    get_vram(&ple.key_proj)?,
                     &mut chain.ple_key_dev,
                     t,
                     hdim,
                     h,
                     &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(
+                )?;
+                get_mat(&ple.value_proj)?.linear_dev_async(
                     &chain.ple_emb_dev,
-                    get_vram(&ple.value_proj)?,
                     &mut chain.ple_val_dev,
                     t,
                     h,
                     h,
                     &chain.stream,
-                )
-                .map_err(map_err)?;
+                )?;
 
                 let ple_w = self.ple_weights_gpu.as_ref().unwrap();
                 let (h_cur, h_nxt) = if cur_is_a {
@@ -3911,11 +3932,11 @@ impl Engine {
                 } else {
                     &chain.hidden_b_dev
                 };
-                hc_ws.hc_mix_dev(
+                hc_ws.hc_mix_mat_dev(
                     h_cur,
-                    get_vram(&layer.attn_hc.hc_norm)?,
-                    get_vram(&layer.attn_hc.input_mix_weight_down)?,
-                    get_vram(&layer.attn_hc.input_mix_weight_up)?,
+                    get_mat(&layer.attn_hc.hc_norm)?,
+                    get_mat(&layer.attn_hc.input_mix_weight_down)?,
+                    get_mat(&layer.attn_hc.input_mix_weight_up)?,
                     &mut chain.normed_dev,
                     &mut chain.block_in_dev,
                     t,
@@ -3928,46 +3949,38 @@ impl Engine {
             match layer.kind {
                 LayerKind::Gdn => {
                     let g = layer.gdn.as_ref().unwrap();
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    get_mat(&g.in_proj_qkv)?.linear_dev_async(
                         &chain.block_in_dev,
-                        get_vram(&g.in_proj_qkv)?,
                         &mut chain.attn_qkv_dev,
                         t,
                         8192,
                         h,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    )?;
+                    get_mat(&g.in_proj_a)?.linear_dev_async(
                         &chain.block_in_dev,
-                        get_vram(&g.in_proj_a)?,
                         &mut chain.attn_a_dev,
                         t,
                         32,
                         h,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    )?;
+                    get_mat(&g.in_proj_b)?.linear_dev_async(
                         &chain.block_in_dev,
-                        get_vram(&g.in_proj_b)?,
                         &mut chain.attn_b_dev,
                         t,
                         32,
                         h,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    )?;
+                    get_mat(&g.in_proj_z)?.linear_dev_async(
                         &chain.block_in_dev,
-                        get_vram(&g.in_proj_z)?,
                         &mut chain.attn_z_dev,
                         t,
                         4096,
                         h,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
+                    )?;
                     let gdn_w = self.gdn_weights_gpu[li].as_ref().unwrap();
                     for (row_idx, &(slot_id, _)) in items.iter().enumerate() {
                         gdn_ws.forward_step_row_dev(
@@ -3982,49 +3995,41 @@ impl Engine {
                             &chain.stream,
                         )?;
                     }
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    get_mat(&g.out_proj)?.linear_dev_async(
                         &chain.attn_core_dev,
-                        get_vram(&g.out_proj)?,
                         &mut chain.block_out_dev,
                         t,
                         h,
                         4096,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
+                    )?;
                 }
                 LayerKind::Qsa => {
                     let q = layer.qsa.as_ref().unwrap();
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    get_mat(&q.q_proj)?.linear_dev_async(
                         &chain.block_in_dev,
-                        get_vram(&q.q_proj)?,
                         &mut chain.attn_qkv_dev,
                         t,
                         8192,
                         h,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    )?;
+                    get_mat(&q.k_proj)?.linear_dev_async(
                         &chain.block_in_dev,
-                        get_vram(&q.k_proj)?,
                         &mut chain.attn_a_dev,
                         t,
                         512,
                         h,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    )?;
+                    get_mat(&q.v_proj)?.linear_dev_async(
                         &chain.block_in_dev,
-                        get_vram(&q.v_proj)?,
                         &mut chain.attn_b_dev,
                         t,
                         512,
                         h,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
+                    )?;
                     let qsa_w = self.qsa_weights_gpu[li].as_ref().unwrap();
                     for (row_idx, &(slot_id, _)) in items.iter().enumerate() {
                         let start_pos = self.slots[slot_id].pos_cursor;
@@ -4041,16 +4046,14 @@ impl Engine {
                             &chain.stream,
                         )?;
                     }
-                    phonon_kernels::linear_bf16_w_dev_async(
+                    get_mat(&q.o_proj)?.linear_dev_async(
                         &chain.attn_core_dev,
-                        get_vram(&q.o_proj)?,
                         &mut chain.block_out_dev,
                         t,
                         h,
                         4096,
                         &chain.stream,
-                    )
-                    .map_err(map_err)?;
+                    )?;
                 }
             }
 
@@ -4061,11 +4064,11 @@ impl Engine {
                 } else {
                     (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
                 };
-                hc_ws.hc_combine_dev(
+                hc_ws.hc_combine_mat_dev(
                     h_cur,
                     &chain.normed_dev,
                     &chain.block_out_dev,
-                    get_vram(layer.attn_hc.block_inject_weight.as_ref().unwrap())?,
+                    get_mat(layer.attn_hc.block_inject_weight.as_ref().unwrap())?,
                     h_nxt,
                     t,
                     &chain.stream,
@@ -4080,11 +4083,11 @@ impl Engine {
                 } else {
                     &chain.hidden_b_dev
                 };
-                hc_ws.hc_mix_dev(
+                hc_ws.hc_mix_mat_dev(
                     h_cur,
-                    get_vram(&layer.mlp_hc.hc_norm)?,
-                    get_vram(&layer.mlp_hc.input_mix_weight_down)?,
-                    get_vram(&layer.mlp_hc.input_mix_weight_up)?,
+                    get_mat(&layer.mlp_hc.hc_norm)?,
+                    get_mat(&layer.mlp_hc.input_mix_weight_down)?,
+                    get_mat(&layer.mlp_hc.input_mix_weight_up)?,
                     &mut chain.normed_dev,
                     &mut chain.block_in_dev,
                     t,
@@ -4094,16 +4097,14 @@ impl Engine {
             }
 
             // Router gate + GPU topk_softmax + single sync
-            phonon_kernels::linear_bf16_w_dev_async(
+            get_mat(&layer.moe_dense.router_gate)?.linear_dev_async(
                 &chain.block_in_dev,
-                get_vram(&layer.moe_dense.router_gate)?,
                 &mut chain.router_logits_dev,
                 t,
                 num_experts,
                 h,
                 &chain.stream,
-            )
-            .map_err(map_err)?;
+            )?;
             phonon_kernels::router_topk_softmax_dev(
                 &chain.router_logits_dev,
                 &mut chain.routed_ids_dev,
@@ -4148,50 +4149,43 @@ impl Engine {
 
             // Shared expert (batched B rows, overlaps with ExpertPool H2D)
             if t <= 16 && (h & 7) == 0 {
-                phonon_kernels::shared_expert_gate_up_silu_sgate_dev(
+                shared_expert_gate_up_silu_sgate_mat_dev(
                     &chain.block_in_dev,
-                    get_vram(&layer.moe_dense.shared_gate_proj)?,
-                    get_vram(&layer.moe_dense.shared_up_proj)?,
-                    get_vram(&layer.moe_dense.shared_expert_gate)?,
+                    get_mat(&layer.moe_dense.shared_gate_proj)?,
+                    get_mat(&layer.moe_dense.shared_up_proj)?,
+                    get_mat(&layer.moe_dense.shared_expert_gate)?,
                     &mut chain.shared_mid_dev,
                     &mut chain.shared_sgate_dev,
                     t,
                     sh_inter,
                     h,
                     &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(
+                )?;
+                get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
                     &chain.shared_mid_dev,
-                    get_vram(&layer.moe_dense.shared_down_proj)?,
                     &mut chain.shared_down_dev,
                     t,
                     h,
                     sh_inter,
                     &chain.stream,
-                )
-                .map_err(map_err)?;
+                )?;
             } else {
-                phonon_kernels::linear_bf16_w_dev_async(
+                get_mat(&layer.moe_dense.shared_gate_proj)?.linear_dev_async(
                     &chain.block_in_dev,
-                    get_vram(&layer.moe_dense.shared_gate_proj)?,
                     &mut chain.shared_gate_dev,
                     t,
                     sh_inter,
                     h,
                     &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(
+                )?;
+                get_mat(&layer.moe_dense.shared_up_proj)?.linear_dev_async(
                     &chain.block_in_dev,
-                    get_vram(&layer.moe_dense.shared_up_proj)?,
                     &mut chain.shared_up_dev,
                     t,
                     sh_inter,
                     h,
                     &chain.stream,
-                )
-                .map_err(map_err)?;
+                )?;
                 phonon_kernels::silu_mul_dev(
                     &chain.shared_gate_dev,
                     &chain.shared_up_dev,
@@ -4200,26 +4194,22 @@ impl Engine {
                     &chain.stream,
                 )
                 .map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(
+                get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
                     &chain.shared_mid_dev,
-                    get_vram(&layer.moe_dense.shared_down_proj)?,
                     &mut chain.shared_down_dev,
                     t,
                     h,
                     sh_inter,
                     &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(
+                )?;
+                get_mat(&layer.moe_dense.shared_expert_gate)?.linear_dev_async(
                     &chain.block_in_dev,
-                    get_vram(&layer.moe_dense.shared_expert_gate)?,
                     &mut chain.shared_sgate_dev,
                     t,
                     1,
                     h,
                     &chain.stream,
-                )
-                .map_err(map_err)?;
+                )?;
             }
 
             for &eid in routed_ids_slice {
@@ -4246,13 +4236,13 @@ impl Engine {
                 } else {
                     (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
                 };
-                hc_ws.shared_add_hc_combine_dev(
+                hc_ws.shared_add_hc_combine_mat_dev(
                     h_cur,
                     &chain.normed_dev,
                     &mut chain.block_out_dev,
                     &chain.shared_down_dev,
                     &chain.shared_sgate_dev,
-                    get_vram(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?,
+                    get_mat(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?,
                     h_nxt,
                     t,
                     &chain.stream,
@@ -4272,11 +4262,11 @@ impl Engine {
         } else {
             &chain.hidden_b_dev
         };
-        hc_ws.hc_mix_dev(
+        hc_ws.hc_mix_mat_dev(
             h_cur,
-            get_vram(&self.reg.final_hc_mixer.hc_norm)?,
-            get_vram(&self.reg.final_hc_mixer.input_mix_weight_down)?,
-            get_vram(&self.reg.final_hc_mixer.input_mix_weight_up)?,
+            get_mat(&self.reg.final_hc_mixer.hc_norm)?,
+            get_mat(&self.reg.final_hc_mixer.input_mix_weight_down)?,
+            get_mat(&self.reg.final_hc_mixer.input_mix_weight_up)?,
             &mut chain.normed_dev,
             &mut chain.block_in_dev,
             t,
@@ -4288,16 +4278,14 @@ impl Engine {
             .batch_logits_dev
             .as_mut()
             .ok_or_else(|| EngineError::Invalid("batch_logits_dev not allocated".into()))?;
-        phonon_kernels::linear_bf16_w_dev_async(
+        get_mat(&self.reg.lm_head)?.linear_dev_async(
             &chain.block_in_dev,
-            get_vram(&self.reg.lm_head)?,
             batch_logits,
             t,
             vocab_size,
             h,
             &chain.stream,
-        )
-        .map_err(map_err)?;
+        )?;
 
         if fast_greedy {
             let batch_ids = chain.batch_ids_dev.as_mut().unwrap();

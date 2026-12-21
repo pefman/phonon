@@ -939,3 +939,358 @@ impl ChainWorkspace {
         Ok(logits_bytes + ids_bytes + lps_bytes)
     }
 }
+
+/// A dense weight matrix resident in VRAM (BF16 for Format v1, or INT8_ROW /
+/// FP8_E4M3_ROW for Format v2) or HostOnly when GPU upload is disabled.
+pub enum DenseMat {
+    HostOnly,
+    Vram(phonon_kernels::DeviceBuf),
+    VramInt8Row {
+        buf: phonon_kernels::DeviceBuf,
+        scales_off: usize,
+    },
+    VramFp8Row {
+        buf: phonon_kernels::DeviceBuf,
+        scales_off: usize,
+    },
+}
+
+impl DenseMat {
+    /// Return the underlying BF16 DeviceBuf (for tensors that stay BF16 in both v1 and v2).
+    pub fn bf16_buf(&self) -> EngineResult<&phonon_kernels::DeviceBuf> {
+        match self {
+            DenseMat::Vram(b) => Ok(b),
+            _ => Err(EngineError::Invalid("expected BF16 VRAM matrix".into())),
+        }
+    }
+
+    /// Dispatch device-to-device linear projection c = a @ W^T on stream.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_dev_async(
+        &self,
+        a_dev: &phonon_kernels::DeviceBuf,
+        c_dev: &mut phonon_kernels::DeviceBuf,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        match self {
+            DenseMat::Vram(b) => {
+                phonon_kernels::linear_bf16_w_dev_async(a_dev, b, c_dev, m, n, k, stream)
+                    .map_err(map_err)
+            }
+            DenseMat::VramInt8Row { buf, scales_off } => phonon_kernels::linear_int8_row_dev_async(
+                a_dev,
+                buf,
+                *scales_off,
+                c_dev,
+                m,
+                n,
+                k,
+                stream,
+            )
+            .map_err(map_err),
+            DenseMat::VramFp8Row { buf, scales_off } => phonon_kernels::linear_fp8_row_dev_async(
+                a_dev,
+                buf,
+                *scales_off,
+                c_dev,
+                m,
+                n,
+                k,
+                stream,
+            )
+            .map_err(map_err),
+            DenseMat::HostOnly => Err(EngineError::Invalid(
+                "DenseMat::HostOnly cannot run linear_dev_async".into(),
+            )),
+        }
+    }
+}
+
+/// Dispatch fused shared_expert_gate_up_silu_sgate_dev for BF16 or INT8_ROW weights.
+#[allow(clippy::too_many_arguments)]
+pub fn shared_expert_gate_up_silu_sgate_mat_dev(
+    x_dev: &phonon_kernels::DeviceBuf,
+    gate: &DenseMat,
+    up: &DenseMat,
+    sgate: &DenseMat,
+    mid_out_dev: &mut phonon_kernels::DeviceBuf,
+    sgate_out_dev: &mut phonon_kernels::DeviceBuf,
+    t: usize,
+    inter: usize,
+    hidden: usize,
+    stream: &phonon_kernels::CudaStream,
+) -> EngineResult<()> {
+    let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+    match (gate, up, sgate) {
+        (DenseMat::Vram(g), DenseMat::Vram(u), DenseMat::Vram(s)) => {
+            phonon_kernels::shared_expert_gate_up_silu_sgate_dev(
+                x_dev,
+                g,
+                u,
+                s,
+                mid_out_dev,
+                sgate_out_dev,
+                t,
+                inter,
+                hidden,
+                stream,
+            )
+            .map_err(map_err)
+        }
+        (
+            DenseMat::VramInt8Row {
+                buf: g,
+                scales_off: gs,
+            },
+            DenseMat::VramInt8Row {
+                buf: u,
+                scales_off: us,
+            },
+            DenseMat::VramInt8Row {
+                buf: s,
+                scales_off: ss,
+            },
+        ) => phonon_kernels::shared_expert_gate_up_silu_sgate_int8_row_dev(
+            x_dev,
+            g,
+            *gs,
+            u,
+            *us,
+            s,
+            *ss,
+            mid_out_dev,
+            sgate_out_dev,
+            t,
+            inter,
+            hidden,
+            stream,
+        )
+        .map_err(map_err),
+        _ => Err(EngineError::Invalid(
+            "mismatched codecs for fused shared expert gate/up/sgate".into(),
+        )),
+    }
+}
+
+impl HcWorkspace {
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_mat_dev(
+        &mut self,
+        hyper_in_dev: &phonon_kernels::DeviceBuf,
+        hc_norm: &DenseMat,
+        mix_down: &DenseMat,
+        mix_up: &DenseMat,
+        normed_dev: &mut phonon_kernels::DeviceBuf,
+        mixed_out_dev: &mut phonon_kernels::DeviceBuf,
+        t: usize,
+        eps: f32,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let hn = hc_norm.bf16_buf()?;
+        match (mix_down, mix_up) {
+            (DenseMat::Vram(md), DenseMat::Vram(mu)) => self.hc_mix_dev(
+                hyper_in_dev,
+                hn,
+                md,
+                mu,
+                normed_dev,
+                mixed_out_dev,
+                t,
+                eps,
+                stream,
+            ),
+            (
+                DenseMat::VramFp8Row {
+                    buf: md,
+                    scales_off: mds,
+                },
+                DenseMat::VramFp8Row {
+                    buf: mu,
+                    scales_off: mus,
+                },
+            ) => phonon_kernels::hc_mix_fp8_row_dev(
+                hyper_in_dev,
+                hn,
+                md,
+                *mds,
+                mu,
+                *mus,
+                normed_dev,
+                &mut self.gate_down_dev,
+                &mut self.gate_up_dev,
+                mixed_out_dev,
+                t,
+                self.hc_count,
+                self.hidden,
+                self.lowrank,
+                eps,
+                stream,
+            )
+            .map_err(map_err),
+            _ => Err(EngineError::Invalid(
+                "unsupported HC mix codec combination".into(),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_mat_offset_dev(
+        &mut self,
+        hyper_in_dev: &phonon_kernels::DeviceBuf,
+        hyper_in_elem_offset: usize,
+        hc_norm: &DenseMat,
+        mix_down: &DenseMat,
+        mix_up: &DenseMat,
+        normed_dev: &mut phonon_kernels::DeviceBuf,
+        mixed_out_dev: &mut phonon_kernels::DeviceBuf,
+        t: usize,
+        eps: f32,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let hn = hc_norm.bf16_buf()?;
+        match (mix_down, mix_up) {
+            (DenseMat::Vram(md), DenseMat::Vram(mu)) => self.hc_mix_offset_dev(
+                hyper_in_dev,
+                hyper_in_elem_offset,
+                hn,
+                md,
+                mu,
+                normed_dev,
+                mixed_out_dev,
+                t,
+                eps,
+                stream,
+            ),
+            (
+                DenseMat::VramFp8Row {
+                    buf: md,
+                    scales_off: mds,
+                },
+                DenseMat::VramFp8Row {
+                    buf: mu,
+                    scales_off: mus,
+                },
+            ) => phonon_kernels::hc_mix_fp8_row_offset_dev(
+                hyper_in_dev,
+                hyper_in_elem_offset,
+                hn,
+                md,
+                *mds,
+                mu,
+                *mus,
+                normed_dev,
+                &mut self.gate_down_dev,
+                &mut self.gate_up_dev,
+                mixed_out_dev,
+                t,
+                self.hc_count,
+                self.hidden,
+                self.lowrank,
+                eps,
+                stream,
+            )
+            .map_err(map_err),
+            _ => Err(EngineError::Invalid(
+                "unsupported HC mix offset codec combination".into(),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_mat_dev(
+        &mut self,
+        hyper_in_dev: &phonon_kernels::DeviceBuf,
+        normed_dev: &phonon_kernels::DeviceBuf,
+        block_out_dev: &phonon_kernels::DeviceBuf,
+        block_inject: &DenseMat,
+        out_dev: &mut phonon_kernels::DeviceBuf,
+        t: usize,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        match block_inject {
+            DenseMat::Vram(bi) => self.hc_combine_dev(
+                hyper_in_dev,
+                normed_dev,
+                block_out_dev,
+                bi,
+                out_dev,
+                t,
+                stream,
+            ),
+            DenseMat::VramFp8Row {
+                buf: bi,
+                scales_off: bis,
+            } => phonon_kernels::hc_combine_fp8_row_dev(
+                hyper_in_dev,
+                normed_dev,
+                block_out_dev,
+                bi,
+                *bis,
+                out_dev,
+                t,
+                self.hc_count,
+                self.hidden,
+                stream,
+            )
+            .map_err(map_err),
+            _ => Err(EngineError::Invalid("unsupported HC combine codec".into())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_add_hc_combine_mat_dev(
+        &mut self,
+        hyper_in_dev: &phonon_kernels::DeviceBuf,
+        normed_dev: &phonon_kernels::DeviceBuf,
+        block_out_dev: &mut phonon_kernels::DeviceBuf,
+        shared_down_dev: &phonon_kernels::DeviceBuf,
+        shared_gate_dev: &phonon_kernels::DeviceBuf,
+        block_inject: &DenseMat,
+        out_dev: &mut phonon_kernels::DeviceBuf,
+        t: usize,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        match block_inject {
+            DenseMat::Vram(bi) => self.shared_add_hc_combine_dev(
+                hyper_in_dev,
+                normed_dev,
+                block_out_dev,
+                shared_down_dev,
+                shared_gate_dev,
+                bi,
+                out_dev,
+                t,
+                stream,
+            ),
+            DenseMat::VramFp8Row {
+                buf: bi,
+                scales_off: bis,
+            } => phonon_kernels::shared_add_hc_combine_fp8_row_dev(
+                hyper_in_dev,
+                normed_dev,
+                block_out_dev,
+                shared_down_dev,
+                shared_gate_dev,
+                bi,
+                *bis,
+                out_dev,
+                t,
+                self.hc_count,
+                self.hidden,
+                stream,
+            )
+            .map_err(map_err),
+            _ => Err(EngineError::Invalid(
+                "unsupported shared_add HC combine codec".into(),
+            )),
+        }
+    }
+}

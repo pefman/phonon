@@ -16,7 +16,7 @@
 //! - Dilated causal depthwise `conv1d` (`kernel = 4`, `dilation = 3`, `state_len = 9`) + `SiLU`,
 //!   added to `gated + hidden_states` -> `[T, 8192]` (hook `ple_ple`).
 
-use phonon_codecs::e4m3_to_f32;
+use phonon_codecs::{e4m3_to_f32, iq4_nl_dequant_row, iq4_nl_row_bytes};
 
 use crate::dense::{gemma_rmsnorm_cpu, sigmoid, silu};
 
@@ -152,6 +152,29 @@ pub fn lookup_ngram_embeddings<'a>(
         for i in 0..head_dim {
             dst[i] = e4m3_to_f32(src[i]) * weight_scale;
         }
+    }
+    out
+}
+
+/// Look up IQ4_NL n-gram embeddings across sharded tables and dequantize by weight_scale.
+pub fn lookup_ngram_embeddings_iq4_nl<'a>(
+    ids: &[u64],
+    num_heads: usize,
+    shard_rows: usize,
+    head_dim: usize,
+    weight_scale: f32,
+    read_shard: impl Fn(usize) -> &'a [u8],
+) -> Vec<f32> {
+    assert_eq!(ids.len() % num_heads, 0);
+    let row_bytes = iq4_nl_row_bytes(head_dim);
+    let mut out = vec![0.0f32; ids.len() * head_dim];
+    for (idx, &gid) in ids.iter().enumerate() {
+        let shard_idx = (gid as usize) / shard_rows;
+        let row_in_shard = (gid as usize) % shard_rows;
+        let shard = read_shard(shard_idx);
+        let src = &shard[row_in_shard * row_bytes..(row_in_shard + 1) * row_bytes];
+        let dst = &mut out[idx * head_dim..(idx + 1) * head_dim];
+        iq4_nl_dequant_row(src, dst, weight_scale);
     }
     out
 }
@@ -428,6 +451,7 @@ enum NgramStoreInner {
 
 pub struct NgramStore {
     inner: NgramStoreInner,
+    is_iq4_nl: bool,
 }
 
 impl NgramStore {
@@ -441,9 +465,15 @@ impl NgramStore {
         cache_mib: usize,
         advise_dontneed: bool,
     ) -> EngineResult<Self> {
+        let is_iq4_nl = shard_names
+            .first()
+            .and_then(|n| weights.pack().tensor(n).ok())
+            .map(|r| r.codec == phonon_core::CODEC_IQ4_NL)
+            .unwrap_or(false);
         match mode {
             NgramMode::Ram => Ok(Self {
                 inner: NgramStoreInner::Ram,
+                is_iq4_nl,
             }),
             NgramMode::Ssd => {
                 if weights.pack_file().is_none() {
@@ -459,14 +489,20 @@ impl NgramStore {
                 }
                 weights.advise_dontneed_ngram();
                 let cache_bytes = cache_mib.max(1) * MIB;
+                let row_bytes = if is_iq4_nl {
+                    iq4_nl_row_bytes(head_dim)
+                } else {
+                    head_dim
+                };
                 Ok(Self {
                     inner: NgramStoreInner::Ssd {
                         shard_pack_offsets,
                         shard_rows,
                         head_dim,
                         advise_dontneed,
-                        cache: Mutex::new(NgramRowLru::new(head_dim, cache_bytes)),
+                        cache: Mutex::new(NgramRowLru::new(row_bytes, cache_bytes)),
                     },
+                    is_iq4_nl,
                 })
             }
         }
@@ -488,6 +524,7 @@ impl NgramStore {
                 advise_dontneed,
                 cache: Mutex::new(NgramRowLru::new(head_dim, cache_bytes)),
             },
+            is_iq4_nl: false,
         }
     }
 
@@ -510,19 +547,33 @@ impl NgramStore {
         shard_names: &[String],
     ) -> EngineResult<Vec<f32>> {
         match &self.inner {
-            NgramStoreInner::Ram => Ok(lookup_ngram_embeddings(
-                ids,
-                num_heads,
-                shard_rows,
-                head_dim,
-                weight_scale,
-                |s| {
+            NgramStoreInner::Ram => {
+                let read = |s: usize| {
                     weights
                         .tensor_bytes(&shard_names[s])
                         .expect("ngram shard")
                         .1
-                },
-            )),
+                };
+                if self.is_iq4_nl {
+                    Ok(lookup_ngram_embeddings_iq4_nl(
+                        ids,
+                        num_heads,
+                        shard_rows,
+                        head_dim,
+                        weight_scale,
+                        read,
+                    ))
+                } else {
+                    Ok(lookup_ngram_embeddings(
+                        ids,
+                        num_heads,
+                        shard_rows,
+                        head_dim,
+                        weight_scale,
+                        read,
+                    ))
+                }
+            }
             NgramStoreInner::Ssd { .. } => {
                 let file = weights.pack_file().ok_or_else(|| {
                     EngineError::Invalid("missing pack File handle for SSD ngram lookup".into())
@@ -555,8 +606,13 @@ impl NgramStore {
         assert_eq!(ids.len() % num_heads, 0);
         let hdim = *head_dim;
         let srows = *shard_rows;
+        let row_bytes = if self.is_iq4_nl {
+            iq4_nl_row_bytes(hdim)
+        } else {
+            hdim
+        };
         let mut out = vec![0.0f32; ids.len() * hdim];
-        let mut row_buf = vec![0u8; hdim];
+        let mut row_buf = vec![0u8; row_bytes];
         let mut guard = cache.lock().unwrap();
         let fd = file.as_raw_fd();
 
@@ -564,7 +620,7 @@ impl NgramStore {
             if !guard.get_copy(gid, &mut row_buf) {
                 let shard_idx = (gid as usize) / srows;
                 let row_in_shard = (gid as usize) % srows;
-                let file_off = shard_pack_offsets[shard_idx] + (row_in_shard * hdim) as u64;
+                let file_off = shard_pack_offsets[shard_idx] + (row_in_shard * row_bytes) as u64;
                 file.read_exact_at(&mut row_buf, file_off)?;
                 if *advise_dontneed {
                     let page_off = (file_off & !4095) as libc::off_t;
@@ -575,8 +631,12 @@ impl NgramStore {
                 guard.insert(gid, &row_buf);
             }
             let dst = &mut out[idx * hdim..(idx + 1) * hdim];
-            for i in 0..hdim {
-                dst[i] = e4m3_to_f32(row_buf[i]) * weight_scale;
+            if self.is_iq4_nl {
+                iq4_nl_dequant_row(&row_buf, dst, weight_scale);
+            } else {
+                for i in 0..hdim {
+                    dst[i] = e4m3_to_f32(row_buf[i]) * weight_scale;
+                }
             }
         }
         Ok(out)
