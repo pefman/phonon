@@ -1,0 +1,620 @@
+//! Auto-sizing 3-tier memory placement planner (v0.4.0, PLAN.md §2 Q3).
+//!
+//! Priority order:
+//! 1. Dense weights + GPU workspaces + KV cache budget + VRAM safety reserve (default 1 GiB).
+//! 2. Remaining free VRAM -> hottest experts (zero-copy in grouped NVFP4 GEMM).
+//! 3. Page-locked host RAM (cudaMallocHost) -> remaining experts (zero per-token staging copy).
+//! 4. SSD (pread + optional POSIX_FADV_DONTNEED) -> overflow experts and n-gram table when RAM is tight.
+
+use std::cmp::Reverse;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::loader::KvMode;
+use crate::{EngineError, EngineResult};
+
+pub const MIB: usize = 1024 * 1024;
+pub const DEFAULT_VRAM_RESERVE_MIB: usize = 1024;
+pub const DEFAULT_NGRAM_CACHE_MIB: usize = 64;
+/// Exact packed size of one Qwen4-35B-A3B NVFP4 expert in ExpertSlotLayout(2048, 512).
+pub const DEFAULT_EXPERT_STRIDE_BYTES: usize = 1_769_472;
+
+/// Memory tier assigned to one (layer, expert) pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExpertTier {
+    Vram,
+    PinnedRam,
+    Ssd,
+}
+
+/// Active n-gram table storage mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NgramMode {
+    Ram,
+    Ssd,
+}
+
+impl NgramMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            NgramMode::Ram => "ram",
+            NgramMode::Ssd => "ssd",
+        }
+    }
+}
+
+/// CLI / env option for n-gram table storage mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NgramModeOpt {
+    #[default]
+    Auto,
+    Ram,
+    Ssd,
+}
+
+impl NgramModeOpt {
+    pub fn parse(s: &str) -> EngineResult<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "ram" => Ok(Self::Ram),
+            "ssd" => Ok(Self::Ssd),
+            other => Err(EngineError::Invalid(format!(
+                "invalid --ngram mode '{other}' (expected auto|ram|ssd)"
+            ))),
+        }
+    }
+}
+
+/// User-facing tiering options (CLI flags or PHONON_* environment variables).
+#[derive(Debug, Clone)]
+pub struct TierOpts {
+    pub vram_reserve_mib: usize,
+    pub max_vram_mib: Option<usize>,
+    pub ram_reserve_mib: Option<usize>,
+    pub max_ram_mib: Option<usize>,
+    pub vram_experts: Option<usize>,
+    pub ram_experts: Option<usize>,
+    pub ngram_mode: NgramModeOpt,
+    pub ngram_cache_mib: usize,
+    pub expert_profile: Option<PathBuf>,
+    pub dump_expert_profile: Option<PathBuf>,
+    pub calibrate: bool,
+}
+
+impl Default for TierOpts {
+    fn default() -> Self {
+        Self {
+            vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB,
+            max_vram_mib: None,
+            ram_reserve_mib: None,
+            max_ram_mib: None,
+            vram_experts: None,
+            ram_experts: None,
+            ngram_mode: NgramModeOpt::Auto,
+            ngram_cache_mib: DEFAULT_NGRAM_CACHE_MIB,
+            expert_profile: None,
+            dump_expert_profile: None,
+            calibrate: false,
+        }
+    }
+}
+
+impl TierOpts {
+    /// Load tiering defaults overlaid with PHONON_* environment variables.
+    pub fn from_env() -> EngineResult<Self> {
+        let mut opts = Self::default();
+        if let Ok(v) = std::env::var("PHONON_VRAM_RESERVE_MIB") {
+            if !v.is_empty() {
+                opts.vram_reserve_mib = parse_usize_env("PHONON_VRAM_RESERVE_MIB", &v)?;
+            }
+        }
+        if let Ok(v) = std::env::var("PHONON_MAX_VRAM_MIB") {
+            if !v.is_empty() {
+                opts.max_vram_mib = Some(parse_usize_env("PHONON_MAX_VRAM_MIB", &v)?);
+            }
+        }
+        if let Ok(v) = std::env::var("PHONON_RAM_RESERVE_MIB") {
+            if !v.is_empty() {
+                opts.ram_reserve_mib = Some(parse_usize_env("PHONON_RAM_RESERVE_MIB", &v)?);
+            }
+        }
+        if let Ok(v) = std::env::var("PHONON_MAX_RAM_MIB") {
+            if !v.is_empty() {
+                opts.max_ram_mib = Some(parse_usize_env("PHONON_MAX_RAM_MIB", &v)?);
+            }
+        }
+        if let Ok(v) = std::env::var("PHONON_VRAM_EXPERTS") {
+            if !v.is_empty() {
+                opts.vram_experts = Some(parse_usize_env("PHONON_VRAM_EXPERTS", &v)?);
+            }
+        }
+        if let Ok(v) = std::env::var("PHONON_RAM_EXPERTS") {
+            if !v.is_empty() {
+                opts.ram_experts = Some(parse_usize_env("PHONON_RAM_EXPERTS", &v)?);
+            }
+        }
+        if let Ok(v) = std::env::var("PHONON_NGRAM_MODE") {
+            if !v.is_empty() {
+                opts.ngram_mode = NgramModeOpt::parse(&v)?;
+            }
+        }
+        if let Ok(v) = std::env::var("PHONON_NGRAM_CACHE_MIB") {
+            if !v.is_empty() {
+                opts.ngram_cache_mib = parse_usize_env("PHONON_NGRAM_CACHE_MIB", &v)?;
+            }
+        }
+        if let Ok(v) = std::env::var("PHONON_EXPERT_PROFILE") {
+            if !v.is_empty() {
+                opts.expert_profile = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("PHONON_CALIBRATE") {
+            if !v.is_empty() {
+                opts.calibrate = matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                );
+            }
+        }
+        Ok(opts)
+    }
+}
+
+fn parse_usize_env(name: &str, val: &str) -> EngineResult<usize> {
+    val.trim().parse::<usize>().map_err(|e| {
+        EngineError::Invalid(format!("invalid {name}='{val}': {e}"))
+    })
+}
+
+/// Snapshot of system GPU + host memory capacities used as pure input to plan_tiers.
+#[derive(Debug, Clone, Copy)]
+pub struct SystemMemoryProbe {
+    /// Post-dense free VRAM in bytes (from cudaMemGetInfo).
+    pub vram_free_bytes: usize,
+    /// CUDA-visible total VRAM in bytes (from cudaMemGetInfo).
+    pub vram_total_bytes: usize,
+    /// Phonon's own baseline VRAM usage in bytes (dense weights + workspaces + CUDA ctx).
+    pub phonon_vram_used_bytes: usize,
+    /// Host MemAvailable in bytes (from /proc/meminfo).
+    pub ram_available_bytes: usize,
+    /// Host MemTotal in bytes (from /proc/meminfo).
+    pub ram_total_bytes: usize,
+    /// Soft RLIMIT_MEMLOCK in bytes, or None if RLIM_INFINITY.
+    pub memlock_limit_bytes: Option<usize>,
+}
+
+impl SystemMemoryProbe {
+    /// Probe Linux /proc/meminfo and RLIMIT_MEMLOCK, paired with caller-supplied CUDA VRAM stats.
+    pub fn probe_linux(
+        vram_free_bytes: usize,
+        vram_total_bytes: usize,
+        phonon_vram_used_bytes: usize,
+    ) -> Self {
+        let (ram_total_bytes, ram_available_bytes) = read_proc_meminfo()
+            .unwrap_or((16 * 1024 * MIB, 12 * 1024 * MIB));
+        let memlock_limit_bytes = read_rlimit_memlock();
+        Self {
+            vram_free_bytes,
+            vram_total_bytes,
+            phonon_vram_used_bytes,
+            ram_available_bytes,
+            ram_total_bytes,
+            memlock_limit_bytes,
+        }
+    }
+}
+
+/// Parse MemTotal and MemAvailable (in bytes) from Linux /proc/meminfo.
+pub fn read_proc_meminfo() -> std::io::Result<(usize, usize)> {
+    let text = std::fs::read_to_string("/proc/meminfo")?;
+    let mut total_kb = 0usize;
+    let mut avail_kb = 0usize;
+    let mut free_kb = 0usize;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = parse_meminfo_kb(rest);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = parse_meminfo_kb(rest);
+        } else if let Some(rest) = line.strip_prefix("MemFree:") {
+            free_kb = parse_meminfo_kb(rest);
+        }
+    }
+    let avail = if avail_kb > 0 { avail_kb } else { free_kb };
+    Ok((total_kb.saturating_mul(1024), avail.saturating_mul(1024)))
+}
+
+fn parse_meminfo_kb(rest: &str) -> usize {
+    rest.split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+/// Read current process soft RLIMIT_MEMLOCK. Returns None when unlimited.
+pub fn read_rlimit_memlock() -> Option<usize> {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) };
+    if rc != 0 || rl.rlim_cur == libc::RLIM_INFINITY {
+        None
+    } else {
+        Some(rl.rlim_cur as usize)
+    }
+}
+
+/// Compute KV cache VRAM budget in bytes for Qwen4-35B-A3B (10 QSA layers, 2 KV heads, d=256).
+pub fn kv_vram_budget_bytes(num_qsa_layers: usize, num_kv_heads: usize, head_dim: usize, max_seq_len: usize, kv_mode: KvMode) -> usize {
+    let per_tok_per_layer = match kv_mode {
+        // K + V: codes (head_dim/2 bytes) + scales (head_dim/16 bytes) + 4-byte tensor scale
+        KvMode::Nvfp4 => {
+            let codes = num_kv_heads * (head_dim / 2);
+            let scales = num_kv_heads * (head_dim / 16);
+            2 * (codes + scales + 32)
+        }
+        // K + V in BF16 (2 bytes/elem)
+        KvMode::Bf16 => 2 * num_kv_heads * head_dim * 2,
+    };
+    num_qsa_layers
+        .saturating_mul(per_tok_per_layer)
+        .saturating_mul(max_seq_len)
+}
+
+/// Model memory dimensions fed into plan_tiers.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelMemDims {
+    pub num_layers: usize,
+    pub experts_per_layer: usize,
+    pub expert_stride_bytes: usize,
+    pub kv_vram_budget_bytes: usize,
+    pub host_baseline_bytes: usize,
+    pub ngram_section_bytes: usize,
+}
+
+impl ModelMemDims {
+    pub fn total_experts(&self) -> usize {
+        self.num_layers * self.experts_per_layer
+    }
+}
+
+/// Static JSON expert routing frequency profile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExpertProfile {
+    pub layers: usize,
+    pub experts_per_layer: usize,
+    pub counts: Vec<Vec<u64>>,
+}
+
+impl ExpertProfile {
+    pub fn new(layers: usize, experts_per_layer: usize) -> Self {
+        Self {
+            layers,
+            experts_per_layer,
+            counts: vec![vec![0u64; experts_per_layer]; layers],
+        }
+    }
+
+    pub fn record(&mut self, layer: usize, expert: usize, delta: u64) {
+        if let Some(row) = self.counts.get_mut(layer) {
+            if let Some(slot) = row.get_mut(expert) {
+                *slot = slot.saturating_add(delta);
+            }
+        }
+    }
+
+    pub fn count(&self, layer: usize, expert: usize) -> u64 {
+        self.counts
+            .get(layer)
+            .and_then(|r| r.get(expert))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn total_count(&self) -> u64 {
+        self.counts
+            .iter()
+            .flat_map(|r| r.iter())
+            .copied()
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub fn load(path: &Path) -> EngineResult<Self> {
+        let data = std::fs::read_to_string(path)?;
+        let prof: Self = serde_json::from_str(&data)?;
+        if prof.counts.len() != prof.layers
+            || prof.counts.iter().any(|r| r.len() != prof.experts_per_layer)
+        {
+            return Err(EngineError::Invalid(format!(
+                "expert profile '{}' has mismatched dimensions ({}x{})",
+                path.display(),
+                prof.layers,
+                prof.experts_per_layer
+            )));
+        }
+        Ok(prof)
+    }
+
+    pub fn save(&self, path: &Path) -> EngineResult<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+}
+
+/// Complete placement plan produced by plan_tiers.
+#[derive(Debug, Clone)]
+pub struct TierPlan {
+    pub num_layers: usize,
+    pub experts_per_layer: usize,
+    pub expert_stride_bytes: usize,
+    pub assignments: Vec<Vec<ExpertTier>>,
+    /// Ordered list of (layer, expert) assigned to VRAM (hottest first).
+    pub vram_order: Vec<(usize, usize)>,
+    /// Ordered list of (layer, expert) assigned to PinnedRam (hottest first).
+    pub ram_order: Vec<(usize, usize)>,
+    /// Ordered list of (layer, expert) assigned to Ssd.
+    pub ssd_order: Vec<(usize, usize)>,
+    pub n_vram_experts: usize,
+    pub n_ram_experts: usize,
+    pub n_ssd_experts: usize,
+    pub vram_reserve_bytes: usize,
+    pub kv_vram_budget_bytes: usize,
+    pub ngram_mode: NgramMode,
+    pub ngram_cache_mib: usize,
+    pub ram_capped: bool,
+    pub warnings: Vec<String>,
+}
+
+impl TierPlan {
+    pub fn total_experts(&self) -> usize {
+        self.num_layers * self.experts_per_layer
+    }
+
+    pub fn tier_of(&self, layer: usize, expert: usize) -> ExpertTier {
+        self.assignments
+            .get(layer)
+            .and_then(|r| r.get(expert))
+            .copied()
+            .unwrap_or(ExpertTier::Ssd)
+    }
+
+    pub fn vram_expert_bytes(&self) -> usize {
+        self.n_vram_experts * self.expert_stride_bytes
+    }
+
+    pub fn ram_expert_bytes(&self) -> usize {
+        self.n_ram_experts * self.expert_stride_bytes
+    }
+
+    pub fn summary_line(&self) -> String {
+        let total = self.total_experts();
+        let vram_gib = self.vram_expert_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+        let res_gib = self.vram_reserve_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let ram_gib = self.ram_expert_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+        format!(
+            "tiering: VRAM {}/{total} ({vram_gib:.2} GiB, reserve {res_gib:.2} GiB) | RAM {}/{total} ({ram_gib:.2} GiB pinned) | SSD {}/{total} | ngram={}",
+            self.n_vram_experts,
+            self.n_ram_experts,
+            self.n_ssd_experts,
+            self.ngram_mode.as_str()
+        )
+    }
+}
+
+/// Pre-dense VRAM sanity check before allocating dense BF16 weights on GPU.
+pub fn check_pre_dense_vram(
+    pre_dense_free_bytes: usize,
+    dense_and_workspace_bytes: usize,
+    kv_budget_bytes: usize,
+    opts: &TierOpts,
+) -> EngineResult<()> {
+    let reserve = opts.vram_reserve_mib.saturating_mul(MIB);
+    let required = dense_and_workspace_bytes
+        .saturating_add(kv_budget_bytes)
+        .saturating_add(reserve);
+    if pre_dense_free_bytes < required {
+        return Err(EngineError::InsufficientVram(format!(
+            "insufficient VRAM before dense upload: free {:.2} GiB < required {:.2} GiB (dense+ws {:.2} GiB + KV {:.2} MiB + reserve {:.2} GiB); lower --vram-reserve-mib or free GPU memory",
+            pre_dense_free_bytes as f64 / (1024.0 * MIB as f64),
+            required as f64 / (1024.0 * MIB as f64),
+            dense_and_workspace_bytes as f64 / (1024.0 * MIB as f64),
+            kv_budget_bytes as f64 / (MIB as f64),
+            reserve as f64 / (1024.0 * MIB as f64),
+        )));
+    }
+    Ok(())
+}
+
+/// Pure, deterministic 3-tier placement planner.
+pub fn plan_tiers(
+    probe: &SystemMemoryProbe,
+    dims: &ModelMemDims,
+    opts: &TierOpts,
+    profile: Option<&ExpertProfile>,
+) -> EngineResult<TierPlan> {
+    let total_experts = dims.total_experts();
+    let vram_reserve_bytes = opts.vram_reserve_mib.saturating_mul(MIB);
+    let mut warnings = Vec::new();
+
+    // 1. Compute effective post-dense free VRAM.
+    let non_phonon_vram = probe
+        .vram_total_bytes
+        .saturating_sub(probe.vram_free_bytes)
+        .saturating_sub(probe.phonon_vram_used_bytes);
+
+    let effective_free_vram = if let Some(cap_mib) = opts.max_vram_mib {
+        let cap_bytes = cap_mib.saturating_mul(MIB);
+        let floor_needed = probe
+            .phonon_vram_used_bytes
+            .saturating_add(dims.kv_vram_budget_bytes)
+            .saturating_add(vram_reserve_bytes);
+        if cap_bytes < floor_needed {
+            return Err(EngineError::InsufficientVram(format!(
+                "VRAM cap {cap_mib} MiB is smaller than dense+workspaces+KV+reserve ({} MiB)",
+                floor_needed / MIB
+            )));
+        }
+        let cap_free = cap_bytes
+            .saturating_sub(probe.phonon_vram_used_bytes)
+            .saturating_sub(non_phonon_vram);
+        probe.vram_free_bytes.min(cap_free)
+    } else {
+        probe.vram_free_bytes
+    };
+
+    let min_vram_after_dense = dims
+        .kv_vram_budget_bytes
+        .saturating_add(vram_reserve_bytes);
+    if effective_free_vram < min_vram_after_dense {
+        return Err(EngineError::InsufficientVram(format!(
+            "insufficient VRAM after dense weights: effective free {} MiB < KV+reserve {} MiB (try lowering --vram-reserve-mib)",
+            effective_free_vram / MIB,
+            min_vram_after_dense / MIB,
+        )));
+    }
+
+    let vram_for_experts = effective_free_vram.saturating_sub(min_vram_after_dense);
+    let auto_vram_experts = if dims.expert_stride_bytes > 0 {
+        (vram_for_experts / dims.expert_stride_bytes).min(total_experts)
+    } else {
+        0
+    };
+    let n_vram_experts = opts
+        .vram_experts
+        .map(|n| n.min(total_experts))
+        .unwrap_or(auto_vram_experts);
+
+    // 2. Compute pinned host RAM budget.
+    let ram_capped = opts.max_ram_mib.is_some();
+    let effective_ram_total = opts
+        .max_ram_mib
+        .map(|m| m.saturating_mul(MIB).min(probe.ram_total_bytes))
+        .unwrap_or(probe.ram_total_bytes);
+    let ram_reserve_bytes = opts
+        .ram_reserve_mib
+        .map(|m| m.saturating_mul(MIB))
+        .unwrap_or_else(|| (4096 * MIB).min(effective_ram_total / 4));
+
+    let avail_ram_after_baseline = if let Some(cap_mib) = opts.max_ram_mib {
+        let cap_bytes = cap_mib.saturating_mul(MIB);
+        probe
+            .ram_available_bytes
+            .min(cap_bytes.saturating_sub(dims.host_baseline_bytes))
+    } else {
+        probe
+            .ram_available_bytes
+            .saturating_sub(dims.host_baseline_bytes)
+    };
+
+    let ram_after_reserve = avail_ram_after_baseline.saturating_sub(ram_reserve_bytes);
+    // On tight host RAM (<= 24 GiB), cap pinned slabs at ~53.1% (17/32) of total RAM
+    // so the kernel keeps comfortable page-cache / OS headroom (e.g. 8,704 MiB on 16 GiB).
+    let mut ram_for_experts = if effective_ram_total <= 24 * 1024 * MIB {
+        ram_after_reserve.min(effective_ram_total.saturating_mul(17) / 32)
+    } else {
+        ram_after_reserve
+    };
+
+    // Clamp pinned RAM to RLIMIT_MEMLOCK (leaving 64 MiB headroom for CUDA runtime).
+    if let Some(limit) = probe.memlock_limit_bytes {
+        let usable_limit = limit.saturating_sub(64 * MIB);
+        if ram_for_experts > usable_limit {
+            warnings.push(format!(
+                "RLIMIT_MEMLOCK ({} MiB) clamps pinned RAM experts from {} MiB to {} MiB; raise 'ulimit -l unlimited' for full RAM tiering",
+                limit / MIB,
+                ram_for_experts / MIB,
+                usable_limit / MIB
+            ));
+            ram_for_experts = usable_limit;
+        }
+    }
+
+    let remaining_after_vram = total_experts.saturating_sub(n_vram_experts);
+    let auto_ram_experts = if dims.expert_stride_bytes > 0 {
+        (ram_for_experts / dims.expert_stride_bytes).min(remaining_after_vram)
+    } else {
+        0
+    };
+    let n_ram_experts = opts
+        .ram_experts
+        .map(|n| n.min(remaining_after_vram))
+        .unwrap_or(auto_ram_experts);
+    let n_ssd_experts = remaining_after_vram.saturating_sub(n_ram_experts);
+
+    // 3. Decide n-gram mode.
+    let rem_ram_after_experts = ram_after_reserve.saturating_sub(n_ram_experts * dims.expert_stride_bytes);
+    let ngram_mode = match opts.ngram_mode {
+        NgramModeOpt::Ram => NgramMode::Ram,
+        NgramModeOpt::Ssd => NgramMode::Ssd,
+        NgramModeOpt::Auto => {
+            if rem_ram_after_experts >= dims.ngram_section_bytes {
+                NgramMode::Ram
+            } else {
+                NgramMode::Ssd
+            }
+        }
+    };
+
+    // 4. Rank (layer, expert) pairs.
+    let mut ranked: Vec<(usize, usize)> = Vec::with_capacity(total_experts);
+    if let Some(prof) = profile {
+        for l in 0..dims.num_layers {
+            for e in 0..dims.experts_per_layer {
+                ranked.push((l, e));
+            }
+        }
+        ranked.sort_by_key(|&(l, e)| (Reverse(prof.count(l, e)), l, e));
+    } else {
+        // Layer-balanced uniform: interleave across all layers so every layer gets equal VRAM %.
+        for e in 0..dims.experts_per_layer {
+            for l in 0..dims.num_layers {
+                ranked.push((l, e));
+            }
+        }
+    }
+
+    let mut assignments = vec![vec![ExpertTier::Ssd; dims.experts_per_layer]; dims.num_layers];
+    let mut vram_order = Vec::with_capacity(n_vram_experts);
+    let mut ram_order = Vec::with_capacity(n_ram_experts);
+    let mut ssd_order = Vec::with_capacity(n_ssd_experts);
+
+    for (idx, &(l, e)) in ranked.iter().enumerate() {
+        let tier = if idx < n_vram_experts {
+            vram_order.push((l, e));
+            ExpertTier::Vram
+        } else if idx < n_vram_experts + n_ram_experts {
+            ram_order.push((l, e));
+            ExpertTier::PinnedRam
+        } else {
+            ssd_order.push((l, e));
+            ExpertTier::Ssd
+        };
+        assignments[l][e] = tier;
+    }
+
+    Ok(TierPlan {
+        num_layers: dims.num_layers,
+        experts_per_layer: dims.experts_per_layer,
+        expert_stride_bytes: dims.expert_stride_bytes,
+        assignments,
+        vram_order,
+        ram_order,
+        ssd_order,
+        n_vram_experts,
+        n_ram_experts,
+        n_ssd_experts,
+        vram_reserve_bytes,
+        kv_vram_budget_bytes: dims.kv_vram_budget_bytes,
+        ngram_mode,
+        ngram_cache_mib: opts.ngram_cache_mib,
+        ram_capped: ram_capped || effective_ram_total <= 24 * 1024 * MIB,
+        warnings,
+    })
+}

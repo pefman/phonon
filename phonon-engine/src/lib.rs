@@ -12,6 +12,7 @@ pub mod moe;
 pub mod moe_gpu;
 pub mod ple;
 pub mod qsa;
+pub mod tiering;
 pub mod tokenizer;
 
 use std::fmt;
@@ -24,6 +25,7 @@ pub enum EngineError {
     Json(serde_json::Error),
     Tokenizer(String),
     Cuda(String),
+    InsufficientVram(String),
     Invalid(String),
 }
 
@@ -35,6 +37,7 @@ impl fmt::Display for EngineError {
             EngineError::Json(e) => write!(f, "JSON error: {e}"),
             EngineError::Tokenizer(s) => write!(f, "tokenizer error: {s}"),
             EngineError::Cuda(s) => write!(f, "CUDA error: {s}"),
+            EngineError::InsufficientVram(s) => write!(f, "insufficient VRAM: {s}"),
             EngineError::Invalid(s) => write!(f, "invalid engine state: {s}"),
         }
     }

@@ -1,0 +1,151 @@
+use phonon_engine::loader::KvMode;
+use phonon_engine::tiering::{
+    kv_vram_budget_bytes, plan_tiers, ExpertProfile, ExpertTier, ModelMemDims, NgramMode,
+    NgramModeOpt, SystemMemoryProbe, TierOpts, DEFAULT_EXPERT_STRIDE_BYTES, MIB,
+};
+use phonon_engine::EngineError;
+
+fn qwen4_dims() -> ModelMemDims {
+    ModelMemDims {
+        num_layers: 40,
+        experts_per_layer: 256,
+        expert_stride_bytes: DEFAULT_EXPERT_STRIDE_BYTES,
+        kv_vram_budget_bytes: kv_vram_budget_bytes(10, 2, 256, 8192, KvMode::Nvfp4),
+        host_baseline_bytes: 1350 * MIB,
+        ngram_section_bytes: 20_480_458_752,
+    }
+}
+
+fn rtx5080_probe() -> SystemMemoryProbe {
+    SystemMemoryProbe {
+        vram_free_bytes: 9901 * MIB,
+        vram_total_bytes: 15857 * MIB,
+        phonon_vram_used_bytes: (4586 + 260) * MIB,
+        ram_available_bytes: 53 * 1024 * MIB,
+        ram_total_bytes: 62_500 * MIB,
+        memlock_limit_bytes: None,
+    }
+}
+
+#[test]
+fn plan_rtx5080_auto_splits_vram_and_pinned_ram() {
+    let plan = plan_tiers(&rtx5080_probe(), &qwen4_dims(), &TierOpts::default(), None)
+        .expect("5080 plan");
+    assert_eq!(plan.total_experts(), 10240);
+    // ~5230 experts in VRAM (~51%), remainder in PinnedRam, 0 SSD
+    assert!(
+        (5150..=5300).contains(&plan.n_vram_experts),
+        "unexpected n_vram_experts={}",
+        plan.n_vram_experts
+    );
+    assert_eq!(plan.n_vram_experts + plan.n_ram_experts, 10240);
+    assert_eq!(plan.n_ssd_experts, 0);
+    assert_eq!(plan.ngram_mode, NgramMode::Ram);
+
+    // Layer-balanced uniform: every layer differs by at most 1 VRAM expert.
+    let per_layer_vram: Vec<usize> = (0..40)
+        .map(|l| {
+            (0..256)
+                .filter(|&e| plan.tier_of(l, e) == ExpertTier::Vram)
+                .count()
+        })
+        .collect();
+    let min_l = *per_layer_vram.iter().min().unwrap();
+    let max_l = *per_layer_vram.iter().max().unwrap();
+    assert!(max_l - min_l <= 1, "unbalanced layers: min={min_l} max={max_l}");
+}
+
+#[test]
+fn plan_12gb_16gb_floor_exercises_all_three_tiers_and_ssd_ngram() {
+    let mut opts = TierOpts::default();
+    opts.max_vram_mib = Some(12288);
+    opts.max_ram_mib = Some(16384);
+    let plan = plan_tiers(&rtx5080_probe(), &qwen4_dims(), &opts, None).expect("12/16 floor plan");
+    assert!(
+        (3000..=3600).contains(&plan.n_vram_experts),
+        "unexpected floor VRAM experts: {}",
+        plan.n_vram_experts
+    );
+    assert!(
+        (5000..=5300).contains(&plan.n_ram_experts),
+        "unexpected floor RAM experts: {}",
+        plan.n_ram_experts
+    );
+    assert!(plan.n_ssd_experts > 1000, "expected SSD overflow, got {}", plan.n_ssd_experts);
+    assert_eq!(
+        plan.n_vram_experts + plan.n_ram_experts + plan.n_ssd_experts,
+        10240
+    );
+    assert_eq!(plan.ngram_mode, NgramMode::Ssd);
+    assert!(plan.ram_capped);
+}
+
+#[test]
+fn plan_8gb_card_refuses_gracefully() {
+    let probe = SystemMemoryProbe {
+        vram_free_bytes: 200 * MIB,
+        vram_total_bytes: 8192 * MIB,
+        phonon_vram_used_bytes: (4586 + 260) * MIB,
+        ram_available_bytes: 24 * 1024 * MIB,
+        ram_total_bytes: 32 * 1024 * MIB,
+        memlock_limit_bytes: None,
+    };
+    let err = plan_tiers(&probe, &qwen4_dims(), &TierOpts::default(), None).unwrap_err();
+    assert!(
+        matches!(err, EngineError::InsufficientVram(_)),
+        "expected InsufficientVram, got {err:?}"
+    );
+}
+
+#[test]
+fn plan_tight_rlimit_memlock_clamps_ram_and_spills_to_ssd() {
+    let mut probe = rtx5080_probe();
+    probe.memlock_limit_bytes = Some(128 * MIB); // leaves 64 MiB usable -> ~37 experts
+    let plan = plan_tiers(&probe, &qwen4_dims(), &TierOpts::default(), None).expect("tight memlock");
+    assert!(plan.n_ram_experts <= 40, "expected <=40 pinned experts, got {}", plan.n_ram_experts);
+    assert!(plan.n_ssd_experts > 4000);
+    assert!(!plan.warnings.is_empty(), "expected RLIMIT_MEMLOCK warning");
+}
+
+#[test]
+fn plan_explicit_overrides_respected() {
+    let mut opts = TierOpts::default();
+    opts.vram_experts = Some(0);
+    opts.ram_experts = Some(100);
+    opts.ngram_mode = NgramModeOpt::Ssd;
+    opts.vram_reserve_mib = 2048;
+    let plan = plan_tiers(&rtx5080_probe(), &qwen4_dims(), &opts, None).expect("overrides");
+    assert_eq!(plan.n_vram_experts, 0);
+    assert_eq!(plan.n_ram_experts, 100);
+    assert_eq!(plan.n_ssd_experts, 10140);
+    assert_eq!(plan.ngram_mode, NgramMode::Ssd);
+    assert_eq!(plan.vram_reserve_bytes, 2048 * MIB);
+}
+
+#[test]
+fn expert_profile_roundtrip_and_hotness_ranking() {
+    let mut prof = ExpertProfile::new(40, 256);
+    prof.record(7, 42, 500);
+    prof.record(0, 13, 300);
+    prof.record(39, 255, 100);
+    prof.record(1, 5, 100); // tie with (39, 255) -> (1, 5) wins deterministically
+
+    let tmp = std::env::temp_dir().join("phonon_test_expert_profile.json");
+    prof.save(&tmp).expect("save profile");
+    let loaded = ExpertProfile::load(&tmp).expect("load profile");
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(prof, loaded);
+    assert_eq!(loaded.total_count(), 1000);
+
+    let mut opts = TierOpts::default();
+    opts.vram_experts = Some(3);
+    opts.ram_experts = Some(1);
+    let plan = plan_tiers(&rtx5080_probe(), &qwen4_dims(), &opts, Some(&loaded)).expect("profile plan");
+    assert_eq!(plan.vram_order, vec![(7, 42), (0, 13), (1, 5)]);
+    assert_eq!(plan.ram_order, vec![(39, 255)]);
+    assert_eq!(plan.tier_of(7, 42), ExpertTier::Vram);
+    assert_eq!(plan.tier_of(0, 13), ExpertTier::Vram);
+    assert_eq!(plan.tier_of(1, 5), ExpertTier::Vram);
+    assert_eq!(plan.tier_of(39, 255), ExpertTier::PinnedRam);
+    assert_eq!(plan.tier_of(0, 0), ExpertTier::Ssd);
+}
