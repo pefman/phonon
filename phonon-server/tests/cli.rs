@@ -31,9 +31,19 @@ fn server_cli_requires_model() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("not found"), "stderr: {err}");
 
-    // --help -> exit 0.
+    // Removed --max-seq-len flag -> exit non-zero + unknown argument.
+    let out = Command::new(bin())
+        .args(["--model", "/nonexistent/model.phonon", "--max-seq-len", "8192"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--max-seq-len"), "stderr: {err}");
+
+    // --help -> exit 0 and documents --model and --context.
     let out = Command::new(bin()).arg("--help").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("--model"));
+    assert!(stdout.contains("--context"));
 }

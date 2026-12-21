@@ -31,7 +31,7 @@ cargo build --release
 # Run one-shot generation, interactive REPL, or OpenAI-compatible server (--model is required)
 ./target/release/phonon --model models/packs/qwen4-35b-a3b-nvfp4.phonon run "Explain what a phonon is."
 ./target/release/phonon --model models/packs/qwen4-35b-a3b-nvfp4.phonon --max-tokens 256
-./target/release/phonon-server --model models/packs/qwen4-35b-a3b-nvfp4.phonon --port 8080
+./target/release/phonon-server --model models/packs/qwen4-35b-a3b-nvfp4.phonon --port 8080 --context 8192  # 131072 for 128K
 ```
 
 The v1 checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (Apache 2.0). Weights are not in this repository. A full conversion of that checkpoint finished in 89 s and wrote a 42.83 GiB pack (`docs/benchmarks/v0.1.0-ca0c9b1.md`). Two runs were byte-identical.

@@ -22,7 +22,7 @@ Options:\n\
   --tokenizer DIR      Path to tokenizer directory (default: models/source/nvfp4-official/tokenizer-compat)\n\
   --model-id NAME      Model ID reported by /v1/models (default: qwen4-35b-a3b-nvfp4)\n\
   --kv nvfp4|bf16      KV cache mode (default: nvfp4)\n\
-  --max-seq-len N      Max sequence / KV length (default: 8192; 131072 for 128K)\n\
+  --context TOKENS     Context / KV cache length in tokens (default: 8192; 131072 for 128K)\n\
   -h, --help           Show this help";
 
 #[tokio::main]
@@ -34,7 +34,7 @@ async fn main() -> ExitCode {
     let mut tokenizer = PathBuf::from(DEFAULT_TOKENIZER);
     let mut model_id = "qwen4-35b-a3b-nvfp4".to_string();
     let mut kv_mode = KvMode::Nvfp4;
-    let mut max_seq_len = 8192usize;
+    let mut context = 8192usize;
 
     let mut i = 0;
     while i < args.len() {
@@ -104,11 +104,11 @@ async fn main() -> ExitCode {
                 };
                 i += 2;
             }
-            "--max-seq-len" => {
-                match args.get(i + 1).and_then(|s| s.parse().ok()) {
-                    Some(n) => max_seq_len = n,
+            "--context" => {
+                match args.get(i + 1).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0) {
+                    Some(n) => context = n,
                     None => {
-                        eprintln!("phonon-server: --max-seq-len requires a valid integer\n\n{USAGE}");
+                        eprintln!("phonon-server: --context requires a positive integer\n\n{USAGE}");
                         return ExitCode::FAILURE;
                     }
                 }
@@ -150,13 +150,13 @@ async fn main() -> ExitCode {
         }
     };
 
-    eprintln!("phonon-server: loading {} (kv={:?}, max_seq_len={})...", model.display(), kv_mode, max_seq_len);
+    eprintln!("phonon-server: loading {} (kv={:?}, context={})...", model.display(), kv_mode, context);
     let engine = match Engine::load(
         &model,
         Some(&tokenizer),
         EngineOpts {
             kv_mode,
-            max_seq_len,
+            max_seq_len: context,
             tier,
             ..Default::default()
         },

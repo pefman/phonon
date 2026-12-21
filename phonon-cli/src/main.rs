@@ -89,13 +89,13 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                 }
                 i += 2;
             }
-            "--max-seq-len" => {
-                let val = args.get(i + 1).ok_or("--max-seq-len requires an integer")?;
+            "--context" => {
+                let val = args.get(i + 1).ok_or("--context requires a token count")?;
                 max_seq_len = val
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid --max-seq-len value: {val}"))?;
+                    .map_err(|_| format!("invalid --context value: {val}"))?;
                 if max_seq_len == 0 {
-                    return Err("--max-seq-len must be >= 1".into());
+                    return Err("--context must be >= 1".into());
                 }
                 i += 2;
             }
@@ -225,6 +225,7 @@ Flags:
   --model <PATH>                 Phonon model file (.phonon; legacy .pp1 accepted) [required]
   --tokenizer <DIR>              Tokenizer dir (default: {DEFAULT_TOKENIZER})
   --max-tokens <N>               Maximum generated tokens per turn (default: 64)
+  --context <TOKENS>             Context / KV cache length in tokens (default: 8192; 131072 for 128K)
   --kv <nvfp4|bf16>              QSA KV-cache representation (default: nvfp4)
   --vram-reserve-mib <N>         Free VRAM headroom kept untouched (default: 1024; env PHONON_VRAM_RESERVE_MIB)
   --max-vram-mib <N>             Cap total VRAM budget (env PHONON_MAX_VRAM_MIB)
@@ -417,6 +418,7 @@ mod tests {
                 "--model", "/tmp/a.phonon",
                 "--tokenizer", "/tmp/tok",
                 "--max-tokens", "16",
+                "--context", "131072",
                 "--kv", "bf16",
                 "--vram-reserve-mib", "1536",
                 "--max-vram-mib", "12288",
@@ -438,6 +440,7 @@ mod tests {
         assert_eq!(b.model, PathBuf::from("/tmp/a.phonon"));
         assert_eq!(b.tokenizer, PathBuf::from("/tmp/tok"));
         assert_eq!(b.max_tokens, 16);
+        assert_eq!(b.max_seq_len, 131072);
         assert_eq!(b.kv_mode, KvMode::Bf16);
         assert_eq!(b.tier.vram_reserve_mib, 1536);
         assert_eq!(b.tier.max_vram_mib, Some(12288));
@@ -455,6 +458,8 @@ mod tests {
         assert!(parse_args_with_base_tier(&s(&["--kv", "int4"]), TierOpts::default()).is_err());
         assert!(parse_args_with_base_tier(&s(&["--ngram", "tape"]), TierOpts::default()).is_err());
         assert!(parse_args_with_base_tier(&s(&["--max-tokens", "0"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--context", "0"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--model", "/tmp/a.phonon", "--max-seq-len", "8192"]), TierOpts::default()).is_err());
         assert!(parse_args_with_base_tier(&s(&["run"]), TierOpts::default()).is_err());
     }
 }

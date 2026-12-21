@@ -89,7 +89,7 @@ async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         model: state.model_id,
-        max_seq_len: state.max_seq_len,
+        context: state.max_seq_len,
     })
 }
 

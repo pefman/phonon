@@ -105,7 +105,7 @@ pub struct ModelsResponse {
 pub struct HealthResponse {
     pub status: &'static str,
     pub model: String,
-    pub max_seq_len: usize,
+    pub context: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
