@@ -100,3 +100,67 @@ fn gdn_state_persists_across_calls() {
     assert_eq!(st_seq.ssm_state, st_step.ssm_state);
     assert_eq!(st_seq.conv_state, st_step.conv_state);
 }
+
+#[test]
+fn gdn_gpu_matches_cpu_oracle() {
+    if !phonon_kernels::has_cuda() {
+        return;
+    }
+    use phonon_engine::gdn::{GdnGpuWorkspace, GdnStateGpu, GdnWeightsGpu};
+
+    let cfg = GdnConfig::qwen4_default();
+    let qkv_dim = cfg.qkv_dim();
+    let v_dim = cfg.value_dim();
+
+    let conv_w: Vec<f32> = (0..qkv_dim * cfg.conv_kernel)
+        .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.03)
+        .collect();
+    let a_log: Vec<f32> = (0..cfg.num_v_heads).map(|i| -1.0 - (i as f32) * 0.05).collect();
+    let dt_bias: Vec<f32> = (0..cfg.num_v_heads).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+    let norm_w: Vec<f32> = (0..cfg.head_v_dim).map(|i| 0.8 + (i % 11) as f32 * 0.04).collect();
+    let w = GdnWeights {
+        conv1d_weight: &conv_w,
+        a_log: &a_log,
+        dt_bias: &dt_bias,
+        norm_weight: &norm_w,
+    };
+
+    let mut cpu_state = GdnState::new(cfg);
+    let mut ws = GdnGpuWorkspace::new(cfg, 64).expect("GdnGpuWorkspace");
+    let mut gpu_state = GdnStateGpu::new(cfg, &ws.stream).expect("GdnStateGpu");
+    let w_gpu = GdnWeightsGpu::upload(&w).expect("GdnWeightsGpu");
+
+    // Step 1: prefill chunk T = 16, Step 2: decode T = 1, Step 3: decode T = 1
+    for (step, t) in [16usize, 1, 1].into_iter().enumerate() {
+        let qkv: Vec<f32> = (0..t * qkv_dim)
+            .map(|i| (((i * 13 + step * 7 + 5) % 41) as f32 - 20.0) * 0.05)
+            .collect();
+        let a: Vec<f32> = (0..t * cfg.num_v_heads)
+            .map(|i| (((i * 5 + step) % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let b: Vec<f32> = (0..t * cfg.num_v_heads)
+            .map(|i| (((i * 7 + step) % 17) as f32 - 8.0) * 0.1)
+            .collect();
+        let z: Vec<f32> = (0..t * v_dim)
+            .map(|i| (((i * 11 + step * 3) % 23) as f32 - 11.0) * 0.08)
+            .collect();
+
+        let cpu_out = gdn_core_seq(&mut cpu_state, &qkv, &a, &b, &z, t, &w);
+        let gpu_out = ws
+            .forward_seq(&mut gpu_state, &w_gpu, &qkv, &a, &b, &z, t)
+            .expect("gpu gdn");
+
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        let mut max_abs = 0.0f32;
+        for (&c, &g) in cpu_out.iter().zip(gpu_out.iter()) {
+            let d = (c - g).abs();
+            if d > max_abs { max_abs = d; }
+            num += (d as f64) * (d as f64);
+            den += (c as f64) * (c as f64);
+        }
+        let rel_l2 = (num / den.max(1e-30)).sqrt();
+        eprintln!("gdn_gpu step {step} (T={t}): rel_l2={rel_l2:.3e}, max_abs={max_abs:.3e}");
+        assert!(rel_l2 < 1e-4, "GDN GPU mismatch step {step}: rel_l2={rel_l2}");
+    }
+}

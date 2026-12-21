@@ -259,3 +259,175 @@ pub fn gdn_core_seq(
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// GPU GDN state & workspace (v0.5.0)
+// ---------------------------------------------------------------------------
+
+use phonon_kernels::{
+    alloc_bytes, alloc_pinned_bytes, copy_d2h_async, copy_h2d_async, create_stream,
+    gdn_conv1d_silu_dev, gdn_recurrence_gated_norm_dev, memset_zero_async, stream_sync,
+    upload_f32, CudaStream, DeviceBuf, PinnedBuf,
+};
+
+use crate::{EngineError, EngineResult};
+
+/// Resident GPU recurrent state for one GDN layer (~2.09 MiB VRAM; 30 layers = 62.8 MiB).
+pub struct GdnStateGpu {
+    pub cfg: GdnConfig,
+    pub conv_state: DeviceBuf,
+    pub ssm_state: DeviceBuf,
+}
+
+impl GdnStateGpu {
+    pub fn new(cfg: GdnConfig, stream: &CudaStream) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let hist = cfg.conv_kernel.saturating_sub(1);
+        let mut conv_state = alloc_bytes(cfg.qkv_dim() * hist * 4).map_err(map_err)?;
+        let mut ssm_state =
+            alloc_bytes(cfg.num_v_heads * cfg.head_k_dim * cfg.head_v_dim * 4).map_err(map_err)?;
+        let c_len = conv_state.len_bytes();
+        let s_len = ssm_state.len_bytes();
+        memset_zero_async(&mut conv_state, 0, c_len, stream).map_err(map_err)?;
+        memset_zero_async(&mut ssm_state, 0, s_len, stream).map_err(map_err)?;
+        Ok(Self {
+            cfg,
+            conv_state,
+            ssm_state,
+        })
+    }
+
+    pub fn reset(&mut self, stream: &CudaStream) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let c_len = self.conv_state.len_bytes();
+        let s_len = self.ssm_state.len_bytes();
+        memset_zero_async(&mut self.conv_state, 0, c_len, stream).map_err(map_err)?;
+        memset_zero_async(&mut self.ssm_state, 0, s_len, stream).map_err(map_err)?;
+        Ok(())
+    }
+}
+
+/// Resident GPU non-projection weights for one GDN layer (~128 KiB VRAM).
+pub struct GdnWeightsGpu {
+    pub conv1d_weight: DeviceBuf,
+    pub a_log: DeviceBuf,
+    pub dt_bias: DeviceBuf,
+    pub norm_weight: DeviceBuf,
+}
+
+impl GdnWeightsGpu {
+    pub fn upload(w: &GdnWeights<'_>) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        Ok(Self {
+            conv1d_weight: upload_f32(w.conv1d_weight).map_err(map_err)?,
+            a_log: upload_f32(w.a_log).map_err(map_err)?,
+            dt_bias: upload_f32(w.dt_bias).map_err(map_err)?,
+            norm_weight: upload_f32(w.norm_weight).map_err(map_err)?,
+        })
+    }
+}
+
+/// Persistent GPU scratch workspace shared across all 30 GDN layers.
+pub struct GdnGpuWorkspace {
+    pub max_chunk_tokens: usize,
+    pub stream: CudaStream,
+    qkv_in_dev: DeviceBuf,
+    qkv_act_dev: DeviceBuf,
+    a_dev: DeviceBuf,
+    b_dev: DeviceBuf,
+    z_dev: DeviceBuf,
+    out_dev: DeviceBuf,
+    pinned_out: PinnedBuf,
+}
+
+impl GdnGpuWorkspace {
+    pub fn new(cfg: GdnConfig, max_chunk_tokens: usize) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let stream = create_stream().map_err(map_err)?;
+        let qkv_bytes = max_chunk_tokens * cfg.qkv_dim() * 4;
+        let v_bytes = max_chunk_tokens * cfg.value_dim() * 4;
+        let ab_bytes = max_chunk_tokens * cfg.num_v_heads * 4;
+        Ok(Self {
+            max_chunk_tokens,
+            stream,
+            qkv_in_dev: alloc_bytes(qkv_bytes).map_err(map_err)?,
+            qkv_act_dev: alloc_bytes(qkv_bytes).map_err(map_err)?,
+            a_dev: alloc_bytes(ab_bytes).map_err(map_err)?,
+            b_dev: alloc_bytes(ab_bytes).map_err(map_err)?,
+            z_dev: alloc_bytes(v_bytes).map_err(map_err)?,
+            out_dev: alloc_bytes(v_bytes).map_err(map_err)?,
+            pinned_out: alloc_pinned_bytes(v_bytes).map_err(map_err)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_seq(
+        &mut self,
+        state: &mut GdnStateGpu,
+        w: &GdnWeightsGpu,
+        qkv: &[f32],
+        a: &[f32],
+        b: &[f32],
+        z: &[f32],
+        t: usize,
+    ) -> EngineResult<Vec<f32>> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let cfg = state.cfg;
+        assert!(t <= self.max_chunk_tokens, "GDN chunk {t} > max {}", self.max_chunk_tokens);
+        let as_bytes = |s: &[f32]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
+        };
+
+        copy_h2d_async(&mut self.qkv_in_dev, 0, as_bytes(qkv), &self.stream).map_err(map_err)?;
+        copy_h2d_async(&mut self.a_dev, 0, as_bytes(a), &self.stream).map_err(map_err)?;
+        copy_h2d_async(&mut self.b_dev, 0, as_bytes(b), &self.stream).map_err(map_err)?;
+        copy_h2d_async(&mut self.z_dev, 0, as_bytes(z), &self.stream).map_err(map_err)?;
+
+        gdn_conv1d_silu_dev(
+            &self.qkv_in_dev,
+            &mut state.conv_state,
+            &w.conv1d_weight,
+            &mut self.qkv_act_dev,
+            t,
+            cfg.qkv_dim(),
+            &self.stream,
+        )
+        .map_err(map_err)?;
+
+        gdn_recurrence_gated_norm_dev(
+            &self.qkv_act_dev,
+            &self.a_dev,
+            &self.b_dev,
+            &self.z_dev,
+            &w.a_log,
+            &w.dt_bias,
+            &w.norm_weight,
+            &mut state.ssm_state,
+            &mut self.out_dev,
+            t,
+            cfg.num_k_heads,
+            cfg.num_v_heads,
+            cfg.head_k_dim,
+            cfg.head_v_dim,
+            cfg.rms_norm_eps,
+            &self.stream,
+        )
+        .map_err(map_err)?;
+
+        let out_elems = t * cfg.value_dim();
+        let out_bytes = out_elems * 4;
+        copy_d2h_async(
+            &self.out_dev,
+            0,
+            &mut self.pinned_out.as_mut_slice()[..out_bytes],
+            &self.stream,
+        )
+        .map_err(map_err)?;
+        stream_sync(&self.stream).map_err(map_err)?;
+
+        let out_slice = unsafe {
+            std::slice::from_raw_parts(self.pinned_out.as_ptr() as *const f32, out_elems)
+        };
+        Ok(out_slice.to_vec())
+    }
+}

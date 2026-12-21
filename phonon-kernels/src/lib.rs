@@ -215,6 +215,33 @@ mod cuda {
         fn phonon_cuda_memset_async(dst: *mut c_void, value: i32, bytes: usize, stream: *mut c_void) -> i32;
         fn phonon_cuda_sync() -> i32;
         fn phonon_cuda_mem_get_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+        fn phonon_gdn_conv1d_silu_dev(
+            qkv_in: *const f32,
+            conv_state: *mut f32,
+            conv_w: *const f32,
+            qkv_act: *mut f32,
+            t: i32,
+            qkv_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_gdn_recurrence_gated_norm_dev(
+            qkv_act: *const f32,
+            a_in: *const f32,
+            b_in: *const f32,
+            z_in: *const f32,
+            a_log: *const f32,
+            dt_bias: *const f32,
+            norm_w: *const f32,
+            ssm_state: *mut f32,
+            out: *mut f32,
+            t: i32,
+            num_k_heads: i32,
+            num_v_heads: i32,
+            head_k_dim: i32,
+            head_v_dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_cuda_stream_create(out: *mut *mut c_void) -> i32;
         fn phonon_cuda_stream_destroy(stream: *mut c_void) -> i32;
         fn phonon_cuda_stream_sync(stream: *mut c_void) -> i32;
@@ -505,6 +532,70 @@ mod cuda {
 
     pub fn sync() -> Result<(), CudaError> {
         check(unsafe { phonon_cuda_sync() })
+    }
+
+
+    pub fn gdn_conv1d_silu_dev(
+        qkv_in: &DeviceBuf,
+        conv_state: &mut DeviceBuf,
+        conv_w: &DeviceBuf,
+        qkv_act: &mut DeviceBuf,
+        t: usize,
+        qkv_dim: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_gdn_conv1d_silu_dev(
+                qkv_in.as_ptr() as *const f32,
+                conv_state.as_mut_ptr() as *mut f32,
+                conv_w.as_ptr() as *const f32,
+                qkv_act.as_mut_ptr() as *mut f32,
+                t as i32,
+                qkv_dim as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_recurrence_gated_norm_dev(
+        qkv_act: &DeviceBuf,
+        a_in: &DeviceBuf,
+        b_in: &DeviceBuf,
+        z_in: &DeviceBuf,
+        a_log: &DeviceBuf,
+        dt_bias: &DeviceBuf,
+        norm_w: &DeviceBuf,
+        ssm_state: &mut DeviceBuf,
+        out: &mut DeviceBuf,
+        t: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        head_k_dim: usize,
+        head_v_dim: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_gdn_recurrence_gated_norm_dev(
+                qkv_act.as_ptr() as *const f32,
+                a_in.as_ptr() as *const f32,
+                b_in.as_ptr() as *const f32,
+                z_in.as_ptr() as *const f32,
+                a_log.as_ptr() as *const f32,
+                dt_bias.as_ptr() as *const f32,
+                norm_w.as_ptr() as *const f32,
+                ssm_state.as_mut_ptr() as *mut f32,
+                out.as_mut_ptr() as *mut f32,
+                t as i32,
+                num_k_heads as i32,
+                num_v_heads as i32,
+                head_k_dim as i32,
+                head_v_dim as i32,
+                eps,
+                stream.raw(),
+            )
+        })
     }
 
     /// Query (free_bytes, total_bytes) of current CUDA device VRAM via cudaMemGetInfo.
@@ -880,6 +971,13 @@ mod cuda {
     pub fn mem_get_info() -> Result<(usize, usize), CudaError> {
         Err(CudaError(-1))
     }
+    pub fn gdn_conv1d_silu_dev(_q: &DeviceBuf, _cs: &mut DeviceBuf, _cw: &DeviceBuf, _qa: &mut DeviceBuf, _t: usize, _qd: usize, _s: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_recurrence_gated_norm_dev(_qa: &DeviceBuf, _a: &DeviceBuf, _b: &DeviceBuf, _z: &DeviceBuf, _al: &DeviceBuf, _dt: &DeviceBuf, _nw: &DeviceBuf, _st: &mut DeviceBuf, _o: &mut DeviceBuf, _t: usize, _nk: usize, _nv: usize, _dk: usize, _dv: usize, _e: f32, _s: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     pub fn hello_inplace(_buf: &mut [f32]) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
@@ -944,7 +1042,7 @@ mod cuda {
 }
 
 pub use cuda::{
-    alloc_bytes, alloc_pinned_bytes, mem_get_info, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
+    alloc_bytes, alloc_pinned_bytes, gdn_conv1d_silu_dev, gdn_recurrence_gated_norm_dev, mem_get_info, alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
     download_bytes, download_f32, event_record, gemm_f32_host, gemma_rmsnorm_host, hello_inplace,
     hc_combine_bf16_dev, hc_mix_bf16_dev, linear_bf16_w_dev, linear_bf16_w_dev_async, memset_zero_async, silu_mul_host, stream_sync, stream_wait_event, sync,
     moe_weighted_reduce_dev, nvfp4_grouped_gemm_dev, nvfp4_mma_tile_test_host,
