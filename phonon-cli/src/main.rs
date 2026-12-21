@@ -1,4 +1,4 @@
-//! `phonon` CLI — one-shot greedy run and line REPL (v0.2.0).
+//! phonon CLI — one-shot greedy run and line REPL (v0.4.0, 3-tier memory policy).
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use phonon_engine::engine::{Engine, EngineOpts, GenerateOpts};
 use phonon_engine::hooks::HookBus;
 use phonon_engine::loader::KvMode;
+use phonon_engine::tiering::{NgramModeOpt, TierOpts};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -16,19 +17,25 @@ pub enum Mode {
     Repl,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CliArgs {
     pub mode: Mode,
     pub pack: PathBuf,
     pub tokenizer: PathBuf,
     pub max_tokens: usize,
     pub kv_mode: KvMode,
+    pub tier: TierOpts,
 }
 
 const DEFAULT_PACK: &str = "models/packs/qwen4-35b-a3b-nvfp4-v0.1.0.pp1";
 const DEFAULT_TOKENIZER: &str = "models/source/nvfp4-official/tokenizer-compat";
 
 pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
+    let tier = TierOpts::from_env().map_err(|e| e.to_string())?;
+    parse_args_with_base_tier(args, tier)
+}
+
+pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<CliArgs, String> {
     let mut pack = PathBuf::from(DEFAULT_PACK);
     let mut tokenizer = PathBuf::from(DEFAULT_TOKENIZER);
     let mut max_tokens = 64usize;
@@ -45,6 +52,7 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     tokenizer,
                     max_tokens,
                     kv_mode,
+                    tier,
                 });
             }
             "-V" | "--version" => {
@@ -54,6 +62,7 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     tokenizer,
                     max_tokens,
                     kv_mode,
+                    tier,
                 });
             }
             "--pack" => {
@@ -85,6 +94,79 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 };
                 i += 2;
             }
+            "--vram-reserve-mib" => {
+                let val = args.get(i + 1).ok_or("--vram-reserve-mib requires MiB integer")?;
+                tier.vram_reserve_mib = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --vram-reserve-mib: {val}"))?;
+                i += 2;
+            }
+            "--max-vram-mib" => {
+                let val = args.get(i + 1).ok_or("--max-vram-mib requires MiB integer")?;
+                tier.max_vram_mib = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid --max-vram-mib: {val}"))?,
+                );
+                i += 2;
+            }
+            "--ram-reserve-mib" => {
+                let val = args.get(i + 1).ok_or("--ram-reserve-mib requires MiB integer")?;
+                tier.ram_reserve_mib = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid --ram-reserve-mib: {val}"))?,
+                );
+                i += 2;
+            }
+            "--max-ram-mib" => {
+                let val = args.get(i + 1).ok_or("--max-ram-mib requires MiB integer")?;
+                tier.max_ram_mib = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid --max-ram-mib: {val}"))?,
+                );
+                i += 2;
+            }
+            "--vram-experts" => {
+                let val = args.get(i + 1).ok_or("--vram-experts requires an integer")?;
+                tier.vram_experts = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid --vram-experts: {val}"))?,
+                );
+                i += 2;
+            }
+            "--ram-experts" => {
+                let val = args.get(i + 1).ok_or("--ram-experts requires an integer")?;
+                tier.ram_experts = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid --ram-experts: {val}"))?,
+                );
+                i += 2;
+            }
+            "--ngram" => {
+                let val = args.get(i + 1).ok_or("--ngram requires auto|ram|ssd")?;
+                tier.ngram_mode = NgramModeOpt::parse(val).map_err(|e| e.to_string())?;
+                i += 2;
+            }
+            "--ngram-cache-mib" => {
+                let val = args.get(i + 1).ok_or("--ngram-cache-mib requires MiB integer")?;
+                tier.ngram_cache_mib = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --ngram-cache-mib: {val}"))?;
+                i += 2;
+            }
+            "--expert-profile" => {
+                let val = args.get(i + 1).ok_or("--expert-profile requires a path")?;
+                tier.expert_profile = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--dump-expert-profile" => {
+                let val = args.get(i + 1).ok_or("--dump-expert-profile requires a path")?;
+                tier.dump_expert_profile = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--calibrate" => {
+                tier.calibrate = true;
+                i += 1;
+            }
             "run" => {
                 if mode.is_some() {
                     return Err("unexpected duplicate subcommand 'run'".into());
@@ -110,28 +192,36 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         tokenizer,
         max_tokens,
         kv_mode,
+        tier,
     })
 }
 
 fn print_help() {
     println!(
-        "phonon {} — Qwen4-35B-A3B-NVFP4 inference CLI (v0.2.0, greedy raw prompts)
+        "phonon {} — Qwen4-35B-A3B-NVFP4 inference CLI (v0.4.0, 3-tier memory policy)
 
 Usage:
   phonon [FLAGS]                    Start line-based raw-prompt REPL
-  phonon [FLAGS] run <prompt>     Run one-shot greedy generation
+  phonon [FLAGS] run <prompt>       Run one-shot greedy generation
 
 Flags:
-  --pack <PATH>        PP1 pack file (default: {DEFAULT_PACK})
-  --tokenizer <DIR>    Tokenizer dir (default: {DEFAULT_TOKENIZER})
-  --max-tokens <N>     Maximum generated tokens per turn (default: 64)
-  --kv <nvfp4|bf16>    QSA KV-cache representation (default: nvfp4)
-  -h, --help           Show this help
-  -V, --version        Show version
-
-Notes:
-  Greedy decoding only (temperature 0, argmax), no chat template.
-  In REPL mode, previous turns are joined as plain text with newlines.",
+  --pack <PATH>                  PP1 pack file (default: {DEFAULT_PACK})
+  --tokenizer <DIR>              Tokenizer dir (default: {DEFAULT_TOKENIZER})
+  --max-tokens <N>               Maximum generated tokens per turn (default: 64)
+  --kv <nvfp4|bf16>              QSA KV-cache representation (default: nvfp4)
+  --vram-reserve-mib <N>         Free VRAM headroom kept untouched (default: 1024; env PHONON_VRAM_RESERVE_MIB)
+  --max-vram-mib <N>             Cap total VRAM budget (env PHONON_MAX_VRAM_MIB)
+  --ram-reserve-mib <N>          Host RAM headroom kept for OS (env PHONON_RAM_RESERVE_MIB)
+  --max-ram-mib <N>              Cap total host RAM budget (env PHONON_MAX_RAM_MIB)
+  --vram-experts <N>             Explicit expert count in VRAM (env PHONON_VRAM_EXPERTS)
+  --ram-experts <N>              Explicit expert count in pinned RAM (env PHONON_RAM_EXPERTS)
+  --ngram <auto|ram|ssd>         N-gram table placement mode (default: auto; env PHONON_NGRAM_MODE)
+  --ngram-cache-mib <N>          LRU row cache size in SSD mode (default: 64; env PHONON_NGRAM_CACHE_MIB)
+  --expert-profile <PATH>        Static JSON expert frequency profile (env PHONON_EXPERT_PROFILE)
+  --dump-expert-profile <PATH>   Write observed routing counts to JSON after run
+  --calibrate                    Run short startup prefill pass (~1-2 s) to rank hot experts (env PHONON_CALIBRATE)
+  -h, --help                     Show this help
+  -V, --version                  Show version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -159,11 +249,13 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
         ));
     }
 
+    let dump_path = cli.tier.dump_expert_profile.clone();
     let opts = EngineOpts {
         kv_mode: cli.kv_mode,
         max_seq_len: 8192,
         mlock_host: false,
         upload_dense_to_vram: true,
+        tier: cli.tier,
     };
     let mut engine = Engine::load(&cli.pack, Some(&cli.tokenizer), opts)
         .map_err(|e| format!("failed to load engine: {e}"))?;
@@ -231,7 +323,7 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
                             max_tokens: cli.max_tokens,
                             stop_on_eos: true,
                             record_routed_experts: false,
-                        sampling: None,
+                            sampling: None,
                         },
                         &mut hooks,
                     )
@@ -246,6 +338,12 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
             }
         }
         Mode::Help | Mode::Version => unreachable!(),
+    }
+
+    if let Some(ref p) = dump_path {
+        engine
+            .dump_expert_profile(p)
+            .map_err(|e| format!("failed to dump expert profile: {e}"))?;
     }
 
     Ok(())
@@ -277,33 +375,56 @@ mod tests {
 
     #[test]
     fn cli_args_unit() {
-        let a = parse_args(&s(&[])).unwrap();
+        let a = parse_args_with_base_tier(&s(&[]), TierOpts::default()).unwrap();
         assert_eq!(a.mode, Mode::Repl);
         assert_eq!(a.max_tokens, 64);
         assert_eq!(a.kv_mode, KvMode::Nvfp4);
+        assert_eq!(a.tier.vram_reserve_mib, 1024);
+        assert!(!a.tier.calibrate);
 
-        let b = parse_args(&s(&[
-            "--pack",
-            "/tmp/a.pp1",
-            "--tokenizer",
-            "/tmp/tok",
-            "--max-tokens",
-            "16",
-            "--kv",
-            "bf16",
-            "run",
-            "hello world",
-        ]))
+        let b = parse_args_with_base_tier(
+            &s(&[
+                "--pack", "/tmp/a.pp1",
+                "--tokenizer", "/tmp/tok",
+                "--max-tokens", "16",
+                "--kv", "bf16",
+                "--vram-reserve-mib", "1536",
+                "--max-vram-mib", "12288",
+                "--ram-reserve-mib", "3072",
+                "--max-ram-mib", "16384",
+                "--vram-experts", "2048",
+                "--ram-experts", "4096",
+                "--ngram", "ssd",
+                "--ngram-cache-mib", "128",
+                "--expert-profile", "/tmp/prof.json",
+                "--dump-expert-profile", "/tmp/out.json",
+                "--calibrate",
+                "run", "hello world",
+            ]),
+            TierOpts::default(),
+        )
         .unwrap();
         assert_eq!(b.mode, Mode::Run("hello world".into()));
         assert_eq!(b.pack, PathBuf::from("/tmp/a.pp1"));
         assert_eq!(b.tokenizer, PathBuf::from("/tmp/tok"));
         assert_eq!(b.max_tokens, 16);
         assert_eq!(b.kv_mode, KvMode::Bf16);
+        assert_eq!(b.tier.vram_reserve_mib, 1536);
+        assert_eq!(b.tier.max_vram_mib, Some(12288));
+        assert_eq!(b.tier.ram_reserve_mib, Some(3072));
+        assert_eq!(b.tier.max_ram_mib, Some(16384));
+        assert_eq!(b.tier.vram_experts, Some(2048));
+        assert_eq!(b.tier.ram_experts, Some(4096));
+        assert_eq!(b.tier.ngram_mode, NgramModeOpt::Ssd);
+        assert_eq!(b.tier.ngram_cache_mib, 128);
+        assert_eq!(b.tier.expert_profile, Some(PathBuf::from("/tmp/prof.json")));
+        assert_eq!(b.tier.dump_expert_profile, Some(PathBuf::from("/tmp/out.json")));
+        assert!(b.tier.calibrate);
 
-        assert!(parse_args(&s(&["--bogus"])).is_err());
-        assert!(parse_args(&s(&["--kv", "int4"])).is_err());
-        assert!(parse_args(&s(&["--max-tokens", "0"])).is_err());
-        assert!(parse_args(&s(&["run"])).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--bogus"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--kv", "int4"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--ngram", "tape"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["--max-tokens", "0"]), TierOpts::default()).is_err());
+        assert!(parse_args_with_base_tier(&s(&["run"]), TierOpts::default()).is_err());
     }
 }

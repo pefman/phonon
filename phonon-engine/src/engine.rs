@@ -7,6 +7,7 @@ use std::time::Instant;
 use phonon_codecs::bf16_to_f32;
 use phonon_kernels::DeviceBuf;
 
+use crate::expert_pool::ExpertPool;
 use crate::dense::{
     bf16_slice_to_f32, hc_combine_cpu, hc_mix_cpu, linear_bf16_cpu, linear_bf16_gpu_dev, sigmoid,
     silu_and_mul_cpu, HcWorkspace, LinearWorkspace,
@@ -16,22 +17,27 @@ use crate::hooks::HookBus;
 use crate::kv::KvCache;
 use crate::loader::{EngineWeights, KvMode, PlacementOpts};
 use crate::moe::{eval_w4a4_expert, topk_softmax, ExpertProjView};
-use crate::moe_gpu::MoeWorkspace;
+use crate::moe_gpu::{ExpertSlotLayout, MoeWorkspace};
 use crate::ple::{
-    compute_ngram_ids, lookup_ngram_embeddings, ple_dilated_conv_seq, ple_gate_cpu, PleState,
+    compute_ngram_ids, ple_dilated_conv_seq, ple_gate_cpu, NgramStore, PleState,
 };
 use crate::qsa::{qsa_core_forward, QsaConfig};
 use crate::registry::{LayerKind, Registry};
+use crate::tiering::{
+    check_pre_dense_vram, kv_vram_budget_bytes, plan_tiers, ExpertProfile, ModelMemDims,
+    NgramMode, SystemMemoryProbe, TierOpts, TierPlan, MIB,
+};
 use crate::tokenizer::Tok;
 use crate::{EngineError, EngineResult};
 
 /// Engine construction options.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct EngineOpts {
     pub kv_mode: KvMode,
     pub max_seq_len: usize,
     pub mlock_host: bool,
     pub upload_dense_to_vram: bool,
+    pub tier: TierOpts,
 }
 
 impl Default for EngineOpts {
@@ -39,9 +45,36 @@ impl Default for EngineOpts {
         Self {
             kv_mode: KvMode::Nvfp4,
             max_seq_len: 8192,
-            mlock_host: true,
+            mlock_host: false,
             upload_dense_to_vram: phonon_kernels::has_cuda(),
+            tier: TierOpts::from_env().unwrap_or_default(),
         }
+    }
+}
+
+/// Realized 3-tier memory residency summary exposed for benchmarking and diagnostics.
+#[derive(Debug, Clone, Copy)]
+pub struct ResidencyStats {
+    pub vram_experts: usize,
+    pub ram_experts: usize,
+    pub ssd_experts: usize,
+    pub total_experts: usize,
+    pub vram_expert_bytes: usize,
+    pub ram_expert_bytes: usize,
+    pub ngram_mode: NgramMode,
+    pub vram_reserve_bytes: usize,
+}
+
+impl ResidencyStats {
+    pub fn format_residency(&self) -> String {
+        let tot = self.total_experts.max(1) as f64;
+        let vp = 100.0 * self.vram_experts as f64 / tot;
+        let rp = 100.0 * self.ram_experts as f64 / tot;
+        let sp = 100.0 * self.ssd_experts as f64 / tot;
+        format!(
+            "{vp:.1}% VRAM / {rp:.1}% pinned RAM / {sp:.1}% SSD (ngram={})",
+            self.ngram_mode.as_str()
+        )
     }
 }
 
@@ -110,6 +143,10 @@ pub struct Engine {
     moe_ws: Option<MoeWorkspace>,
     hc_ws: Option<HcWorkspace>,
     linear_ws: Option<std::cell::RefCell<LinearWorkspace>>,
+    expert_pool: Option<ExpertPool>,
+    ngram_store: NgramStore,
+    tier_plan: TierPlan,
+    observed_profile: ExpertProfile,
     pos_cursor: usize,
 }
 
@@ -131,8 +168,26 @@ impl Engine {
             None => None,
         };
 
+        let qsa_cfg_pre = QsaConfig::qwen4_default();
+        let num_qsa_layers = reg.layers.iter().filter(|l| l.kind == LayerKind::Qsa).count();
+        let kv_budget = kv_vram_budget_bytes(
+            num_qsa_layers,
+            qsa_cfg_pre.num_kv_heads,
+            qsa_cfg_pre.head_dim,
+            opts.max_seq_len,
+            opts.kv_mode,
+        );
+
+        // Pre-dense VRAM check: ensure dense BF16 (~4.48 GiB) + KV + reserve fit before uploading.
+        if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+            if let Ok((pre_free, _)) = phonon_kernels::mem_get_info() {
+                check_pre_dense_vram(pre_free, 4586 * MIB, kv_budget, &opts.tier)?;
+            }
+        }
+
         let mut vram_mats = HashMap::new();
         let mut f32_weights = HashMap::new();
+        let mut dense_vram_bytes = 0usize;
 
         // Pre-decode small 1D/HC/conv weights to f32, and upload large 2D BF16 projections to VRAM.
         for name in reg.all_named_tensors() {
@@ -150,6 +205,7 @@ impl Engine {
             } else if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
                 let buf = phonon_kernels::upload_bytes(bytes)
                     .map_err(|e| EngineError::Cuda(format!("upload {name}: {e}")))?;
+                dense_vram_bytes += bytes.len();
                 vram_mats.insert(name.to_string(), DenseMat::Vram(buf));
             } else {
                 vram_mats.insert(name.to_string(), DenseMat::HostOnly);
@@ -219,7 +275,78 @@ impl Engine {
             None
         };
 
-        Ok(Self {
+        let layout = ExpertSlotLayout::for_dims(
+            reg.dims.hidden_size,
+            reg.dims.moe_intermediate_size,
+        );
+        let ple_layer = reg
+            .layers
+            .iter()
+            .find_map(|l| l.ple.as_ref())
+            .ok_or_else(|| EngineError::Invalid("missing PLE layer in registry".into()))?;
+        let ngram_info = weights
+            .ngram_info()
+            .ok_or_else(|| EngineError::Invalid("missing ngram header info".into()))?
+            .clone();
+        let shard_rows = ngram_info.shard_shape[0];
+        let head_dim = ngram_info.shard_shape[1];
+
+        let dims = ModelMemDims {
+            num_layers: reg.dims.num_layers,
+            experts_per_layer: reg.dims.num_experts,
+            expert_stride_bytes: layout.stride_bytes,
+            kv_vram_budget_bytes: kv_budget,
+            host_baseline_bytes: 1350 * MIB,
+            ngram_section_bytes: weights.ngram_section_bytes(),
+        };
+
+        // Construct placeholder engine first (with all-SSD temp pool only if --calibrate is enabled).
+        let (vram_free, vram_total) = if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+            phonon_kernels::mem_get_info()
+                .map_err(|e| EngineError::Cuda(format!("cudaMemGetInfo: {e}")))?
+        } else {
+            (0, 0)
+        };
+        // Phonon's own VRAM baseline: uploaded dense + ~174 MiB workspaces + ~260 MiB CUDA ctx.
+        let phonon_vram_used = dense_vram_bytes + (174 + 260) * MIB;
+        let probe = SystemMemoryProbe::probe_linux(vram_free, vram_total, phonon_vram_used);
+
+        let initial_profile: Option<ExpertProfile> = if let Some(ref p) = opts.tier.expert_profile {
+            Some(ExpertProfile::load(p)?)
+        } else {
+            None
+        };
+
+        let dummy_plan = TierPlan {
+            num_layers: dims.num_layers,
+            experts_per_layer: dims.experts_per_layer,
+            expert_stride_bytes: dims.expert_stride_bytes,
+            assignments: Vec::new(),
+            vram_order: Vec::new(),
+            ram_order: Vec::new(),
+            ssd_order: Vec::new(),
+            n_vram_experts: 0,
+            n_ram_experts: 0,
+            n_ssd_experts: dims.total_experts(),
+            vram_reserve_bytes: opts.tier.vram_reserve_mib * MIB,
+            kv_vram_budget_bytes: kv_budget,
+            ngram_mode: NgramMode::Ram,
+            ngram_cache_mib: opts.tier.ngram_cache_mib,
+            ram_capped: false,
+            warnings: Vec::new(),
+        };
+
+        let ple_ngram_shards = ple_layer.ngram_shards.clone();
+        let init_ngram = NgramStore::from_weights(
+            &weights,
+            &ple_ngram_shards,
+            shard_rows,
+            head_dim,
+            NgramMode::Ram,
+            16,
+            false,
+        )?;
+        let mut engine = Self {
             reg,
             weights,
             tok,
@@ -232,8 +359,107 @@ impl Engine {
             moe_ws,
             hc_ws,
             linear_ws,
+            expert_pool: None,
+            ngram_store: init_ngram,
+            tier_plan: dummy_plan,
+            observed_profile: ExpertProfile::new(dims.num_layers, dims.experts_per_layer),
             pos_cursor: 0,
-        })
+        };
+
+        // Optional --calibrate startup pass (prefill-only on ~40 mixed tokens before allocating slabs).
+        let final_profile = if initial_profile.is_some() {
+            initial_profile
+        } else if engine.opts.tier.calibrate && engine.opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+            let cal_t0 = Instant::now();
+            let temp_pool = ExpertPool::all_ssd(
+                &engine.weights,
+                dims.num_layers,
+                dims.experts_per_layer,
+                layout,
+                true,
+            )?;
+            let temp_ngram = NgramStore::from_weights(
+                &engine.weights,
+                &ple_ngram_shards,
+                shard_rows,
+                head_dim,
+                NgramMode::Ssd,
+                16,
+                true,
+            )?;
+            engine.expert_pool = Some(temp_pool);
+            engine.ngram_store = temp_ngram;
+
+            let cal_text = "Explain how a Rust memory allocator works. fn sum(xs: &[i32]) -> i32 { xs.iter().sum() } Solve: 17 * 23 + 42 =";
+            let cal_ids: Vec<u32> = if let Some(ref t) = engine.tok {
+                t.encode_ids(cal_text).unwrap_or_else(|_| vec![785, 6722, 315, 11432, 374, 30])
+            } else {
+                vec![785, 6722, 315, 11432, 374, 30]
+            };
+            let mut hooks = HookBus::disabled();
+            let _ = engine.forward_chunk(&cal_ids, &mut hooks, false)?;
+            let cal_profile = engine.observed_profile.clone();
+            engine.reset_state();
+            engine.observed_profile = ExpertProfile::new(dims.num_layers, dims.experts_per_layer);
+            engine.expert_pool = None;
+            let cal_ms = cal_t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "tiering: calibrated on {} tokens in {:.0} ms ({} expert hits)",
+                cal_ids.len(),
+                cal_ms,
+                cal_profile.total_count()
+            );
+            Some(cal_profile)
+        } else {
+            None
+        };
+
+        // Plan 3-tier placement and build permanent ExpertPool + NgramStore.
+        let tier_plan = if engine.opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+            plan_tiers(&probe, &dims, &engine.opts.tier, final_profile.as_ref())?
+        } else {
+            // Host-only / non-CUDA build: all experts in SSD/mmap, ngram in Ram.
+            let mut no_gpu_opts = engine.opts.tier.clone();
+            no_gpu_opts.vram_experts = Some(0);
+            no_gpu_opts.ram_experts = Some(0);
+            let mut p = probe;
+            p.vram_free_bytes = dims.kv_vram_budget_bytes + no_gpu_opts.vram_reserve_mib * MIB;
+            p.vram_total_bytes = p.vram_free_bytes + p.phonon_vram_used_bytes;
+            plan_tiers(&p, &dims, &no_gpu_opts, final_profile.as_ref())?
+        };
+
+        let expert_pool = if engine.opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+            Some(ExpertPool::build(&engine.weights, &tier_plan, layout)?)
+        } else {
+            None
+        };
+
+        let ngram_store = NgramStore::from_weights(
+            &engine.weights,
+            &ple_ngram_shards,
+            shard_rows,
+            head_dim,
+            tier_plan.ngram_mode,
+            tier_plan.ngram_cache_mib,
+            tier_plan.ram_capped,
+        )?;
+
+        if let Some(ref pool) = expert_pool {
+            for w in pool.warnings() {
+                eprintln!("tiering warning: {w}");
+            }
+            eprintln!(
+                "{}",
+                pool.summary_line(tier_plan.vram_reserve_bytes, tier_plan.ngram_mode.as_str())
+            );
+        } else {
+            eprintln!("{}", tier_plan.summary_line());
+        }
+
+        engine.expert_pool = expert_pool;
+        engine.ngram_store = ngram_store;
+        engine.tier_plan = tier_plan;
+        Ok(engine)
     }
 
     pub fn tokenizer(&self) -> Option<&Tok> {
@@ -242,6 +468,43 @@ impl Engine {
 
     pub fn opts(&self) -> &EngineOpts {
         &self.opts
+    }
+
+    /// Realized 3-tier residency counts after OOM-safe slab allocation.
+    pub fn residency_stats(&self) -> ResidencyStats {
+        let total = self.tier_plan.total_experts();
+        if let Some(ref pool) = self.expert_pool {
+            let st = pool.stats();
+            ResidencyStats {
+                vram_experts: st.n_vram,
+                ram_experts: st.n_ram,
+                ssd_experts: st.n_ssd,
+                total_experts: total,
+                vram_expert_bytes: st.vram_bytes,
+                ram_expert_bytes: st.ram_bytes,
+                ngram_mode: self.ngram_store.mode(),
+                vram_reserve_bytes: self.tier_plan.vram_reserve_bytes,
+            }
+        } else {
+            ResidencyStats {
+                vram_experts: 0,
+                ram_experts: 0,
+                ssd_experts: total,
+                total_experts: total,
+                vram_expert_bytes: 0,
+                ram_expert_bytes: 0,
+                ngram_mode: self.ngram_store.mode(),
+                vram_reserve_bytes: self.tier_plan.vram_reserve_bytes,
+            }
+        }
+    }
+
+    pub fn observed_expert_profile(&self) -> &ExpertProfile {
+        &self.observed_profile
+    }
+
+    pub fn dump_expert_profile(&self, path: &Path) -> EngineResult<()> {
+        self.observed_profile.save(path)
     }
 
     /// Reset all recurrent (GDN, PLE) and KV-cache states for a new prompt.
@@ -419,19 +682,15 @@ impl Engine {
                 let num_heads = (self.reg.dims.ngram_size - 1) * self.reg.dims.heads_per_ngram;
                 let shard_rows = ngram_info.shard_shape[0];
                 let head_dim = ngram_info.shard_shape[1];
-                let ple_emb = lookup_ngram_embeddings(
+                let ple_emb = self.ngram_store.lookup(
                     &ids,
                     num_heads,
                     shard_rows,
                     head_dim,
                     ngram_info.embedding_weight_scale,
-                    |s| {
-                        self.weights
-                            .tensor_bytes(&ple.ngram_shards[s])
-                            .expect("ngram shard")
-                            .1
-                    },
-                );
+                    &self.weights,
+                    &ple.ngram_shards,
+                )?;
                 hooks.record("ple_ple_embedding", &[t, h], &ple_emb);
 
                 let key = self.linear(&ple.key_proj, &ple_emb, t, hdim, h)?;
@@ -578,6 +837,9 @@ impl Engine {
                 let row_logits = &rlogits
                     [tok * self.reg.dims.num_experts..(tok + 1) * self.reg.dims.num_experts];
                 let (eids, eweights) = topk_softmax(row_logits, top_k, true);
+                for &eid in &eids {
+                    self.observed_profile.record(li, eid as usize, 1);
+                }
                 if record_routed {
                     routed_chunk[tok][li] = eids.clone();
                 }
@@ -586,8 +848,9 @@ impl Engine {
             }
 
             let mut mlp_out = if let Some(ws) = self.moe_ws.as_mut() {
-                ws.forward_layer(
+                ws.forward_layer_tiered(
                     &self.weights,
+                    self.expert_pool.as_ref(),
                     li,
                     &mlp_in,
                     &routed_ids_flat,
@@ -807,8 +1070,9 @@ impl Engine {
             }
 
             let mut mlp_out = if let Some(ws) = engine.moe_ws.as_mut() {
-                ws.forward_layer(
+                ws.forward_layer_tiered(
                     &engine.weights,
+                    engine.expert_pool.as_ref(),
                     li,
                     &mlp_in,
                     &routed_ids_flat,
@@ -897,14 +1161,15 @@ impl Engine {
         let num_heads = (self.reg.dims.ngram_size - 1) * self.reg.dims.heads_per_ngram;
         let shard_rows = ngram_info.shard_shape[0];
         let head_dim = ngram_info.shard_shape[1];
-        let ple_emb = lookup_ngram_embeddings(
+        let ple_emb = self.ngram_store.lookup(
             &ids,
             num_heads,
             shard_rows,
             head_dim,
             ngram_info.embedding_weight_scale,
-            |s| self.weights.tensor_bytes(&ple.ngram_shards[s]).expect("ngram shard").1,
-        );
+            &self.weights,
+            &ple.ngram_shards,
+        )?;
         let key = self.linear(&ple.key_proj, &ple_emb, t, hdim, h)?;
         let val = self.linear(&ple.value_proj, &ple_emb, t, h, h)?;
         let (gated, conv_in) = ple_gate_cpu(

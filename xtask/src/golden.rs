@@ -551,6 +551,7 @@ pub fn run_golden(
         max_seq_len: 8192,
         mlock_host: false,
         upload_dense_to_vram: true,
+        ..EngineOpts::default()
     };
     let mut engine = Engine::load(pack_path, Some(tok_dir), opts).map_err(|e| e.to_string())?;
 

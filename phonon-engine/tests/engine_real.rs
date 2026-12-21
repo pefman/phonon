@@ -76,6 +76,7 @@ fn engine_real_pack_smoke() {
         max_seq_len: 8192,
         mlock_host: false, // keep RSS lean in test runs; page cache stays resident
         upload_dense_to_vram: true,
+        ..EngineOpts::default()
     };
     let mut engine = Engine::load(&pack_path, Some(&tok_dir), opts).expect("load engine");
     let mut hooks = HookBus::recording(4);
