@@ -92,6 +92,8 @@ systemd-run --user --scope --slice=background.slice \
 - **Recorded fields:** hardware snapshot (GPU, driver, CPU, threads, RAM, kernel, CUDA toolkit, UTC date), all 8 metrics (`prefill tok/s`, `decode tok/s (batch 1)`, `time-to-first-token`, `load->first-token`, `expert residency %`, `swap rate`, `VRAM high-water`, `RAM high-water`), delta vs previous version (or `baseline` for v0.2.0), and observed golden gate margins.
 - Every speed improvement (v0.3.0+) ships with an OPT note in `docs/notes/OPT-<n>-<slug>.md`.
 
+- **README speed table:** Every version's exit gate must also add that version's benchmark medians (prefill, decode, TTFT, hardware) and a link to its `docs/benchmarks/` file to the README roadmap speed table; earlier rows stay unchanged (append-only).
+
 ## 6. Governance & decision log
 
 - **Changing any gate limit or tier requires explicit owner sign-off** (PLAN.md §9.5).

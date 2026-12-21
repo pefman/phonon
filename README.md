@@ -53,14 +53,16 @@ Text only, one GPU, Linux only. A version ships when its exit gate passes. There
 
 ## Roadmap
 
-| Version | Exit gate |
-|---|---|
-| **v0.1.0** | Pack on disk. Done. |
-| v0.2.0 | Greedy tokens on one Blackwell GPU, matched to the frozen trace. Allowed to be slow. |
-| v0.3.0 | Hand-written NVFP4 grouped GEMM, same numerics, with a measured delta. |
-| v0.4.0 | Memory tiering so smaller machines run. |
-| v0.5.0 | OpenAI-compatible chat completions, 128K context. |
-| v1.0.0 | Anthropic-compatible messages and an MCP server. |
+| Version | Exit gate | Status | Prefill tok/s | Decode tok/s (batch 1) | TTFT | Hardware | Benchmark |
+|---|---|---|---|---|---|---|---|
+| **v0.1.0** | Pack on disk. Done. | Done | — | — | — | n/a (no engine) | [v0.1.0-ca0c9b1](docs/benchmarks/v0.1.0-ca0c9b1.md) (import 89 s, pack only) |
+| **v0.2.0** | Greedy tokens on one Blackwell GPU, matched to the frozen trace. Allowed to be slow. | Done | 3.70 | 3.25 | 2430 ms | RTX 5080 16 GB, `--kv nvfp4` | [v0.2.0-f7d3997](docs/benchmarks/v0.2.0-f7d3997.md) |
+| v0.3.0 | Hand-written NVFP4 grouped GEMM, same numerics, with a measured delta. | — | — | — | — | — | — |
+| v0.4.0 | Memory tiering so smaller machines run. | — | — | — | — | — | — |
+| v0.5.0 | OpenAI-compatible chat completions, 128K context. | — | — | — | — | — | — |
+| v1.0.0 | Anthropic-compatible messages and an MCP server. | — | — | — | — | — | — |
+
+Speeds are the median of 5 timed runs (after 3 warmups) on the fixed prompt set, per [docs/TESTING.md](docs/TESTING.md) §5. TTFT is the mean across the 3 prompts. Rows are append-only.
 
 Later, and only if someone needs them: speculative decoding, a slim pack, the vision tower, multi-GPU.
 
