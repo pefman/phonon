@@ -47,6 +47,8 @@ pub struct AppState {
     pub max_seq_len: usize,
     pub max_running: usize,
     pub mtp_active: bool,
+    pub dflash_active: bool,
+    pub dflash_block: usize,
     pub default_thinking: bool,
     pub eos_token_id: u32,
     pub im_end_id: Option<u32>,
@@ -83,6 +85,8 @@ impl AppState {
         let max_seq_len = engine.max_seq_len();
         let max_running = engine.max_running();
         let mtp_active = engine.mtp_active();
+        let dflash_active = engine.dflash_active();
+        let dflash_block = engine.dflash_block();
         let eos_token_id = engine.eos_token_id();
         let im_end_id = tok.token_to_id("<|im_end|>");
         let scheduler = SchedulerHandle::spawn(engine, progress.clone());
@@ -94,6 +98,8 @@ impl AppState {
             max_seq_len,
             max_running,
             mtp_active,
+            dflash_active,
+            dflash_block,
             default_thinking,
             eos_token_id,
             im_end_id,
@@ -155,6 +161,8 @@ async fn handle_models(State(state): State<AppState>) -> Json<ModelsResponse> {
             context_length: state.max_seq_len,
             max_model_len: state.max_seq_len,
             mtp: state.mtp_active,
+            dflash: state.dflash_active,
+            dflash_block: state.dflash_block,
             max_running: state.max_running,
         }],
     })

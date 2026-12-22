@@ -160,6 +160,8 @@ pub struct ModelObject {
     pub context_length: usize,
     pub max_model_len: usize,
     pub mtp: bool,
+    pub dflash: bool,
+    pub dflash_block: usize,
     pub max_running: usize,
 }
 
@@ -252,6 +254,8 @@ mod tests {
                 context_length: 131072,
                 max_model_len: 131072,
                 mtp: false,
+                dflash: false,
+                dflash_block: 0,
                 max_running: 1,
             }],
         };

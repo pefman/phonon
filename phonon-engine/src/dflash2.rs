@@ -1,0 +1,603 @@
+//! DFlash 2 parallel block speculative decoding runtime (sm_120, Format v2).
+//!
+//! Uses Format v2's drafter section:
+//! - 36 2D projections in INT8_ROW in VRAM (~245.5 MiB)
+//! - 43 small BF16 tensors (convs, selector projection, norms) in VRAM (~21.3 MiB)
+//! - 2 large selector codebooks [248320, 256] BF16 in pinned mapped host RAM (242.5 MiB, 0 MiB VRAM)
+//! - 5-layer sliding-window (2048) BF16 draft KV ring in VRAM (10.0 MiB)
+//! - Single-snapshot + prefix-replay GDN rollback (~69.6 MiB total vs 502 MiB for 8 snapshots)
+
+use std::collections::HashMap;
+
+use phonon_core::CODEC_INT8_ROW;
+use phonon_core::header::DrafterInfo;
+use phonon_kernels::dflash2::{
+    DFlash2Params, DFlash2Workspace, DraftKvRing, Int8PerRowLinear,
+    dflash2_forward_block_bounded_dev, dflash2_ingest_ctx_dev, dflash2_selector_greedy_dev,
+    dflash2_topk_dev,
+};
+use phonon_kernels::{
+    CudaStream, DeviceBuf, MappedPinnedBuf, alloc_bytes, alloc_pinned_mapped_bytes, copy_d2d_async,
+    copy_d2h_async, copy_h2d_async, linear_bf16_w_dev_async, memset_zero_async, stream_sync,
+    upload_bytes,
+};
+
+use crate::dense::DenseMat;
+use crate::gdn::GdnConfig;
+use crate::loader::EngineWeights;
+use crate::{EngineError, EngineResult};
+
+pub const DFLASH2_MIN_BLOCK: usize = 4;
+pub const DFLASH2_MAX_BLOCK: usize = 8;
+pub const DFLASH2_DEFAULT_BLOCK: usize = 8;
+pub const DFLASH2_CTX_CHUNK: usize = 64;
+
+/// Cumulative statistics for DFlash 2 speculative decoding.
+#[derive(Debug, Clone, Default)]
+pub struct DFlash2Stats {
+    pub draft_steps: usize,
+    pub draft_tokens_proposed: usize,
+    pub draft_tokens_accepted: usize,
+    pub total_tokens_emitted: usize,
+    pub draft_ms: f64,
+    pub verify_ms: f64,
+    pub rollback_ms: f64,
+}
+
+impl DFlash2Stats {
+    /// Average tokens emitted per verify step (1.0 = no drafts accepted, block_size = all accepted).
+    pub fn mean_accept_len(&self) -> f64 {
+        if self.draft_steps == 0 {
+            0.0
+        } else {
+            self.total_tokens_emitted as f64 / self.draft_steps as f64
+        }
+    }
+
+    /// Fraction of proposed draft tokens accepted by the target model.
+    pub fn accept_rate(&self) -> f64 {
+        if self.draft_tokens_proposed == 0 {
+            0.0
+        } else {
+            self.draft_tokens_accepted as f64 / self.draft_tokens_proposed as f64
+        }
+    }
+}
+
+/// Resident GPU + pinned-host weights for DFlash 2.
+pub struct DFlash2WeightsGpu {
+    pub info: DrafterInfo,
+    pub params: DFlash2Params,
+    /// 0-indexed target layer indices whose attn_in (block_in_dev) is tapped: [tid + 1].
+    pub tap_attn_in_layers: Vec<usize>,
+    pub proj: Int8PerRowLinear,
+    pub bf16_small: HashMap<String, DeviceBuf>,
+    pub pred_codebook_pinned: MappedPinnedBuf,
+    pub succ_codebook_pinned: MappedPinnedBuf,
+    pub vram_bytes: usize,
+    pub host_pinned_bytes: usize,
+}
+
+impl DFlash2WeightsGpu {
+    pub fn load(weights: &EngineWeights) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let info = weights
+            .drafter_info()
+            .ok_or_else(|| EngineError::Invalid("pack has no drafter metadata".into()))?
+            .clone();
+        if info.kind != "dflash2" {
+            return Err(EngineError::Invalid(format!(
+                "unsupported drafter kind '{}' (expected dflash2)",
+                info.kind
+            )));
+        }
+
+        let mut int8_map: HashMap<String, (DeviceBuf, usize)> = HashMap::new();
+        let mut bf16_small: HashMap<String, DeviceBuf> = HashMap::new();
+        let mut pred_cb: Option<MappedPinnedBuf> = None;
+        let mut succ_cb: Option<MappedPinnedBuf> = None;
+        let mut vram_bytes = 0usize;
+        let mut host_pinned_bytes = 0usize;
+
+        for (full_name, rec) in &weights.pack().header().tensors {
+            if rec.section != "drafter" {
+                continue;
+            }
+            let raw_name = full_name.strip_prefix("drafter.").ok_or_else(|| {
+                EngineError::Invalid(format!("expected drafter. prefix on {full_name}"))
+            })?;
+            let (_, bytes) = weights.drafter_tensor_bytes(raw_name)?;
+
+            if rec.codec == CODEC_INT8_ROW {
+                if rec.shape.len() != 2 {
+                    return Err(EngineError::Invalid(format!(
+                        "drafter INT8_ROW tensor {raw_name} expected 2D, got {:?}",
+                        rec.shape
+                    )));
+                }
+                let scales_off = phonon_core::align_up(rec.shape[0] * rec.shape[1], 16);
+                let buf = upload_bytes(bytes).map_err(map_err)?;
+                vram_bytes += buf.len_bytes();
+                int8_map.insert(raw_name.to_string(), (buf, scales_off));
+            } else if raw_name == "candidate_selector.predecessor_codebook" {
+                let mut pb = alloc_pinned_mapped_bytes(bytes.len()).map_err(map_err)?;
+                pb.as_mut_slice().copy_from_slice(bytes);
+                host_pinned_bytes += pb.len_bytes();
+                pred_cb = Some(pb);
+            } else if raw_name == "candidate_selector.successor_codebook" {
+                let mut pb = alloc_pinned_mapped_bytes(bytes.len()).map_err(map_err)?;
+                pb.as_mut_slice().copy_from_slice(bytes);
+                host_pinned_bytes += pb.len_bytes();
+                succ_cb = Some(pb);
+            } else {
+                let buf = upload_bytes(bytes).map_err(map_err)?;
+                vram_bytes += buf.len_bytes();
+                bf16_small.insert(raw_name.to_string(), buf);
+            }
+        }
+
+        let pred_codebook_pinned = pred_cb.ok_or_else(|| {
+            EngineError::Invalid("drafter.candidate_selector.predecessor_codebook".into())
+        })?;
+        let succ_codebook_pinned = succ_cb.ok_or_else(|| {
+            EngineError::Invalid("drafter.candidate_selector.successor_codebook".into())
+        })?;
+
+        let tap_attn_in_layers: Vec<usize> = info.target_layer_ids.iter().map(|&id| id + 1).collect();
+        let params = DFlash2Params {
+            num_layers: info.num_hidden_layers,
+            hidden_size: info.hidden_size,
+            intermediate_size: info.intermediate_size,
+            num_q_heads: info.num_attention_heads,
+            num_kv_heads: info.num_key_value_heads,
+            head_dim: info.head_dim,
+            rms_norm_eps: info.rms_norm_eps,
+            rope_theta: info.rope_theta,
+            sliding_window: info.sliding_window,
+            conv_kernel_size: info.conv_kernel_size,
+            conv_group_size: info.conv_group_size,
+            num_tap_layers: tap_attn_in_layers.len(),
+        };
+
+        Ok(Self {
+            info,
+            params,
+            tap_attn_in_layers,
+            proj: Int8PerRowLinear::new(int8_map),
+            bf16_small,
+            pred_codebook_pinned,
+            succ_codebook_pinned,
+            vram_bytes,
+            host_pinned_bytes,
+        })
+    }
+
+    #[inline]
+    pub fn tap_slot_for_layer(&self, layer_idx: usize) -> Option<usize> {
+        self.tap_attn_in_layers.iter().position(|&l| l == layer_idx)
+    }
+}
+
+/// Per-solo-slot dynamic DFlash 2 cursor state (used by phonon-server scheduler).
+#[derive(Debug, Clone)]
+pub struct SoloDFlashState {
+    pub slot_id: usize,
+    /// Number of context tokens already ingested into kv_ring.
+    pub kv_pos: usize,
+    /// Earliest position in kv_ring containing valid K/V for this slot (0 after full prefill,
+    /// or resume position if resumed after a batch pause).
+    pub kv_valid_start: usize,
+    /// Number of newly accepted target tokens sitting at taps_dev[0..pending_ctx_len]
+    /// waiting to be ingested on the next draft pass.
+    pub pending_ctx_len: usize,
+}
+
+/// Full DFlash 2 runtime: weights, 10 MiB KV ring, scratch workspace, and
+/// single-snapshot + prefix-replay GDN/PLE rollback state.
+pub struct DFlash2Runtime {
+    pub weights: DFlash2WeightsGpu,
+    pub block_size: usize,
+    pub kv_ring: DraftKvRing,
+    pub ws: DFlash2Workspace,
+    /// Concatenated target tap hidden states [max_taps_tokens, 5 * H] f32.
+    pub taps_dev: DeviceBuf,
+    pub max_taps_tokens: usize,
+    /// Sub-chunk buffer [DFLASH2_CTX_CHUNK, 5 * H] f32 for chunked prefill ingest.
+    pub taps_sub_dev: DeviceBuf,
+    /// Noise embeddings [DFLASH2_MAX_BLOCK, H] f32.
+    pub noise_emb_dev: DeviceBuf,
+    /// Drafter final hidden states [DFLASH2_MAX_BLOCK, H] f32.
+    pub final_out_dev: DeviceBuf,
+    /// Slice final_out[1..q_len] [DFLASH2_MAX_BLOCK - 1, H] f32.
+    pub mask_hidden_dev: DeviceBuf,
+    /// Shared logits buffer [DFLASH2_MAX_BLOCK, vocab_size] f32 (draft lm_head + target verify).
+    pub verify_logits_dev: DeviceBuf,
+    pub verify_ids_dev: DeviceBuf,
+    pub verify_lps_dev: DeviceBuf,
+    /// Candidate selector scratch buffers.
+    pub cand_ids_dev: DeviceBuf,
+    pub cand_unary_dev: DeviceBuf,
+    pub h_proj_dev: DeviceBuf,
+    pub selected_ids_dev: DeviceBuf,
+    pub selected_scores_dev: DeviceBuf,
+    /// Precomputed target embedding of mask_token_id [H].
+    pub mask_emb_host: Vec<f32>,
+    /// Single pre-verify GDN snapshot per layer (62.8 MiB total across 30 GDN layers).
+    pub gdn_snap_conv: Vec<Option<DeviceBuf>>,
+    pub gdn_snap_ssm: Vec<Option<DeviceBuf>>,
+    /// Saved (qkv, a, b) for tokens 0..T-1 during verify for prefix replay on rejection (6.8 MiB).
+    pub gdn_replay_qkv: Vec<Option<DeviceBuf>>,
+    pub gdn_replay_a: Vec<Option<DeviceBuf>>,
+    pub gdn_replay_b: Vec<Option<DeviceBuf>>,
+    /// PLE conv state snapshots (DFLASH2_MAX_BLOCK slots, ~1.5 MiB total).
+    pub ple_snaps: Vec<DeviceBuf>,
+    pub total_vram_bytes: usize,
+}
+
+impl DFlash2Runtime {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        weights: DFlash2WeightsGpu,
+        block_size: usize,
+        max_taps_tokens: usize,
+        vocab_size: usize,
+        mask_emb_host: Vec<f32>,
+        gdn_layer_cfgs: &[Option<GdnConfig>],
+        ple_conv_bytes: usize,
+        stream: &CudaStream,
+    ) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let p = &weights.params;
+        let h = p.hidden_size;
+        let num_taps = p.num_tap_layers;
+        let max_b = DFLASH2_MAX_BLOCK;
+        let max_m = max_b - 1;
+        let top_k = weights.info.selector_top_k;
+        let rank = weights.info.selector_rank;
+
+        let kv_ring = DraftKvRing::alloc(
+            p.num_layers,
+            p.sliding_window,
+            p.num_kv_heads,
+            p.head_dim,
+        )
+        .map_err(map_err)?;
+
+        let ws = DFlash2Workspace::alloc(
+            DFLASH2_CTX_CHUNK,
+            max_b,
+            h,
+            p.intermediate_size,
+            p.num_q_heads,
+            p.num_kv_heads,
+            p.head_dim,
+            p.conv_kernel_size,
+            p.conv_group_size,
+        )
+        .map_err(map_err)?;
+
+        let taps_tokens = max_taps_tokens.max(max_b);
+        let taps_dev = alloc_bytes(taps_tokens * num_taps * h * 4).map_err(map_err)?;
+        let taps_sub_dev = alloc_bytes(DFLASH2_CTX_CHUNK * num_taps * h * 4).map_err(map_err)?;
+        let noise_emb_dev = alloc_bytes(max_b * h * 4).map_err(map_err)?;
+        let final_out_dev = alloc_bytes(max_b * h * 4).map_err(map_err)?;
+        let mask_hidden_dev = alloc_bytes(max_m * h * 4).map_err(map_err)?;
+        let verify_logits_dev = alloc_bytes(max_b * vocab_size * 4).map_err(map_err)?;
+        let verify_ids_dev = alloc_bytes(max_b * 5 * 4).map_err(map_err)?;
+        let verify_lps_dev = alloc_bytes(max_b * 5 * 4).map_err(map_err)?;
+        let cand_ids_dev = alloc_bytes(max_m * top_k * 4).map_err(map_err)?;
+        let cand_unary_dev = alloc_bytes(max_m * top_k * 4).map_err(map_err)?;
+        let h_proj_dev = alloc_bytes(max_m * rank * 4).map_err(map_err)?;
+        let selected_ids_dev = alloc_bytes(max_m * 4).map_err(map_err)?;
+        let selected_scores_dev = alloc_bytes(max_m * top_k * 4).map_err(map_err)?;
+
+        let mut snap_vram = 0usize;
+        let mut gdn_snap_conv = Vec::with_capacity(gdn_layer_cfgs.len());
+        let mut gdn_snap_ssm = Vec::with_capacity(gdn_layer_cfgs.len());
+        let mut gdn_replay_qkv = Vec::with_capacity(gdn_layer_cfgs.len());
+        let mut gdn_replay_a = Vec::with_capacity(gdn_layer_cfgs.len());
+        let mut gdn_replay_b = Vec::with_capacity(gdn_layer_cfgs.len());
+
+        for cfg_opt in gdn_layer_cfgs {
+            if let Some(cfg) = cfg_opt {
+                let hist = cfg.conv_kernel.saturating_sub(1);
+                let c_len = cfg.qkv_dim() * hist * 4;
+                let s_len = cfg.num_v_heads * cfg.head_k_dim * cfg.head_v_dim * 4;
+                let mut cs = alloc_bytes(c_len).map_err(map_err)?;
+                let mut ss = alloc_bytes(s_len).map_err(map_err)?;
+                memset_zero_async(&mut cs, 0, c_len, stream).map_err(map_err)?;
+                memset_zero_async(&mut ss, 0, s_len, stream).map_err(map_err)?;
+                let rqkv = alloc_bytes(max_m * cfg.qkv_dim() * 4).map_err(map_err)?;
+                let ra = alloc_bytes(max_m * cfg.num_v_heads * 4).map_err(map_err)?;
+                let rb = alloc_bytes(max_m * cfg.num_v_heads * 4).map_err(map_err)?;
+                snap_vram += c_len + s_len + rqkv.len_bytes() + ra.len_bytes() + rb.len_bytes();
+                gdn_snap_conv.push(Some(cs));
+                gdn_snap_ssm.push(Some(ss));
+                gdn_replay_qkv.push(Some(rqkv));
+                gdn_replay_a.push(Some(ra));
+                gdn_replay_b.push(Some(rb));
+            } else {
+                gdn_snap_conv.push(None);
+                gdn_snap_ssm.push(None);
+                gdn_replay_qkv.push(None);
+                gdn_replay_a.push(None);
+                gdn_replay_b.push(None);
+            }
+        }
+
+        let mut ple_snaps = Vec::with_capacity(max_b);
+        if ple_conv_bytes > 0 {
+            for _ in 0..max_b {
+                let mut ps = alloc_bytes(ple_conv_bytes).map_err(map_err)?;
+                memset_zero_async(&mut ps, 0, ple_conv_bytes, stream).map_err(map_err)?;
+                snap_vram += ple_conv_bytes;
+                ple_snaps.push(ps);
+            }
+        }
+
+        let scratch_vram = taps_dev.len_bytes()
+            + taps_sub_dev.len_bytes()
+            + noise_emb_dev.len_bytes()
+            + final_out_dev.len_bytes()
+            + mask_hidden_dev.len_bytes()
+            + verify_logits_dev.len_bytes()
+            + verify_ids_dev.len_bytes()
+            + verify_lps_dev.len_bytes()
+            + cand_ids_dev.len_bytes()
+            + cand_unary_dev.len_bytes()
+            + h_proj_dev.len_bytes()
+            + selected_ids_dev.len_bytes()
+            + selected_scores_dev.len_bytes();
+        let total_vram_bytes = weights.vram_bytes + kv_ring.vram_bytes() + scratch_vram + snap_vram;
+
+        Ok(Self {
+            weights,
+            block_size: block_size.clamp(DFLASH2_MIN_BLOCK, DFLASH2_MAX_BLOCK),
+            kv_ring,
+            ws,
+            taps_dev,
+            max_taps_tokens: taps_tokens,
+            taps_sub_dev,
+            noise_emb_dev,
+            final_out_dev,
+            mask_hidden_dev,
+            verify_logits_dev,
+            verify_ids_dev,
+            verify_lps_dev,
+            cand_ids_dev,
+            cand_unary_dev,
+            h_proj_dev,
+            selected_ids_dev,
+            selected_scores_dev,
+            mask_emb_host,
+            gdn_snap_conv,
+            gdn_snap_ssm,
+            gdn_replay_qkv,
+            gdn_replay_a,
+            gdn_replay_b,
+            ple_snaps,
+            total_vram_bytes,
+        })
+    }
+
+    /// Ingest t target tap rows currently sitting in self.taps_dev[0..t] into kv_ring
+    /// at absolute positions [end_pos - t .. end_pos).
+    pub fn ingest_taps_from_buf(
+        &mut self,
+        t: usize,
+        end_pos: usize,
+        stream: &CudaStream,
+    ) -> EngineResult<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let row_bytes = self.weights.params.num_tap_layers * self.weights.params.hidden_size * 4;
+        let start_abs = end_pos - t;
+        let mut off_tok = 0usize;
+        while off_tok < t {
+            let chunk = (t - off_tok).min(DFLASH2_CTX_CHUNK);
+            copy_d2d_async(
+                &mut self.taps_sub_dev,
+                0,
+                &self.taps_dev,
+                off_tok * row_bytes,
+                chunk * row_bytes,
+                stream,
+            )
+            .map_err(map_err)?;
+            dflash2_ingest_ctx_dev(
+                &self.weights.params,
+                &self.taps_sub_dev,
+                chunk,
+                start_abs + off_tok + chunk,
+                &self.weights.proj,
+                &self.weights.bf16_small,
+                &mut self.kv_ring,
+                &mut self.ws,
+                stream,
+            )
+            .map_err(map_err)?;
+            off_tok += chunk;
+        }
+        Ok(())
+    }
+
+    /// Run one DFlash 2 parallel block draft pass:
+    /// - Optionally ingests ctx_len (0..=8) new target tap rows from self.taps_dev[0..ctx_len]
+    ///   at positions [start_pos - ctx_len .. start_pos).
+    /// - Drafts q_len - 1 candidate tokens (q_len in 2..=block_size) anchored at anchor_id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block(
+        &mut self,
+        anchor_id: u32,
+        anchor_emb: &[f32],
+        ctx_len: usize,
+        q_len: usize,
+        start_pos: usize,
+        min_valid_pos: usize,
+        lm_head: &DenseMat,
+        vocab_size: usize,
+        stream: &CudaStream,
+    ) -> EngineResult<Vec<u32>> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        debug_assert!(q_len >= 2 && q_len <= DFLASH2_MAX_BLOCK);
+        debug_assert!(ctx_len <= DFLASH2_CTX_CHUNK);
+        let h = self.weights.params.hidden_size;
+        let m = q_len - 1;
+        let top_k = self.weights.info.selector_top_k;
+        let rank = self.weights.info.selector_rank;
+
+        let mut noise_host = Vec::with_capacity(q_len * h);
+        noise_host.extend_from_slice(anchor_emb);
+        for _ in 1..q_len {
+            noise_host.extend_from_slice(&self.mask_emb_host);
+        }
+        let noise_bytes = unsafe {
+            std::slice::from_raw_parts(noise_host.as_ptr() as *const u8, noise_host.len() * 4)
+        };
+        copy_h2d_async(&mut self.noise_emb_dev, 0, noise_bytes, stream).map_err(map_err)?;
+
+        dflash2_forward_block_bounded_dev(
+            &self.weights.params,
+            &self.taps_dev,
+            &self.noise_emb_dev,
+            ctx_len,
+            q_len,
+            start_pos,
+            min_valid_pos,
+            &self.weights.proj,
+            &self.weights.bf16_small,
+            &mut self.kv_ring,
+            &mut self.ws,
+            &mut self.final_out_dev,
+            stream,
+        )
+        .map_err(map_err)?;
+
+        copy_d2d_async(
+            &mut self.mask_hidden_dev,
+            0,
+            &self.final_out_dev,
+            h * 4,
+            m * h * 4,
+            stream,
+        )
+        .map_err(map_err)?;
+
+        lm_head.linear_dev_async(
+            &self.mask_hidden_dev,
+            &mut self.verify_logits_dev,
+            m,
+            vocab_size,
+            h,
+            stream,
+        )?;
+
+        dflash2_topk_dev(
+            &self.verify_logits_dev,
+            &mut self.cand_ids_dev,
+            &mut self.cand_unary_dev,
+            m,
+            vocab_size,
+            top_k,
+            stream,
+        )
+        .map_err(map_err)?;
+
+        let h_proj_w = self
+            .weights
+            .bf16_small
+            .get("candidate_selector.hidden_projection.weight")
+            .ok_or_else(|| {
+                EngineError::Invalid(
+                    "drafter.candidate_selector.hidden_projection.weight".into(),
+                )
+            })?;
+        linear_bf16_w_dev_async(
+            &self.mask_hidden_dev,
+            h_proj_w,
+            &mut self.h_proj_dev,
+            m,
+            rank,
+            h,
+            stream,
+        )
+        .map_err(map_err)?;
+
+        dflash2_selector_greedy_dev(
+            &self.h_proj_dev,
+            &self.cand_ids_dev,
+            &self.cand_unary_dev,
+            &self.weights.pred_codebook_pinned,
+            &self.weights.succ_codebook_pinned,
+            &mut self.selected_ids_dev,
+            Some(&mut self.selected_scores_dev),
+            m,
+            top_k,
+            rank,
+            anchor_id as i32,
+            stream,
+        )
+        .map_err(map_err)?;
+
+        let mut raw = vec![0u8; m * 4];
+        copy_d2h_async(&self.selected_ids_dev, 0, &mut raw, stream).map_err(map_err)?;
+        stream_sync(stream).map_err(map_err)?;
+        let drafts: Vec<u32> = raw
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as u32)
+            .collect();
+        Ok(drafts)
+    }
+}
+
+/// Lossless speculative acceptance for a deterministic (greedy) drafter (q(d) = 1)
+/// against any target distribution p at T > 0:
+/// - Accept draft_tok with probability p[draft_tok].
+/// - On reject, sample from p with p[draft_tok] = 0 renormalized by 1 - p[draft_tok].
+/// Preserves the exact target distribution p for every token x.
+pub fn speculative_accept_deterministic(
+    p: &[f32],
+    draft_tok: u32,
+    rng_state: &mut u64,
+) -> (bool, u32, f32) {
+    let d = draft_tok as usize;
+    let pd = p.get(d).copied().unwrap_or(0.0);
+    let u = next_f32(rng_state);
+    if u < pd {
+        return (true, draft_tok, pd.max(1e-30).ln());
+    }
+    let rem = (1.0 - pd).max(0.0);
+    if rem <= 1e-9 {
+        return (true, draft_tok, pd.max(1e-30).ln());
+    }
+    let target_u = next_f32(rng_state) * rem;
+    let mut acc = 0.0f32;
+    let mut chosen = 0usize;
+    for (i, &pi) in p.iter().enumerate() {
+        if i == d || pi <= 0.0 {
+            continue;
+        }
+        acc += pi;
+        chosen = i;
+        if acc >= target_u {
+            break;
+        }
+    }
+    let p_chosen = p.get(chosen).copied().unwrap_or(1e-30);
+    (false, chosen as u32, p_chosen.max(1e-30).ln())
+}
+
+fn next_f32(state: &mut u64) -> f32 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9e3779b97f4a7c15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    let r = x.wrapping_mul(0x2545f4914f6cdd1d);
+    ((r >> 40) as f32) / ((1u32 << 24) as f32)
+}

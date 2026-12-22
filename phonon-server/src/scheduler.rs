@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread;
 
+use phonon_engine::dflash2::SoloDFlashState;
 use phonon_engine::engine::{Engine, GenerateOpts, SoloMtpState};
 use phonon_engine::hooks::HookBus;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -259,6 +260,7 @@ fn scheduler_loop_batched(
     let mut free_slots: VecDeque<usize> = (0..max_running).collect();
     let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_running);
     let mut mtp_state: Option<SoloMtpState> = None;
+    let mut dflash_state: Option<SoloDFlashState> = None;
 
     loop {
         // 1. Drain newly arrived requests into the FIFO queue.
@@ -333,6 +335,7 @@ fn scheduler_loop_batched(
         // Dynamic MTP rule: pause whenever 2+ slots are active.
         if active.len() >= 2 {
             mtp_state = None;
+            dflash_state = None;
         }
 
         if active.is_empty() {
@@ -425,6 +428,153 @@ fn scheduler_loop_batched(
         }
 
         // Dynamic MTP path: active when exactly 1 slot is running and MTP is enabled.
+        // Drop stale dflash_state if its slot is no longer active.
+        if let Some(ref ds) = dflash_state {
+            if !active.iter().any(|s| s.slot_id == ds.slot_id) {
+                dflash_state = None;
+            }
+        }
+
+        if active.len() == 1 && decoding_indices.len() == 1 && engine.dflash_enabled() {
+            let idx = decoding_indices[0];
+            let slot_id = active[idx].slot_id;
+            let (last_tok, generated) = match active[idx].phase {
+                SlotPhase::Decoding {
+                    last_tok,
+                    generated,
+                } => (last_tok, generated),
+                _ => unreachable!(),
+            };
+            let max_toks = active[idx].gen_opts.max_tokens;
+            let sampling = active[idx].gen_opts.sampling;
+            let remaining = max_toks.saturating_sub(generated);
+
+            let primed_for_this = dflash_state.as_ref().is_some_and(|d| d.slot_id == slot_id);
+            if !primed_for_this {
+                // If fresh right after prefill (generated == 1) and taps are already captured, prime directly;
+                // otherwise (resumed after batch pause) run 1 exact B=1 step to capture fresh tap and prime.
+                if generated == 1 && engine.slot_pos(slot_id) > 0 {
+                    match engine.dflash_prime_from_last_capture(slot_id) {
+                        Ok(mut st) => {
+                            match engine.dflash_solo_decode_step(
+                                &mut st,
+                                last_tok,
+                                remaining,
+                                sampling,
+                                &mut active[idx].rng_state,
+                            ) {
+                                Ok(emitted) => {
+                                    let mut cur_gen = generated;
+                                    let mut cur_tok = last_tok;
+                                    let mut done = false;
+                                    for (tid, lp) in emitted {
+                                        let keep = active[idx].emit_token(tid, lp);
+                                        cur_gen += 1;
+                                        cur_tok = tid;
+                                        if !keep || cur_gen >= max_toks {
+                                            done = true;
+                                            break;
+                                        }
+                                    }
+                                    let pos_now = engine.slot_pos(slot_id);
+                                    if done || pos_now >= max_seq_len {
+                                        let finished = active.remove(idx);
+                                        dflash_state = None;
+                                        finish_slot(&mut engine, &mut free_slots, &mut mtp_state, finished, None);
+                                    } else {
+                                        active[idx].phase = SlotPhase::Decoding {
+                                            last_tok: cur_tok,
+                                            generated: cur_gen,
+                                        };
+                                        dflash_state = Some(st);
+                                    }
+                                }
+                                Err(e) => {
+                                    let failed = active.remove(idx);
+                                    dflash_state = None;
+                                    finish_slot(&mut engine, &mut free_slots, &mut mtp_state, failed, Some(format!("dflash decode: {e}")));
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            dflash_state = None;
+                        }
+                    }
+                } else {
+                    match engine.decode_batch_step(&[(slot_id, last_tok)], sampling.is_none()) {
+                        Ok(outs) => {
+                            let (tok_id, lp) = Engine::sample_step_out(
+                                outs.into_iter().next().unwrap(),
+                                sampling,
+                                &mut active[idx].rng_state,
+                            );
+                            let keep_going = active[idx].emit_token(tok_id, lp);
+                            let new_gen = generated + 1;
+                            let pos_now = engine.slot_pos(slot_id);
+                            if !keep_going || new_gen >= max_toks || pos_now >= max_seq_len {
+                                let finished = active.remove(idx);
+                                dflash_state = None;
+                                finish_slot(&mut engine, &mut free_slots, &mut mtp_state, finished, None);
+                            } else {
+                                active[idx].phase = SlotPhase::Decoding {
+                                    last_tok: tok_id,
+                                    generated: new_gen,
+                                };
+                                dflash_state = engine.dflash_prime_from_last_capture(slot_id).ok();
+                            }
+                        }
+                        Err(e) => {
+                            let failed = active.remove(idx);
+                            dflash_state = None;
+                            finish_slot(&mut engine, &mut free_slots, &mut mtp_state, failed, Some(format!("decode: {e}")));
+                        }
+                    }
+                }
+            } else {
+                let mut st = dflash_state.take().unwrap();
+                match engine.dflash_solo_decode_step(
+                    &mut st,
+                    last_tok,
+                    remaining,
+                    sampling,
+                    &mut active[idx].rng_state,
+                ) {
+                    Ok(emitted) => {
+                        let mut cur_gen = generated;
+                        let mut cur_tok = last_tok;
+                        let mut done = false;
+                        for (tid, lp) in emitted {
+                            let keep = active[idx].emit_token(tid, lp);
+                            cur_gen += 1;
+                            cur_tok = tid;
+                            if !keep || cur_gen >= max_toks {
+                                done = true;
+                                break;
+                            }
+                        }
+                        let pos_now = engine.slot_pos(slot_id);
+                        if done || pos_now >= max_seq_len {
+                            let finished = active.remove(idx);
+                            dflash_state = None;
+                            finish_slot(&mut engine, &mut free_slots, &mut mtp_state, finished, None);
+                        } else {
+                            active[idx].phase = SlotPhase::Decoding {
+                                last_tok: cur_tok,
+                                generated: cur_gen,
+                            };
+                            dflash_state = Some(st);
+                        }
+                    }
+                    Err(e) => {
+                        let failed = active.remove(idx);
+                        dflash_state = None;
+                        finish_slot(&mut engine, &mut free_slots, &mut mtp_state, failed, Some(format!("dflash decode: {e}")));
+                    }
+                }
+            }
+            continue;
+        }
+
         if active.len() == 1 && decoding_indices.len() == 1 && engine.mtp_enabled() {
             let idx = decoding_indices[0];
             let slot_id = active[idx].slot_id;

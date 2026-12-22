@@ -28,6 +28,8 @@ Options:
   --context <TOKENS>             Context / KV cache length in tokens (default: 8192; 131072 for 128K)
   --thinking <on|off>            Default thinking mode when request does not specify (env PHONON_THINKING; default: on)
   --progress <on|off>            Live per-request progress line on stderr (env PHONON_PROGRESS; default: on when stderr is a terminal)
+  --dflash <on|off>              DFlash 2 block speculative decoding (default: on when pack has drafter)
+  --dflash-block <4..8>          DFlash 2 block size in tokens (default: 8)
   --mtp <on|off>                 MTP speculative decoding (default: off)
   --mtp-draft <1|2|3>            MTP draft tokens per step (default: 1)
   --max-running <N>              Max concurrent requests for continuous batching (env PHONON_MAX_RUNNING; 1..=16, default: 1)
@@ -93,6 +95,8 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
     };
     let mut mtp = false;
     let mut mtp_draft = 1usize;
+    let mut dflash: Option<bool> = None;
+    let mut dflash_block = 8usize;
     let mut max_running: usize = match std::env::var("PHONON_MAX_RUNNING") {
         Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
             Ok(n) if (1..=16).contains(&n) => n,
@@ -236,6 +240,35 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                 }
                 i += 2;
             }
+            "--dflash" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("phonon-server: --dflash requires on|off");
+                    return ExitCode::from(2);
+                };
+                dflash = match val.as_str() {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => {
+                        eprintln!("phonon-server: invalid --dflash '{val}' (expected on|off)");
+                        return ExitCode::from(2);
+                    }
+                };
+                i += 2;
+            }
+            "--dflash-block" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("phonon-server: --dflash-block requires 4..=8");
+                    return ExitCode::from(2);
+                };
+                match val.parse::<usize>() {
+                    Ok(n) if (4..=8).contains(&n) => dflash_block = n,
+                    _ => {
+                        eprintln!("phonon-server: invalid --dflash-block '{val}' (expected 4..=8)");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
             "--mtp" => {
                 let Some(val) = args.get(i + 1) else {
                     eprintln!("phonon-server: --mtp requires on|off");
@@ -348,6 +381,8 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
             mtp,
             mtp_draft,
             max_running,
+            dflash,
+            dflash_block,
             ..Default::default()
         },
     ) {

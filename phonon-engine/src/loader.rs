@@ -190,6 +190,52 @@ impl EngineWeights {
         self.ngram_section_bytes
     }
 
+    pub fn has_drafter(&self) -> bool {
+        self.pack.header().drafter.is_some()
+            && self
+                .pack
+                .header()
+                .sections
+                .iter()
+                .any(|s| s.name == "drafter" && s.size > 0)
+    }
+
+    pub fn drafter_info(&self) -> Option<&phonon_core::header::DrafterInfo> {
+        self.pack.header().drafter.as_ref()
+    }
+
+    pub fn drafter_section_bytes(&self) -> usize {
+        self.pack
+            .header()
+            .sections
+            .iter()
+            .find(|s| s.name == "drafter")
+            .map(|s| s.size)
+            .unwrap_or(0)
+    }
+
+    pub fn drafter_tensor_bytes(&self, raw_name: &str) -> EngineResult<(&TensorRecord, &[u8])> {
+        let full = format!("drafter.{raw_name}");
+        let rec = self
+            .pack
+            .header()
+            .tensors
+            .get(&full)
+            .ok_or_else(|| EngineError::Invalid(full.clone()))?;
+        let sec = self
+            .pack
+            .section(&rec.section)
+            .map_err(|e| EngineError::Invalid(format!("drafter section {}: {e}", rec.section)))?;
+        let end = rec.offset + rec.size;
+        if end > sec.len() {
+            return Err(EngineError::Invalid(format!(
+                "drafter tensor {full} out of bounds ({end} > {})",
+                sec.len()
+            )));
+        }
+        Ok((rec, &sec[rec.offset..end]))
+    }
+
     pub fn has_mtp(&self) -> bool {
         self.pack
             .header()

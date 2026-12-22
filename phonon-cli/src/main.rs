@@ -31,6 +31,8 @@ pub struct CliArgs {
     pub tier: TierOpts,
     pub mtp: bool,
     pub mtp_draft: usize,
+    pub dflash: Option<bool>,
+    pub dflash_block: usize,
 }
 
 const USAGE_SHORT: &str = "Usage:
@@ -50,6 +52,8 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
     let mut kv_mode = KvMode::Nvfp4;
     let mut mtp = false;
     let mut mtp_draft = 1usize;
+    let mut dflash: Option<bool> = None;
+    let mut dflash_block = 8usize;
     let mut mode: Option<Mode> = None;
 
     let mut i = 0usize;
@@ -69,6 +73,8 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                     tier,
                     mtp,
                     mtp_draft,
+                    dflash,
+                    dflash_block,
                 });
             }
             "-V" | "--version" => {
@@ -82,6 +88,8 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                     tier,
                     mtp,
                     mtp_draft,
+                    dflash,
+                    dflash_block,
                 });
             }
             "--model" => {
@@ -121,6 +129,26 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
                     "off" => false,
                     _ => return Err(format!("invalid --mtp '{v}' (expected on|off)")),
                 };
+                i += 2;
+            }
+            "--dflash" => {
+                let val = args.get(i + 1).ok_or("--dflash requires on or off")?;
+                dflash = match val.as_str() {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    other => return Err(format!("invalid --dflash '{other}' (expected on or off)")),
+                };
+                i += 2;
+            }
+            "--dflash-block" => {
+                let v = args.get(i + 1).ok_or("--dflash-block requires 4..=8")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --dflash-block '{v}' (expected 4..=8)"))?;
+                if !(4..=8).contains(&n) {
+                    return Err(format!("invalid --dflash-block '{v}' (expected 4..=8)"));
+                }
+                dflash_block = n;
                 i += 2;
             }
             "--mtp-draft" => {
@@ -180,6 +208,8 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
         tier,
         mtp,
         mtp_draft,
+        dflash,
+        dflash_block,
     })
 }
 
@@ -195,6 +225,8 @@ Flags:
   --max-tokens <N>               Maximum generated tokens per turn (default: 64)
   --context <TOKENS>             Context / KV cache length in tokens (default: 8192; 131072 for 128K)
   --kv-cache <nvfp4|bf16>        QSA KV-cache representation (default: nvfp4)
+  --dflash <on|off>              DFlash 2 block speculative decoding (default: on when pack has drafter)
+  --dflash-block <4..8>          DFlash 2 block size in tokens (default: 8)
   --mtp <on|off>                 MTP speculative decoding (default: off)
   --mtp-draft <1|2|3>            MTP draft tokens per step (default: 1)
 {TIER_FLAGS_HELP}
@@ -240,6 +272,8 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
         mtp: cli.mtp,
         mtp_draft: cli.mtp_draft,
         max_running: 1,
+            dflash: cli.dflash,
+        dflash_block: cli.dflash_block,
     };
     let mut engine = Engine::load(&cli.model, Some(&tokenizer_dir), opts)
         .map_err(|e| format!("failed to load engine: {e}"))?;
