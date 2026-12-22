@@ -189,14 +189,13 @@ fn serve_flag_overrides_env() {
 }
 
 #[test]
-fn v1_0_top_level_form_still_works_with_hint() {
+fn v1_0_top_level_form_is_rejected() {
     let o = phonon(&["--model", "/nonexistent/m.phonon", "run", "hi"]);
     assert!(!o.status.success());
-    assert!(err(&o).contains("hint:"));
-    assert!(err(&o).contains("phonon run"));
-    assert!(err(&o).contains("not found"));
+    assert!(err(&o).contains("unknown command: --model"));
     let o = phonon(&["--nope"]);
-    assert!(err(&o).contains("--nope"));
+    assert!(!o.status.success());
+    assert!(err(&o).contains("unknown command: --nope"));
 }
 
 #[test]

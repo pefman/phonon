@@ -1,6 +1,5 @@
-//! `phonon`: the single Phonon program. Subcommands serve, chat, run, convert, inspect,
-//! verify and card. The v1.0 top-level form (`phonon --model X [run <prompt>]`) still works
-//! with a deprecation hint until v2.0.0.
+//! `phonon`: the single Phonon program. Subcommands: serve, chat, run, convert, inspect,
+//! verify and card.
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -440,12 +439,6 @@ fn main() -> ExitCode {
         "convert" | "inspect" | "verify" | "card" => return phonon_tool::main_with(&raw),
         "chat" => chat_args(&rest),
         "run" => run_args(&rest),
-        f if f.starts_with('-') => {
-            eprintln!(
-                "hint: `phonon --model <PATH> [run <prompt>]` is now `phonon chat` / `phonon run`; the old form will be removed in v2.0.0"
-            );
-            Ok(raw)
-        }
         other => {
             eprintln!("phonon: unknown command: {other}\n\n{}", top_help());
             return ExitCode::FAILURE;

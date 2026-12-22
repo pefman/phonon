@@ -2,12 +2,8 @@
 name = "phonon-tool"
 version.workspace = true
 edition = "2024"
-description = "ph — PhononPack CLI: convert / inspect / verify"
+description = "PhononPack library: convert / inspect / verify / card"
 license = "MIT"
-
-[[bin]]
-name = "ph"
-path = "src/main.rs"
 
 [dependencies]
 phonon-core = { path = "../phonon-core" }

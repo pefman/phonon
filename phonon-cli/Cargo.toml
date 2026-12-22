@@ -13,3 +13,8 @@ path = "src/main.rs"
 phonon-engine = { path = "../phonon-engine" }
 phonon-server = { path = "../phonon-server" }
 phonon-tool = { path = "../phonon-tool" }
+
+[dev-dependencies]
+phonon-convert = { path = "../phonon-convert" }
+tempfile = "3"
+serde_json = "1"

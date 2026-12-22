@@ -42,12 +42,12 @@ fn run(args: &[String]) -> phonon_core::Result<()> {
     }
     match cmd.as_str() {
         "-V" | "--version" => {
-            println!("ph {}", env!("CARGO_PKG_VERSION"));
+            println!("phonon {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "-h" | "--help" => {
             println!(
-                "ph {}
+                "phonon {}
 {USAGE}",
                 env!("CARGO_PKG_VERSION")
             );

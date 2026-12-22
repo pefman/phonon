@@ -9,6 +9,7 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 ### Breaking
 - New pack format: Phonon format v2 (`.phonon`, spec in [docs/spec/phonon-format-v2.md](docs/spec/phonon-format-v2.md)). The ready-made pack moves to [pefman/qwen4-35b-a3b-nvfp4-v2-phonon](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v2-phonon). The format v1 pack is no longer published as current; use Phonon v1.0.0 if you need it.
 - MTP speculative decoding is removed: `--mtp`, `--mtp-draft` and the MTP field in `/v1/models` are gone. DFlash 2 replaces it. Packs that still contain an MTP section load; the section is ignored.
+- Deprecated v1.0 compatibility binaries (`phonon-server`, `ph`) and the top-level `phonon --model <PATH> [run <prompt>]` form are removed. Use `phonon serve`, `phonon chat`, `phonon run`, `phonon convert`, `phonon inspect`, `phonon verify` and `phonon card`.
 
 ### Added
 - **Format v2 compact pack** (`phonon convert --profile compact`): 30.77 GiB, or 31.27 GiB with the bundled drafter, down from 41.75 GiB (-26%). INT8 per-row dense projections, FP8 E4M3 per-row hyper-connection mixing weights and an IQ4_NL n-gram table, with NVFP4 experts unchanged. Dense prefill runs as INT8 W8A8 on Blackwell tensor cores.
@@ -31,7 +32,6 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 ### Deprecated
 - Pack files not ending in `.phonon` still load with a warning; rename them to `.phonon`.
-- `phonon-server`, `ph` and the top-level form `phonon --model P [run <prompt>]` still work and print a hint; they will be removed in a later release.
 
 ### Performance
 Reference machine: RTX 5080 16 GB, 64 GB DDR4, default flags, standard suite ([log](docs/benchmarks/post-cleanup-2026-12-22.md)). Compared with 1.0.0:

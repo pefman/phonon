@@ -1,23 +1,22 @@
 use std::process::Command;
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_phonon-server")
+fn cmd() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_phonon"));
+    c.arg("serve");
+    c
 }
 
 #[test]
 fn server_cli_requires_model() {
     // Missing --model -> exit non-zero + clear error + Usage.
-    let out = Command::new(bin())
-        .args(["--port", "8080"])
-        .output()
-        .unwrap();
+    let out = cmd().args(["--port", "8080"]).output().unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--model"), "stderr: {err}");
     assert!(err.contains("Usage:"), "stderr: {err}");
 
     // Removed --pack flag -> exit non-zero + unknown argument.
-    let out = Command::new(bin())
+    let out = cmd()
         .args(["--pack", "/nonexistent/model.phonon"])
         .output()
         .unwrap();
@@ -26,7 +25,7 @@ fn server_cli_requires_model() {
     assert!(err.contains("--pack"), "stderr: {err}");
 
     // Nonexistent --model -> exit non-zero + not found.
-    let out = Command::new(bin())
+    let out = cmd()
         .args(["--model", "/nonexistent/model.phonon"])
         .output()
         .unwrap();
@@ -35,7 +34,7 @@ fn server_cli_requires_model() {
     assert!(err.contains("not found"), "stderr: {err}");
 
     // Removed --max-seq-len flag -> exit non-zero + unknown argument.
-    let out = Command::new(bin())
+    let out = cmd()
         .args([
             "--model",
             "/nonexistent/model.phonon",
@@ -49,7 +48,7 @@ fn server_cli_requires_model() {
     assert!(err.contains("--max-seq-len"), "stderr: {err}");
 
     // --help -> exit 0 and documents --model, --context, --thinking.
-    let out = Command::new(bin()).arg("--help").output().unwrap();
+    let out = cmd().arg("--help").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("--model"));
@@ -60,7 +59,7 @@ fn server_cli_requires_model() {
     assert!(stdout.contains("PHONON_THINKING"));
 
     // Invalid --thinking value -> exit non-zero.
-    let out = Command::new(bin())
+    let out = cmd()
         .args([
             "--model",
             "/nonexistent/model.phonon",
@@ -74,7 +73,7 @@ fn server_cli_requires_model() {
     assert!(err.contains("--thinking"), "stderr: {err}");
 
     // Invalid PHONON_THINKING env -> exit non-zero.
-    let out = Command::new(bin())
+    let out = cmd()
         .env("PHONON_THINKING", "bogus")
         .args(["--model", "/nonexistent/model.phonon"])
         .output()
@@ -84,7 +83,7 @@ fn server_cli_requires_model() {
     assert!(err.contains("PHONON_THINKING"), "stderr: {err}");
 
     // Valid --thinking off passes flag parsing (fails only on nonexistent model).
-    let out = Command::new(bin())
+    let out = cmd()
         .args(["--model", "/nonexistent/model.phonon", "--thinking", "off"])
         .output()
         .unwrap();
@@ -94,7 +93,7 @@ fn server_cli_requires_model() {
 
     // Removed --model-id and --kv flags must be rejected.
     for old in ["--model-id", "--kv"] {
-        let out = Command::new(bin())
+        let out = cmd()
             .args(["--model", "/nonexistent/model.phonon", old, "x"])
             .output()
             .unwrap();
@@ -105,18 +104,8 @@ fn server_cli_requires_model() {
 }
 
 #[test]
-fn compat_binary_prints_hint() {
-    let out = Command::new(bin()).arg("--version").output().unwrap();
-    assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("phonon serve"));
-}
-
-#[test]
 fn help_lists_max_running_flag() {
-    let out = std::process::Command::new(bin())
-        .arg("--help")
-        .output()
-        .unwrap();
+    let out = cmd().arg("--help").output().unwrap();
     assert!(out.status.success());
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -132,7 +121,7 @@ fn help_lists_max_running_flag() {
 #[test]
 fn invalid_max_running_is_rejected() {
     for bad in ["0", "17", "abc"] {
-        let out = std::process::Command::new(bin())
+        let out = cmd()
             .args(["--max-running", bad, "--model", "/nonexistent.phonon"])
             .output()
             .unwrap();
@@ -150,7 +139,7 @@ fn invalid_max_running_is_rejected() {
 
 #[test]
 fn invalid_max_running_env_is_rejected() {
-    let out = std::process::Command::new(bin())
+    let out = cmd()
         .env("PHONON_MAX_RUNNING", "0")
         .args(["--help"])
         .output()

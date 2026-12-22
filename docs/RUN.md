@@ -101,7 +101,7 @@ scripts/logrun.sh "harness full" scripts/harness-test.sh --full-prompt
 
 ## Older command names
 
-Before v1.1.0 Phonon shipped three programs. They still work and print a one-line hint, and they will be removed in v2.0.0:
+In v2.0.0, the older separate binaries (`phonon-server`, `ph`) and top-level `phonon --model ...` form were removed in favor of the single `phonon` subcommand interface:
 
 | Old | New |
 |---|---|
@@ -110,4 +110,3 @@ Before v1.1.0 Phonon shipped three programs. They still work and print a one-lin
 | `phonon --model P ... run "<prompt>"` | `phonon run --model P ... "<prompt>"` |
 | `ph convert` / `inspect` / `verify` / `card` | `phonon convert` / `inspect` / `verify` / `card` |
 
-`ph` is built without CUDA, so it remains the way to convert or inspect packs on a machine that has no CUDA libraries installed.

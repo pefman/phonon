@@ -29,8 +29,6 @@ This produces `target/release/phonon`, the one program you need:
 | `phonon chat` / `phonon run` | Raw-prompt REPL and one-shot generation ([RUN.md](RUN.md)) |
 | `phonon convert` / `inspect` / `verify` / `card` | Build, inspect and check `.phonon` packs |
 
-The older `phonon-server` and `ph` binaries are still built for compatibility and will be removed in v2.0.0. `ph` has no CUDA dependency, so it can convert packs on a machine without CUDA libraries.
-
 Plus `xtask` (golden suite and benchmarks, see [BENCHMARKING.md](BENCHMARKING.md)).
 
 ## Test

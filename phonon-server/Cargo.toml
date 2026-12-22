@@ -4,10 +4,6 @@ version.workspace = true
 edition = "2024"
 description = "OpenAI-compatible HTTP server for Phonon (Qwen4-35B-A3B-NVFP4)"
 
-[[bin]]
-name = "phonon-server"
-path = "src/main.rs"
-
 [dependencies]
 phonon-engine = { path = "../phonon-engine" }
 axum = "0.8"

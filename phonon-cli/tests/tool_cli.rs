@@ -1,6 +1,6 @@
-//! Task 8: `ph` CLI end-to-end against the synthetic fixture.
+//! `phonon` pack subcommands end-to-end against the synthetic fixture.
 //!
-//! Spawn-driven: every test runs the real binary (`CARGO_BIN_EXE_ph`) and
+//! Spawn-driven: every test runs the real binary (`CARGO_BIN_EXE_phonon`) and
 //! asserts on exit code + stdout/stderr, so the CLI contract (one line per
 //! error, exit 1) is tested, not just the library calls behind it.
 
@@ -8,7 +8,7 @@ use std::process::Command;
 
 use phonon_convert::fixture::build_synthetic_model;
 
-const PH: &str = env!("CARGO_BIN_EXE_ph");
+const PH: &str = env!("CARGO_BIN_EXE_phonon");
 
 struct Run {
     ok: bool,
@@ -210,21 +210,4 @@ fn convert_writes_card_and_card_command() {
 
     let bad = run(&["card", out.to_str().unwrap(), "--bogus"]);
     assert_eq!(bad.code, Some(1));
-}
-
-#[test]
-fn ph_is_cuda_free_and_prints_hint() {
-    let out = Command::new(PH)
-        .arg("--version")
-        .output()
-        .expect("spawn ph");
-    assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("phonon <command>"));
-    if let Ok(ldd) = Command::new("ldd").arg(PH).output() {
-        let libs = String::from_utf8_lossy(&ldd.stdout);
-        assert!(
-            !libs.contains("cudart") && !libs.contains("cublas"),
-            "ph links CUDA: {libs}"
-        );
-    }
 }
