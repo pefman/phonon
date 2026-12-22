@@ -574,10 +574,9 @@ struct DomainStats {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let mut v1_pack = PathBuf::from("./models/packs/qwen4-35b-a3b-nvfp4.phonon");
-    let mut v2_pack = PathBuf::from("./models/packs/qwen4-35b-a3b-nvfp4-v2.phonon");
-    let mut tokenizer =
-        PathBuf::from("./models/source/nvfp4-official/tokenizer-compat");
+    let mut v1_pack = PathBuf::from("models/packs/qwen4-35b-a3b-nvfp4.phonon");
+    let mut v2_pack = PathBuf::from("models/packs/qwen4-35b-a3b-nvfp4-v2.phonon");
+    let mut tokenizer = PathBuf::from("models/source/nvfp4-official/tokenizer-compat");
     let mut suite_path = PathBuf::from("tests/quality/prompts.json");
     let mut ref_cache_path = PathBuf::from("target/quality-v1-ref.json");
     let mut tasks_path = PathBuf::from("tests/quality/tasks.json");

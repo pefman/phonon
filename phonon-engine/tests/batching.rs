@@ -18,7 +18,8 @@ fn default_pack_path() -> PathBuf {
     if p.exists() {
         p
     } else {
-        PathBuf::from("./models/packs/qwen4-35b-a3b-nvfp4.phonon")
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../models/packs/qwen4-35b-a3b-nvfp4.phonon")
     }
 }
 
@@ -27,7 +28,8 @@ fn default_golden_path() -> PathBuf {
     if p.exists() {
         p
     } else {
-        PathBuf::from("./tests/golden/vllm-0.36.0rc1.dev461-qwen4-nvfp4/trace.json")
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/golden/vllm-0.36.0rc1.dev461-qwen4-nvfp4/trace.json")
     }
 }
 
