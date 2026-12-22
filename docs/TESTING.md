@@ -115,7 +115,8 @@ Verified in `phonon-engine/tests/batching.rs` (run serially under `/tmp/phonon-g
 - **B2 (Bitwise batch invariance):** At `N = 2` and `N = 4` (mixed prompt lengths, staggered arrivals, shrinking batches `4 -> 3 -> 2 -> 1`), every sequence in the batch produces greedy output 100% bitwise-identical to its solo `N = 1` run.
 - **B3 (Cancellation & slot reuse):** Cancelling a slot mid-decode and immediately reusing it for a new prompt causes zero state leakage and leaves uninterrupted sibling slots bit-identical to solo `N = 1`.
 - **B4 (12 GiB VRAM floor & refusal):** Simulated 12 GiB VRAM (`--max-vram 12G`) at `N = 2` and `N = 4` @ 16K context starts cleanly with the 1 GiB reserve and `>= 1,024` VRAM experts intact; over-budget `N` refuses cleanly and prints the largest fitting `--max-running`.
-- **Dynamic MTP invariance:** With `--mtp on --mtp-draft 2` and `--max-running 2`, greedy output remains 100% token-identical across `1 -> 2 -> 1` active-slot transitions (MTP active -> paused -> resumed).
+- **Dynamic DFlash 2 invariance:** On a Format v2 pack with `--dflash on` (the default) and `--max-running 2`, greedy output remains 100% token-identical across `1 -> 2 -> 1` active-slot transitions (DFlash 2 active -> paused -> resumed; `gate_dynamic_dflash_pause_resume_invariance`).
+- **DFlash 2 exactness:** `cargo test --release -p phonon-engine --test dflash2_e2e -- --ignored --nocapture` checks that DFlash 2 greedy output is token-identical to `--dflash off` at `--dflash-block 4` and `8`, and that sampling at temperature > 0 runs.
 
 ## 6c. Compact-pack quality gates (Q1 & Q2, Format v2)
 

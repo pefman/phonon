@@ -21,7 +21,9 @@ Everything runs through one program, `phonon`. The engine commands are `phonon s
 | `--kv-cache nvfp4\|bf16` | `nvfp4` | KV-cache representation |
 | `--context TOKENS` | `8192` | Context / KV-cache length; `131072` for 128K |
 | `--thinking on\|off` | `on` | Default thinking mode (env `PHONON_THINKING`) |
-| `--max-running N` | `1` | Maximum concurrent sequences in continuous batching (`1..=16`, env `PHONON_MAX_RUNNING`). At `1`, requests run sequentially. Above `1`, active requests share batched GPU decode passes with chunked prefill interleaving; startup refuses `N` that would breach the 1 GiB VRAM reserve or the 1,024-expert floor and reports the largest fitting `N`. When `--mtp on` is also set, MTP runs while 1 request is active and pauses automatically while 2+ run |
+| `--max-running N` | `1` | Maximum concurrent sequences in continuous batching (`1..=16`, env `PHONON_MAX_RUNNING`). At `1`, requests run sequentially. Above `1`, active requests share batched GPU decode passes with chunked prefill interleaving; startup refuses `N` that would breach the 1 GiB VRAM reserve or the 1,024-expert floor and reports the largest fitting `N`. DFlash 2 runs while 1 request is active and pauses automatically while 2+ run |
+| `--dflash on\|off` | `on` | DFlash 2 block speculative decoding. Needs a pack with a `drafter` section (Format v2); packs without one use normal decoding. Greedy output is identical to `off`, and sampling at temperature > 0 keeps the exact output distribution. It measures its own speed while running and falls back to one-token decoding when drafting does not pay off. It pauses while 2+ requests run under `--max-running` and resumes at 1 |
+| `--dflash-block N` | `4` | Tokens per DFlash 2 draft block (`4..=8`) |
 | `--progress on\|off` | on when stderr is a terminal | Live per-request line on stderr: a prefill bar (prompt tokens done / total), then tokens generated, live tok/s and elapsed time, replaced by a one-line summary (prompt and generated tokens, TTFT, decode tok/s, total time) when the request ends; shows queued requests. Off when stderr is a file or pipe (env `PHONON_PROGRESS`) |
 
 Endpoints:
@@ -46,6 +48,8 @@ The server also takes the tiering flags (`--vram-reserve`, `--max-vram`, `--ram-
 | `--max-tokens <N>` | `64` | Generated tokens per turn |
 | `--context <TOKENS>` | `8192` | Context / KV-cache length |
 | `--kv-cache <nvfp4\|bf16>` | `nvfp4` | KV-cache representation |
+| `--dflash <on\|off>` | `on` | DFlash 2 block speculative decoding (needs a pack with a `drafter` section) |
+| `--dflash-block <N>` | `4` | Tokens per DFlash 2 draft block (`4..=8`) |
 
 The CLI also takes the tiering flags (`--vram-reserve`, `--max-vram`, `--ram-reserve`, `--max-ram`, `--vram-experts`, `--ram-experts`, `--ngram-location`, `--ngram-cache`, `--expert-profile`, `--save-expert-profile`, `--calibrate`); see [TIERING.md](TIERING.md). `phonon chat --help` lists everything.
 

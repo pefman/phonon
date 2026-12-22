@@ -86,6 +86,7 @@ The v1 checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidi
 - **MoE models only.** Dense kernels stay (attention, embeddings, the router, shared experts). Dense models are not a target.
 - **Blackwell first.** The MoE and attention hot path is hand-written CUDA for sm_120. Dense prefill GEMMs run on cuBLAS BF16 tensor cores.
 - **Measured speed.** Each version appends a benchmark log under [docs/benchmarks/](docs/benchmarks/). Each optimization ships with the delta it actually measured.
+- **DFlash 2 speculative decoding, on by default.** On Format v2 packs a small bundled drafter proposes 4 tokens at a time and the model checks them in one pass. Greedy output is identical to normal decoding, and it switches back to one-token decoding when guessing does not pay off. `--dflash off` disables it.
 - **One open format at runtime.** The engine reads `.phonon` packs (Phonon format v1) only. Safetensors is an import source. There is no GGUF runtime in v1. The spec is [docs/spec/phonon-format-v1.md](docs/spec/phonon-format-v1.md) (CC-BY-4.0): sectioned, dual-hash (BLAKE3 and SHA-256), expert-aware.
 
 Text only, one GPU, Linux only.

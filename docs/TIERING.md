@@ -4,7 +4,7 @@ The pack is ~42 GiB; a 16 GB card cannot hold it. Phonon places weights across t
 
 | Tier | What goes there |
 |---|---|
-| **VRAM** | Dense weights (attention, embeddings, router, shared experts, MTP), workspaces, the KV cache, then as many routed experts as fit |
+| **VRAM** | Dense weights (attention, embeddings, router, shared experts, the DFlash 2 drafter on Format v2 packs), workspaces, the KV cache, then as many routed experts as fit |
 | **Pinned host RAM** | Remaining routed experts (page-locked, copied to the GPU without CPU staging), and the FP8 n-gram table if it fits |
 | **SSD** | Experts that fit nowhere else (read with `pread` into double-buffered pinned slots) and, on tight machines, the n-gram table behind an LRU row cache |
 

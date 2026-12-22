@@ -161,8 +161,7 @@ def build_server_cmd(
     port: int,
     context: int,
     kv_cache: str,
-    mtp: str = "off",
-    mtp_draft: int = 1,
+    dflash: str | None = None,
     max_running: int = 1,
     serve_args: list[str] | None = None,
 ) -> list[str]:
@@ -179,8 +178,8 @@ def build_server_cmd(
     ]
     if tokenizer is not None:
         cmd += ["--tokenizer", str(tokenizer)]
-    if mtp == "on":
-        cmd += ["--mtp", "on", "--mtp-draft", str(mtp_draft)]
+    if dflash is not None:
+        cmd += ["--dflash", dflash]
     if max_running > 1:
         cmd += ["--max-running", str(max_running)]
     if serve_args:
@@ -825,8 +824,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--label", required=True, help="Output file stem (writes <out>/<label>.md and .json)")
     p.add_argument("--out", default=str(REPO_ROOT / "docs/benchmarks"), help="Output directory")
     p.add_argument("--kv-cache", choices=("nvfp4", "bf16"), default="nvfp4")
-    p.add_argument("--mtp", choices=("on", "off"), default="off", help="MTP speculative decoding (default: off)")
-    p.add_argument("--mtp-draft", type=int, default=1, choices=(1, 2, 3), help="MTP draft length (1..3, default: 1)")
+    p.add_argument("--dflash", choices=("on", "off"), default=None, help="DFlash 2 speculative decoding (default: the server default, on)")
     p.add_argument("--max-running", type=int, default=1, help="Concurrent sequence slots (--max-running N, default: 1)")
     p.add_argument("--concurrency-only", action="store_true", help="With --suite extended, run only the c=1,2,4 concurrency matrix")
     p.add_argument("--context", type=int, default=0, help="Context length (default: 16384 standard, 36864 extended)")
@@ -846,7 +844,7 @@ def main(argv: list[str] | None = None) -> int:
     port = args.port or find_free_port()
 
     style, server_bin, cli_bin = detect_cli_style(bin_path, srv_arg)
-    server_cmd = build_server_cmd(style, server_bin, model_path, tok_path, port, context, args.kv_cache, args.mtp, args.mtp_draft, args.max_running, args.serve_arg)
+    server_cmd = build_server_cmd(style, server_bin, model_path, tok_path, port, context, args.kv_cache, args.dflash, args.max_running, args.serve_arg)
 
     if args.dry_run:
         plan = {
