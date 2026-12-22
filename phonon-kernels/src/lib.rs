@@ -353,6 +353,48 @@ mod cuda {
             is_bf16: i32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_qsa_indexer_prep_and_append_dev(
+            idx_qk: *const f32,
+            q_norm_w: *const f32,
+            k_norm_w: *const f32,
+            idx_q_out: *mut f32,
+            idx_k_fp8: *mut u8,
+            idx_k_raw_tail: *mut f32,
+            start_pos: i32,
+            t: i32,
+            rotary_dim: i32,
+            rope_theta: f64,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_qsa_gqa_sparse_dev(
+            q_in: *const f32,
+            gate_in: *const f32,
+            kv_k_codes: *const u8,
+            kv_k_scales: *const u8,
+            kv_v_codes: *const u8,
+            kv_v_scales: *const u8,
+            kv_k_bf16: *const u16,
+            kv_v_bf16: *const u16,
+            idx_q: *const f32,
+            idx_k_fp8: *const u8,
+            idx_scores: *mut f32,
+            idx_selected: *mut i32,
+            score_stride: i32,
+            block_topk: i32,
+            partial_acc: *mut f32,
+            partial_m: *mut f32,
+            partial_l: *mut f32,
+            out: *mut f32,
+            start_pos: i32,
+            t: i32,
+            nh: i32,
+            nkv: i32,
+            head_dim: i32,
+            max_splits: i32,
+            is_bf16: i32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_gdn_conv1d_silu_dev(
             qkv_in: *const f32,
             conv_state: *mut f32,
@@ -1591,6 +1633,211 @@ mod cuda {
                 out.as_mut_ptr() as *mut f32,
                 start_pos as i32,
                 t as i32,
+                nh as i32,
+                nkv as i32,
+                head_dim as i32,
+                max_splits as i32,
+                if is_bf16 { 1 } else { 0 },
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexer_prep_and_append_dev(
+        idx_qk: &DeviceBuf,
+        q_norm_w: &DeviceBuf,
+        k_norm_w: &DeviceBuf,
+        idx_q_out: &mut DeviceBuf,
+        idx_k_fp8: &mut DeviceBuf,
+        idx_k_raw_tail: &mut DeviceBuf,
+        start_pos: usize,
+        t: usize,
+        rotary_dim: usize,
+        rope_theta: f64,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_qsa_indexer_prep_and_append_dev(
+                idx_qk.as_ptr() as *const f32,
+                q_norm_w.as_ptr() as *const f32,
+                k_norm_w.as_ptr() as *const f32,
+                idx_q_out.as_mut_ptr() as *mut f32,
+                idx_k_fp8.as_mut_ptr() as *mut u8,
+                idx_k_raw_tail.as_mut_ptr() as *mut f32,
+                start_pos as i32,
+                t as i32,
+                rotary_dim as i32,
+                rope_theta,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexer_prep_and_append_row_dev(
+        idx_qk: &DeviceBuf,
+        q_norm_w: &DeviceBuf,
+        k_norm_w: &DeviceBuf,
+        idx_q_out: &mut DeviceBuf,
+        idx_k_fp8: &mut DeviceBuf,
+        idx_k_raw_tail: &mut DeviceBuf,
+        row_idx: usize,
+        start_pos: usize,
+        rotary_dim: usize,
+        rope_theta: f64,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_qsa_indexer_prep_and_append_dev(
+                (idx_qk.as_ptr() as *const f32).add(row_idx * 640),
+                q_norm_w.as_ptr() as *const f32,
+                k_norm_w.as_ptr() as *const f32,
+                idx_q_out.as_mut_ptr() as *mut f32,
+                idx_k_fp8.as_mut_ptr() as *mut u8,
+                idx_k_raw_tail.as_mut_ptr() as *mut f32,
+                start_pos as i32,
+                1,
+                rotary_dim as i32,
+                rope_theta,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_sparse_dev(
+        q_in: &DeviceBuf,
+        gate_in: &DeviceBuf,
+        kv_k_codes: Option<&DeviceBuf>,
+        kv_k_scales: Option<&DeviceBuf>,
+        kv_v_codes: Option<&DeviceBuf>,
+        kv_v_scales: Option<&DeviceBuf>,
+        kv_k_bf16: Option<&DeviceBuf>,
+        kv_v_bf16: Option<&DeviceBuf>,
+        idx_q: &DeviceBuf,
+        idx_k_fp8: &DeviceBuf,
+        idx_scores: &mut DeviceBuf,
+        idx_selected: &mut DeviceBuf,
+        score_stride: usize,
+        block_topk: usize,
+        partial_acc: &mut DeviceBuf,
+        partial_m: &mut DeviceBuf,
+        partial_l: &mut DeviceBuf,
+        out: &mut DeviceBuf,
+        start_pos: usize,
+        t: usize,
+        nh: usize,
+        nkv: usize,
+        head_dim: usize,
+        max_splits: usize,
+        is_bf16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let ptr_u8 = |b: Option<&DeviceBuf>| {
+            b.map(|x| x.as_ptr() as *const u8)
+                .unwrap_or(std::ptr::null())
+        };
+        let ptr_u16 = |b: Option<&DeviceBuf>| {
+            b.map(|x| x.as_ptr() as *const u16)
+                .unwrap_or(std::ptr::null())
+        };
+        check(unsafe {
+            phonon_qsa_gqa_sparse_dev(
+                q_in.as_ptr() as *const f32,
+                gate_in.as_ptr() as *const f32,
+                ptr_u8(kv_k_codes),
+                ptr_u8(kv_k_scales),
+                ptr_u8(kv_v_codes),
+                ptr_u8(kv_v_scales),
+                ptr_u16(kv_k_bf16),
+                ptr_u16(kv_v_bf16),
+                idx_q.as_ptr() as *const f32,
+                idx_k_fp8.as_ptr() as *const u8,
+                idx_scores.as_mut_ptr() as *mut f32,
+                idx_selected.as_mut_ptr() as *mut i32,
+                score_stride as i32,
+                block_topk as i32,
+                partial_acc.as_mut_ptr() as *mut f32,
+                partial_m.as_mut_ptr() as *mut f32,
+                partial_l.as_mut_ptr() as *mut f32,
+                out.as_mut_ptr() as *mut f32,
+                start_pos as i32,
+                t as i32,
+                nh as i32,
+                nkv as i32,
+                head_dim as i32,
+                max_splits as i32,
+                if is_bf16 { 1 } else { 0 },
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_sparse_row_dev(
+        q_in: &DeviceBuf,
+        gate_in: &DeviceBuf,
+        kv_k_codes: Option<&DeviceBuf>,
+        kv_k_scales: Option<&DeviceBuf>,
+        kv_v_codes: Option<&DeviceBuf>,
+        kv_v_scales: Option<&DeviceBuf>,
+        kv_k_bf16: Option<&DeviceBuf>,
+        kv_v_bf16: Option<&DeviceBuf>,
+        idx_q: &DeviceBuf,
+        idx_k_fp8: &DeviceBuf,
+        idx_scores: &mut DeviceBuf,
+        idx_selected: &mut DeviceBuf,
+        score_stride: usize,
+        block_topk: usize,
+        partial_acc: &mut DeviceBuf,
+        partial_m: &mut DeviceBuf,
+        partial_l: &mut DeviceBuf,
+        out: &mut DeviceBuf,
+        row_idx: usize,
+        start_pos: usize,
+        nh: usize,
+        nkv: usize,
+        head_dim: usize,
+        max_splits: usize,
+        is_bf16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let ptr_u8 = |b: Option<&DeviceBuf>| {
+            b.map(|x| x.as_ptr() as *const u8)
+                .unwrap_or(std::ptr::null())
+        };
+        let ptr_u16 = |b: Option<&DeviceBuf>| {
+            b.map(|x| x.as_ptr() as *const u16)
+                .unwrap_or(std::ptr::null())
+        };
+        let out_stride = nh * head_dim;
+        check(unsafe {
+            phonon_qsa_gqa_sparse_dev(
+                q_in.as_ptr() as *const f32,
+                gate_in.as_ptr() as *const f32,
+                ptr_u8(kv_k_codes),
+                ptr_u8(kv_k_scales),
+                ptr_u8(kv_v_codes),
+                ptr_u8(kv_v_scales),
+                ptr_u16(kv_k_bf16),
+                ptr_u16(kv_v_bf16),
+                idx_q.as_ptr() as *const f32,
+                idx_k_fp8.as_ptr() as *const u8,
+                idx_scores.as_mut_ptr() as *mut f32,
+                idx_selected.as_mut_ptr() as *mut i32,
+                score_stride as i32,
+                block_topk as i32,
+                partial_acc.as_mut_ptr() as *mut f32,
+                partial_m.as_mut_ptr() as *mut f32,
+                partial_l.as_mut_ptr() as *mut f32,
+                (out.as_mut_ptr() as *mut f32).add(row_idx * out_stride),
+                start_pos as i32,
+                1,
                 nh as i32,
                 nkv as i32,
                 head_dim as i32,
@@ -3102,6 +3349,106 @@ mod cuda {
     ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexer_prep_and_append_dev(
+        _idx_qk: &DeviceBuf,
+        _q_norm_w: &DeviceBuf,
+        _k_norm_w: &DeviceBuf,
+        _idx_q_out: &mut DeviceBuf,
+        _idx_k_fp8: &mut DeviceBuf,
+        _idx_k_raw_tail: &mut DeviceBuf,
+        _start_pos: usize,
+        _t: usize,
+        _rotary_dim: usize,
+        _rope_theta: f64,
+        _eps: f32,
+        _stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexer_prep_and_append_row_dev(
+        _idx_qk: &DeviceBuf,
+        _q_norm_w: &DeviceBuf,
+        _k_norm_w: &DeviceBuf,
+        _idx_q_out: &mut DeviceBuf,
+        _idx_k_fp8: &mut DeviceBuf,
+        _idx_k_raw_tail: &mut DeviceBuf,
+        _row_idx: usize,
+        _start_pos: usize,
+        _rotary_dim: usize,
+        _rope_theta: f64,
+        _eps: f32,
+        _stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_sparse_dev(
+        _q_in: &DeviceBuf,
+        _gate_in: &DeviceBuf,
+        _kv_k_codes: Option<&DeviceBuf>,
+        _kv_k_scales: Option<&DeviceBuf>,
+        _kv_v_codes: Option<&DeviceBuf>,
+        _kv_v_scales: Option<&DeviceBuf>,
+        _kv_k_bf16: Option<&DeviceBuf>,
+        _kv_v_bf16: Option<&DeviceBuf>,
+        _idx_q: &DeviceBuf,
+        _idx_k_fp8: &DeviceBuf,
+        _idx_scores: &mut DeviceBuf,
+        _idx_selected: &mut DeviceBuf,
+        _score_stride: usize,
+        _block_topk: usize,
+        _partial_acc: &mut DeviceBuf,
+        _partial_m: &mut DeviceBuf,
+        _partial_l: &mut DeviceBuf,
+        _out: &mut DeviceBuf,
+        _start_pos: usize,
+        _t: usize,
+        _nh: usize,
+        _nkv: usize,
+        _head_dim: usize,
+        _max_splits: usize,
+        _is_bf16: bool,
+        _stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_sparse_row_dev(
+        _q_in: &DeviceBuf,
+        _gate_in: &DeviceBuf,
+        _kv_k_codes: Option<&DeviceBuf>,
+        _kv_k_scales: Option<&DeviceBuf>,
+        _kv_v_codes: Option<&DeviceBuf>,
+        _kv_v_scales: Option<&DeviceBuf>,
+        _kv_k_bf16: Option<&DeviceBuf>,
+        _kv_v_bf16: Option<&DeviceBuf>,
+        _idx_q: &DeviceBuf,
+        _idx_k_fp8: &DeviceBuf,
+        _idx_scores: &mut DeviceBuf,
+        _idx_selected: &mut DeviceBuf,
+        _score_stride: usize,
+        _block_topk: usize,
+        _partial_acc: &mut DeviceBuf,
+        _partial_m: &mut DeviceBuf,
+        _partial_l: &mut DeviceBuf,
+        _out: &mut DeviceBuf,
+        _row_idx: usize,
+        _start_pos: usize,
+        _nh: usize,
+        _nkv: usize,
+        _head_dim: usize,
+        _max_splits: usize,
+        _is_bf16: bool,
+        _stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     pub fn gdn_conv1d_silu_dev(
         _q: &DeviceBuf,
         _cs: &mut DeviceBuf,
@@ -3729,12 +4076,13 @@ pub use cuda::{
     nvfp4_mma_tile_test_host, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,
     nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr,
     ple_dilated_conv_dev, ple_dilated_conv_row_dev, ple_dilated_conv_step_dev, ple_gate_dev,
-    qsa_gqa_dev, qsa_gqa_row_dev, qsa_prep_and_kv_append_dev, qsa_prep_and_kv_append_row_dev,
-    router_topk_softmax_dev, shared_add_hc_combine_bf16_dev, shared_add_hc_combine_fp8_row_dev,
-    shared_expert_add_dev, shared_expert_gate_up_silu_sgate_dev,
-    shared_expert_gate_up_silu_sgate_int8_row_dev, silu_mul_dev, silu_mul_host,
-    stream_begin_capture, stream_end_capture_instantiate, stream_sync, stream_wait_event, sync,
-    upload_bytes, upload_f32, w4a4_expert_host,
+    qsa_gqa_dev, qsa_gqa_row_dev, qsa_gqa_sparse_dev, qsa_gqa_sparse_row_dev,
+    qsa_indexer_prep_and_append_dev, qsa_indexer_prep_and_append_row_dev,
+    qsa_prep_and_kv_append_dev, qsa_prep_and_kv_append_row_dev, router_topk_softmax_dev,
+    shared_add_hc_combine_bf16_dev, shared_add_hc_combine_fp8_row_dev, shared_expert_add_dev,
+    shared_expert_gate_up_silu_sgate_dev, shared_expert_gate_up_silu_sgate_int8_row_dev,
+    silu_mul_dev, silu_mul_host, stream_begin_capture, stream_end_capture_instantiate, stream_sync,
+    stream_wait_event, sync, upload_bytes, upload_f32, w4a4_expert_host,
 };
 
 #[cfg(test)]

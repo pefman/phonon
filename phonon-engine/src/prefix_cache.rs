@@ -46,10 +46,14 @@ pub enum KvLayerHost {
         k_scales: Vec<u8>,
         v_codes: Vec<u8>,
         v_scales: Vec<u8>,
+        idx_k_fp8: Vec<u8>,
+        idx_k_raw_tail: Vec<u8>,
     },
     Bf16 {
         k_bf16: Vec<u8>,
         v_bf16: Vec<u8>,
+        idx_k_fp8: Vec<u8>,
+        idx_k_raw_tail: Vec<u8>,
     },
 }
 
@@ -61,8 +65,22 @@ impl KvLayerHost {
                 k_scales,
                 v_codes,
                 v_scales,
-            } => k_codes.len() + k_scales.len() + v_codes.len() + v_scales.len(),
-            KvLayerHost::Bf16 { k_bf16, v_bf16 } => k_bf16.len() + v_bf16.len(),
+                idx_k_fp8,
+                idx_k_raw_tail,
+            } => {
+                k_codes.len()
+                    + k_scales.len()
+                    + v_codes.len()
+                    + v_scales.len()
+                    + idx_k_fp8.len()
+                    + idx_k_raw_tail.len()
+            }
+            KvLayerHost::Bf16 {
+                k_bf16,
+                v_bf16,
+                idx_k_fp8,
+                idx_k_raw_tail,
+            } => k_bf16.len() + v_bf16.len() + idx_k_fp8.len() + idx_k_raw_tail.len(),
         }
     }
 }
@@ -307,6 +325,15 @@ pub fn capture_gpu_snapshot(
             continue;
         };
         let slots = seq_len * kv.num_kv_heads;
+        let idx_fp8_bytes = (seq_len / 4) * 128;
+        let mut idx_k_fp8 = vec![0u8; idx_fp8_bytes];
+        let mut idx_k_raw_tail = vec![0u8; kv.idx_k_raw_tail.len_bytes()];
+        if idx_fp8_bytes > 0 {
+            phonon_kernels::copy_d2h_async(&kv.idx_k_fp8, 0, &mut idx_k_fp8, stream)
+                .map_err(map_err)?;
+        }
+        phonon_kernels::copy_d2h_async(&kv.idx_k_raw_tail, 0, &mut idx_k_raw_tail, stream)
+            .map_err(map_err)?;
         let host = match kv.mode {
             KvMode::Nvfp4 => {
                 let c_bytes = slots * (kv.head_dim / 2);
@@ -348,6 +375,8 @@ pub fn capture_gpu_snapshot(
                     k_scales,
                     v_codes,
                     v_scales,
+                    idx_k_fp8,
+                    idx_k_raw_tail,
                 }
             }
             KvMode::Bf16 => {
@@ -358,7 +387,12 @@ pub fn capture_gpu_snapshot(
                     .map_err(map_err)?;
                 phonon_kernels::copy_d2h_async(kv.v_bf16.as_ref().unwrap(), 0, &mut v_bf16, stream)
                     .map_err(map_err)?;
-                KvLayerHost::Bf16 { k_bf16, v_bf16 }
+                KvLayerHost::Bf16 {
+                    k_bf16,
+                    v_bf16,
+                    idx_k_fp8,
+                    idx_k_raw_tail,
+                }
             }
         };
         kv_layers.push(Some(host));
@@ -427,8 +461,21 @@ pub fn restore_gpu_snapshot(
                         k_scales,
                         v_codes,
                         v_scales,
+                        idx_k_fp8,
+                        idx_k_raw_tail,
                     },
                 ) => {
+                    if !idx_k_fp8.is_empty() {
+                        phonon_kernels::copy_h2d_async(&mut kv.idx_k_fp8, 0, idx_k_fp8, stream)
+                            .map_err(map_err)?;
+                    }
+                    phonon_kernels::copy_h2d_async(
+                        &mut kv.idx_k_raw_tail,
+                        0,
+                        idx_k_raw_tail,
+                        stream,
+                    )
+                    .map_err(map_err)?;
                     phonon_kernels::copy_h2d_async(
                         kv.k_codes.as_mut().unwrap(),
                         0,
@@ -458,7 +505,26 @@ pub fn restore_gpu_snapshot(
                     )
                     .map_err(map_err)?;
                 }
-                (KvMode::Bf16, KvLayerHost::Bf16 { k_bf16, v_bf16 }) => {
+                (
+                    KvMode::Bf16,
+                    KvLayerHost::Bf16 {
+                        k_bf16,
+                        v_bf16,
+                        idx_k_fp8,
+                        idx_k_raw_tail,
+                    },
+                ) => {
+                    if !idx_k_fp8.is_empty() {
+                        phonon_kernels::copy_h2d_async(&mut kv.idx_k_fp8, 0, idx_k_fp8, stream)
+                            .map_err(map_err)?;
+                    }
+                    phonon_kernels::copy_h2d_async(
+                        &mut kv.idx_k_raw_tail,
+                        0,
+                        idx_k_raw_tail,
+                        stream,
+                    )
+                    .map_err(map_err)?;
                     phonon_kernels::copy_h2d_async(kv.k_bf16.as_mut().unwrap(), 0, k_bf16, stream)
                         .map_err(map_err)?;
                     phonon_kernels::copy_h2d_async(kv.v_bf16.as_mut().unwrap(), 0, v_bf16, stream)

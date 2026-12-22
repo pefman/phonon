@@ -145,8 +145,9 @@ fn qsa_gpu_matches_cpu_oracle_nvfp4_and_bf16_and_split_kv() {
 
     let q_nw: Vec<f32> = (0..hd).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
     let k_nw: Vec<f32> = (0..hd).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
-    let w_gpu = QsaWeightsGpu::upload(&q_nw, &k_nw).expect("QsaWeightsGpu");
-    let mut ws = QsaGpuWorkspace::new(cfg, 512).expect("QsaGpuWorkspace");
+    let w_gpu =
+        QsaWeightsGpu::upload(&q_nw, &k_nw, &[0.0f32; 128], &[0.0f32; 128]).expect("QsaWeightsGpu");
+    let mut ws = QsaGpuWorkspace::new(cfg, 512, 4096).expect("QsaGpuWorkspace");
 
     for mode in [KvMode::Nvfp4, KvMode::Bf16] {
         let mut cpu_kv = KvCache::new(mode, nkv, hd, 1024, 4, 128);
@@ -222,8 +223,9 @@ fn qsa_gpu_short_decode_and_chunk2048_parity() {
 
     let q_nw: Vec<f32> = (0..hd).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
     let k_nw: Vec<f32> = (0..hd).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
-    let w_gpu = QsaWeightsGpu::upload(&q_nw, &k_nw).expect("QsaWeightsGpu");
-    let mut ws = QsaGpuWorkspace::new(cfg, 2048).expect("QsaGpuWorkspace");
+    let w_gpu =
+        QsaWeightsGpu::upload(&q_nw, &k_nw, &[0.0f32; 128], &[0.0f32; 128]).expect("QsaWeightsGpu");
+    let mut ws = QsaGpuWorkspace::new(cfg, 2048, 8192).expect("QsaGpuWorkspace");
 
     // 1. Short-context decode (T=1, causal_len < 128) exercises direct_warp kernel.
     {

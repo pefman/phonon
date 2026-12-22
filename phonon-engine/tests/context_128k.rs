@@ -28,9 +28,14 @@ fn kv_cache_128k_full_span_split_kv_decode() {
     println!("Allocated 10x 128K NVFP4 KvCacheGpu = {:.1} MiB", kv_mib);
     assert!(kv_mib < 1024.0);
 
-    let qw =
-        QsaWeightsGpu::upload(&vec![0.0f32; cfg.head_dim], &vec![0.0f32; cfg.head_dim]).unwrap();
-    let mut ws = QsaGpuWorkspace::new(cfg, 512).unwrap();
+    let qw = QsaWeightsGpu::upload(
+        &vec![0.0f32; cfg.head_dim],
+        &vec![0.0f32; cfg.head_dim],
+        &[0.0f32; 128],
+        &[0.0f32; 128],
+    )
+    .unwrap();
+    let mut ws = QsaGpuWorkspace::new(cfg, 512, 131072).unwrap();
 
     // Populate layer 0 across all 131,072 positions using 512-token chunks (256 chunks -> pos 0..131071)
     let q_gate_1 = vec![0.1f32; cfg.num_heads * 2 * cfg.head_dim];

@@ -246,14 +246,23 @@ use crate::{EngineError, EngineResult};
 pub struct QsaWeightsGpu {
     pub q_norm_w: DeviceBuf,
     pub k_norm_w: DeviceBuf,
+    pub idx_q_norm_w: DeviceBuf,
+    pub idx_k_norm_w: DeviceBuf,
 }
 
 impl QsaWeightsGpu {
-    pub fn upload(q_norm_w: &[f32], k_norm_w: &[f32]) -> EngineResult<Self> {
+    pub fn upload(
+        q_norm_w: &[f32],
+        k_norm_w: &[f32],
+        idx_q_norm_w: &[f32],
+        idx_k_norm_w: &[f32],
+    ) -> EngineResult<Self> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         Ok(Self {
             q_norm_w: upload_f32(q_norm_w).map_err(map_err)?,
             k_norm_w: upload_f32(k_norm_w).map_err(map_err)?,
+            idx_q_norm_w: upload_f32(idx_q_norm_w).map_err(map_err)?,
+            idx_k_norm_w: upload_f32(idx_k_norm_w).map_err(map_err)?,
         })
     }
 }
@@ -272,15 +281,31 @@ pub struct QsaGpuWorkspace {
     partial_m_dev: DeviceBuf,
     partial_l_dev: DeviceBuf,
     pinned_out: PinnedBuf,
+    /// Indexer projection output [max_chunk_tokens, 640] f32.
+    pub idx_qk_dev: DeviceBuf,
+    /// Normed + RoPE'd indexer Q [max_chunk_tokens, 4, 128] f32.
+    idx_q_dev: DeviceBuf,
+    /// Indexer block scores [max_rows, score_stride] f32.
+    idx_scores_dev: DeviceBuf,
+    /// Selected top-512 block indices [max_rows, block_topk] i32.
+    idx_selected_dev: DeviceBuf,
+    pub score_stride: usize,
+    pub indexer_enabled: bool,
 }
 
 impl QsaGpuWorkspace {
-    pub fn new(cfg: QsaConfig, max_chunk_tokens: usize) -> EngineResult<Self> {
+    pub fn new(cfg: QsaConfig, max_chunk_tokens: usize, max_seq_len: usize) -> EngineResult<Self> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let stream = create_stream().map_err(map_err)?;
         let max_splits = 64usize;
         let q_elems = max_chunk_tokens * cfg.num_heads * cfg.head_dim;
         let kv_elems = max_chunk_tokens * cfg.num_kv_heads * cfg.head_dim;
+        let indexer_enabled = std::env::var("PHONON_NO_QSA_INDEXER").is_err();
+        let group = (cfg.num_heads / cfg.num_kv_heads).max(1);
+        let bq_tok = (64 / group).max(1);
+        let max_rows = max_chunk_tokens.div_ceil(bq_tok).max(8);
+        let score_stride = max_seq_len.div_ceil(cfg.indexer_compress_ratio).max(1);
+        let block_topk = cfg.block_topk().max(1);
         Ok(Self {
             max_chunk_tokens,
             max_splits,
@@ -296,6 +321,12 @@ impl QsaGpuWorkspace {
             partial_m_dev: alloc_bytes(cfg.num_heads * max_splits * 4).map_err(map_err)?,
             partial_l_dev: alloc_bytes(cfg.num_heads * max_splits * 4).map_err(map_err)?,
             pinned_out: alloc_pinned_bytes(q_elems * 4).map_err(map_err)?,
+            idx_qk_dev: alloc_bytes(max_chunk_tokens * 640 * 4).map_err(map_err)?,
+            idx_q_dev: alloc_bytes(max_chunk_tokens * 512 * 4).map_err(map_err)?,
+            idx_scores_dev: alloc_bytes(max_rows * score_stride * 4).map_err(map_err)?,
+            idx_selected_dev: alloc_bytes(max_rows * block_topk * 4).map_err(map_err)?,
+            score_stride,
+            indexer_enabled,
         })
     }
 
@@ -458,29 +489,79 @@ impl QsaGpuWorkspace {
 
         kv.seq_len = start_pos + 1;
 
-        phonon_kernels::qsa_gqa_row_dev(
-            &self.q_rot_dev,
-            &self.gate_dev,
-            kv.k_codes.as_ref(),
-            kv.k_scales.as_ref(),
-            kv.v_codes.as_ref(),
-            kv.v_scales.as_ref(),
-            kv.k_bf16.as_ref(),
-            kv.v_bf16.as_ref(),
-            &mut self.partial_acc_dev,
-            &mut self.partial_m_dev,
-            &mut self.partial_l_dev,
-            out_dev,
-            row_idx,
-            start_pos,
-            cfg.num_heads,
-            cfg.num_kv_heads,
-            cfg.head_dim,
-            self.max_splits,
-            is_bf16,
-            stream,
-        )
-        .map_err(map_err)
+        if self.indexer_enabled {
+            let idx_rotary_dim =
+                ((cfg.indexer_head_dim as f32) * cfg.partial_rotary_factor).round() as usize;
+            phonon_kernels::qsa_indexer_prep_and_append_row_dev(
+                &self.idx_qk_dev,
+                &w.idx_q_norm_w,
+                &w.idx_k_norm_w,
+                &mut self.idx_q_dev,
+                &mut kv.idx_k_fp8,
+                &mut kv.idx_k_raw_tail,
+                row_idx,
+                start_pos,
+                idx_rotary_dim,
+                cfg.rope_theta,
+                cfg.rms_norm_eps,
+                stream,
+            )
+            .map_err(map_err)?;
+
+            phonon_kernels::qsa_gqa_sparse_row_dev(
+                &self.q_rot_dev,
+                &self.gate_dev,
+                kv.k_codes.as_ref(),
+                kv.k_scales.as_ref(),
+                kv.v_codes.as_ref(),
+                kv.v_scales.as_ref(),
+                kv.k_bf16.as_ref(),
+                kv.v_bf16.as_ref(),
+                &self.idx_q_dev,
+                &kv.idx_k_fp8,
+                &mut self.idx_scores_dev,
+                &mut self.idx_selected_dev,
+                self.score_stride,
+                cfg.block_topk(),
+                &mut self.partial_acc_dev,
+                &mut self.partial_m_dev,
+                &mut self.partial_l_dev,
+                out_dev,
+                row_idx,
+                start_pos,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                self.max_splits,
+                is_bf16,
+                stream,
+            )
+            .map_err(map_err)
+        } else {
+            phonon_kernels::qsa_gqa_row_dev(
+                &self.q_rot_dev,
+                &self.gate_dev,
+                kv.k_codes.as_ref(),
+                kv.k_scales.as_ref(),
+                kv.v_codes.as_ref(),
+                kv.v_scales.as_ref(),
+                kv.k_bf16.as_ref(),
+                kv.v_bf16.as_ref(),
+                &mut self.partial_acc_dev,
+                &mut self.partial_m_dev,
+                &mut self.partial_l_dev,
+                out_dev,
+                row_idx,
+                start_pos,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                self.max_splits,
+                is_bf16,
+                stream,
+            )
+            .map_err(map_err)
+        }
     }
 
     pub fn forward_chunk_dev(
@@ -540,26 +621,110 @@ impl QsaGpuWorkspace {
 
         kv.seq_len = start_pos + t;
 
-        qsa_gqa_dev(
-            &self.q_rot_dev,
-            &self.gate_dev,
-            kv.k_codes.as_ref(),
-            kv.k_scales.as_ref(),
-            kv.v_codes.as_ref(),
-            kv.v_scales.as_ref(),
-            kv.k_bf16.as_ref(),
-            kv.v_bf16.as_ref(),
-            &mut self.partial_acc_dev,
-            &mut self.partial_m_dev,
-            &mut self.partial_l_dev,
-            out_dev,
+        if self.indexer_enabled {
+            let idx_rotary_dim =
+                ((cfg.indexer_head_dim as f32) * cfg.partial_rotary_factor).round() as usize;
+            phonon_kernels::qsa_indexer_prep_and_append_dev(
+                &self.idx_qk_dev,
+                &w.idx_q_norm_w,
+                &w.idx_k_norm_w,
+                &mut self.idx_q_dev,
+                &mut kv.idx_k_fp8,
+                &mut kv.idx_k_raw_tail,
+                start_pos,
+                t,
+                idx_rotary_dim,
+                cfg.rope_theta,
+                cfg.rms_norm_eps,
+                stream,
+            )
+            .map_err(map_err)?;
+
+            phonon_kernels::qsa_gqa_sparse_dev(
+                &self.q_rot_dev,
+                &self.gate_dev,
+                kv.k_codes.as_ref(),
+                kv.k_scales.as_ref(),
+                kv.v_codes.as_ref(),
+                kv.v_scales.as_ref(),
+                kv.k_bf16.as_ref(),
+                kv.v_bf16.as_ref(),
+                &self.idx_q_dev,
+                &kv.idx_k_fp8,
+                &mut self.idx_scores_dev,
+                &mut self.idx_selected_dev,
+                self.score_stride,
+                cfg.block_topk(),
+                &mut self.partial_acc_dev,
+                &mut self.partial_m_dev,
+                &mut self.partial_l_dev,
+                out_dev,
+                start_pos,
+                t,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                self.max_splits,
+                is_bf16,
+                stream,
+            )
+            .map_err(map_err)
+        } else {
+            qsa_gqa_dev(
+                &self.q_rot_dev,
+                &self.gate_dev,
+                kv.k_codes.as_ref(),
+                kv.k_scales.as_ref(),
+                kv.v_codes.as_ref(),
+                kv.v_scales.as_ref(),
+                kv.k_bf16.as_ref(),
+                kv.v_bf16.as_ref(),
+                &mut self.partial_acc_dev,
+                &mut self.partial_m_dev,
+                &mut self.partial_l_dev,
+                out_dev,
+                start_pos,
+                t,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                self.max_splits,
+                is_bf16,
+                stream,
+            )
+            .map_err(map_err)
+        }
+    }
+
+    /// Re-run indexer K compression on n_kept tokens during DFlash 2 rollback.
+    pub fn replay_indexer_k_dev(
+        &mut self,
+        cfg: &QsaConfig,
+        kv: &mut KvCacheGpu,
+        w: &QsaWeightsGpu,
+        saved_idx_qk: &DeviceBuf,
+        start_pos: usize,
+        n_kept: usize,
+        stream: &CudaStream,
+    ) -> EngineResult<()> {
+        if !self.indexer_enabled || n_kept == 0 {
+            return Ok(());
+        }
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let idx_rotary_dim =
+            ((cfg.indexer_head_dim as f32) * cfg.partial_rotary_factor).round() as usize;
+        phonon_kernels::qsa_indexer_prep_and_append_dev(
+            saved_idx_qk,
+            &w.idx_q_norm_w,
+            &w.idx_k_norm_w,
+            &mut self.idx_q_dev,
+            &mut kv.idx_k_fp8,
+            &mut kv.idx_k_raw_tail,
             start_pos,
-            t,
-            cfg.num_heads,
-            cfg.num_kv_heads,
-            cfg.head_dim,
-            self.max_splits,
-            is_bf16,
+            n_kept,
+            idx_rotary_dim,
+            cfg.rope_theta,
+            cfg.rms_norm_eps,
             stream,
         )
         .map_err(map_err)

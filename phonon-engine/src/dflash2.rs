@@ -276,6 +276,10 @@ pub struct DFlash2Runtime {
     pub gdn_replay_b: Vec<Option<DeviceBuf>>,
     /// PLE conv state snapshots (DFLASH2_MAX_BLOCK slots, ~1.5 MiB total).
     pub ple_snaps: Vec<DeviceBuf>,
+    /// Pre-verify QSA indexer raw tail snapshots (2 KiB per QSA layer).
+    pub qsa_idx_tail_snap: Vec<Option<DeviceBuf>>,
+    /// Saved verify idx_qk [DFLASH2_MAX_BLOCK, 640] f32 per QSA layer for exact rollback (~20 KiB/layer).
+    pub qsa_idx_replay_qk: Vec<Option<DeviceBuf>>,
     pub total_vram_bytes: usize,
 }
 
@@ -352,6 +356,8 @@ impl DFlash2Runtime {
         let mut gdn_replay_qkv = Vec::with_capacity(gdn_layer_cfgs.len());
         let mut gdn_replay_a = Vec::with_capacity(gdn_layer_cfgs.len());
         let mut gdn_replay_b = Vec::with_capacity(gdn_layer_cfgs.len());
+        let mut qsa_idx_tail_snap = Vec::with_capacity(gdn_layer_cfgs.len());
+        let mut qsa_idx_replay_qk = Vec::with_capacity(gdn_layer_cfgs.len());
 
         for cfg_opt in gdn_layer_cfgs {
             if let Some(cfg) = cfg_opt {
@@ -371,12 +377,19 @@ impl DFlash2Runtime {
                 gdn_replay_qkv.push(Some(rqkv));
                 gdn_replay_a.push(Some(ra));
                 gdn_replay_b.push(Some(rb));
+                qsa_idx_tail_snap.push(None);
+                qsa_idx_replay_qk.push(None);
             } else {
                 gdn_snap_conv.push(None);
                 gdn_snap_ssm.push(None);
                 gdn_replay_qkv.push(None);
                 gdn_replay_a.push(None);
                 gdn_replay_b.push(None);
+                let tb = alloc_bytes(4 * 128 * 4).map_err(map_err)?;
+                let rb = alloc_bytes(max_b * 640 * 4).map_err(map_err)?;
+                snap_vram += tb.len_bytes() + rb.len_bytes();
+                qsa_idx_tail_snap.push(Some(tb));
+                qsa_idx_replay_qk.push(Some(rb));
             }
         }
 
@@ -433,6 +446,8 @@ impl DFlash2Runtime {
             gdn_replay_a,
             gdn_replay_b,
             ple_snaps,
+            qsa_idx_tail_snap,
+            qsa_idx_replay_qk,
             total_vram_bytes,
         })
     }

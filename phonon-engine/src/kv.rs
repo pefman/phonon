@@ -280,6 +280,10 @@ pub struct KvCacheGpu {
     pub v_scales: Option<DeviceBuf>,
     pub k_bf16: Option<DeviceBuf>,
     pub v_bf16: Option<DeviceBuf>,
+    /// Compressed FP8 E4M3 indexer keys: [(max_seq_len + 3) / 4, 128] bytes.
+    pub idx_k_fp8: DeviceBuf,
+    /// Trailing incomplete block raw indexer keys: [4, 128] f32.
+    pub idx_k_raw_tail: DeviceBuf,
     pub total_vram_bytes: usize,
 }
 
@@ -292,6 +296,12 @@ impl KvCacheGpu {
     ) -> EngineResult<Self> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let slots = max_seq_len * num_kv_heads;
+        let idx_blocks = max_seq_len.div_ceil(4).max(1);
+        let idx_fp8_bytes = idx_blocks * 128;
+        let idx_tail_bytes = 4 * 128 * 4;
+        let idx_k_fp8 = alloc_bytes(idx_fp8_bytes).map_err(map_err)?;
+        let idx_k_raw_tail = alloc_bytes(idx_tail_bytes).map_err(map_err)?;
+        let idx_bytes = idx_fp8_bytes + idx_tail_bytes;
         match mode {
             KvMode::Nvfp4 => {
                 let c_bytes = slots * (head_dim / 2);
@@ -312,7 +322,9 @@ impl KvCacheGpu {
                     v_scales: Some(v_scales),
                     k_bf16: None,
                     v_bf16: None,
-                    total_vram_bytes: 2 * (c_bytes + s_bytes),
+                    idx_k_fp8,
+                    idx_k_raw_tail,
+                    total_vram_bytes: 2 * (c_bytes + s_bytes) + idx_bytes,
                 })
             }
             KvMode::Bf16 => {
@@ -331,7 +343,9 @@ impl KvCacheGpu {
                     v_scales: None,
                     k_bf16: Some(k_bf16),
                     v_bf16: Some(v_bf16),
-                    total_vram_bytes: 2 * b_bytes,
+                    idx_k_fp8,
+                    idx_k_raw_tail,
+                    total_vram_bytes: 2 * b_bytes + idx_bytes,
                 })
             }
         }

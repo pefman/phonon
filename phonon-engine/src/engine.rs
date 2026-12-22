@@ -434,7 +434,11 @@ impl Engine {
             None
         };
         let qsa_ws = if use_gpu_attn {
-            Some(QsaGpuWorkspace::new(qsa_cfg, prefill_chunk)?)
+            Some(QsaGpuWorkspace::new(
+                qsa_cfg,
+                prefill_chunk,
+                opts.max_seq_len,
+            )?)
         } else {
             None
         };
@@ -465,6 +469,8 @@ impl Engine {
                         let qw = QsaWeightsGpu::upload(
                             f32_weights.get(&q.q_norm).unwrap(),
                             f32_weights.get(&q.k_norm).unwrap(),
+                            f32_weights.get(&q.indexer_q_layernorm).unwrap(),
+                            f32_weights.get(&q.indexer_k_layernorm).unwrap(),
                         )?;
                         gdn_weights_gpu.push(None);
                         qsa_weights_gpu.push(Some(qw));
@@ -1580,6 +1586,20 @@ impl Engine {
                 .as_mut()
                 .expect("DFlash runtime must be initialized for DFlashVerify");
             for li in 0..num_layers {
+                if let (Some(kv), Some(ts)) = (
+                    slot.kv_caches_gpu[li].as_ref(),
+                    df.qsa_idx_tail_snap[li].as_mut(),
+                ) {
+                    phonon_kernels::copy_d2d_async(
+                        ts,
+                        0,
+                        &kv.idx_k_raw_tail,
+                        0,
+                        kv.idx_k_raw_tail.len_bytes(),
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                }
                 if let (Some(st), Some(sc), Some(ss)) = (
                     slot.gdn_states_gpu[li].as_ref(),
                     df.gdn_snap_conv[li].as_mut(),
@@ -1994,6 +2014,30 @@ impl Engine {
                             h,
                             &chain.stream,
                         )?;
+                        if qsa_ws.indexer_enabled {
+                            get_mat(&q.indexer_qk_proj)?.linear_dev_async(
+                                &chain.block_in_dev,
+                                &mut qsa_ws.idx_qk_dev,
+                                t,
+                                640,
+                                h,
+                                &chain.stream,
+                            )?;
+                            if is_dflash_verify
+                                && let Some(df) = self.dflash.as_mut()
+                                && let Some(rb) = df.qsa_idx_replay_qk[li].as_mut()
+                            {
+                                phonon_kernels::copy_d2d_async(
+                                    rb,
+                                    0,
+                                    &qsa_ws.idx_qk_dev,
+                                    0,
+                                    t * 640 * 4,
+                                    &chain.stream,
+                                )
+                                .map_err(map_err)?;
+                            }
+                        }
                         qsa_ws.forward_chunk_dev(
                             &qsa_cfg,
                             slot.kv_caches_gpu[li].as_mut().unwrap(),
@@ -2492,8 +2536,39 @@ impl Engine {
         let df = self.dflash.as_mut().unwrap();
 
         slot.decode_gdn_pre_router.clear();
-        for kv in slot.kv_caches_gpu.iter_mut().flatten() {
-            kv.seq_len = new_len;
+        let qsa_cfg_rb = QsaConfig::qwen4_default();
+        let qsa_ws_rb = self.qsa_ws.as_mut().unwrap();
+        for (li, kv_opt) in slot.kv_caches_gpu.iter_mut().enumerate() {
+            if let Some(kv) = kv_opt {
+                kv.seq_len = new_len;
+                if qsa_ws_rb.indexer_enabled
+                    && let (Some(ts), Some(rb), Some(qw)) = (
+                        df.qsa_idx_tail_snap[li].as_ref(),
+                        df.qsa_idx_replay_qk[li].as_ref(),
+                        self.qsa_weights_gpu[li].as_ref(),
+                    )
+                {
+                    let tail_bytes = kv.idx_k_raw_tail.len_bytes();
+                    phonon_kernels::copy_d2d_async(
+                        &mut kv.idx_k_raw_tail,
+                        0,
+                        ts,
+                        0,
+                        tail_bytes,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    qsa_ws_rb.replay_indexer_k_dev(
+                        &qsa_cfg_rb,
+                        kv,
+                        qw,
+                        rb,
+                        start_pos,
+                        n_kept,
+                        &chain.stream,
+                    )?;
+                }
+            }
         }
 
         if let Some(ple_gpu) = slot.ple_state_gpu.as_mut() {
@@ -3570,6 +3645,16 @@ impl Engine {
                         h,
                         &chain.stream,
                     )?;
+                    if qsa_ws.indexer_enabled {
+                        get_mat(&q.indexer_qk_proj)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut qsa_ws.idx_qk_dev,
+                            t,
+                            640,
+                            h,
+                            &chain.stream,
+                        )?;
+                    }
                     let qsa_w = self.qsa_weights_gpu[li].as_ref().unwrap();
                     for (row_idx, &(slot_id, _)) in items.iter().enumerate() {
                         let start_pos = self.slots[slot_id].pos_cursor;
