@@ -677,7 +677,7 @@ impl Engine {
             let reserve = opts.tier.vram_reserve_mib * MIB;
             let ws_mib_pre = if prefill_chunk > 1024 { 720 } else { 290 };
             let base_used_pre = dense_vram_bytes + attn_vram_bytes + (ws_mib_pre + 260) * MIB;
-            let dflash_est = 390 * MIB;
+            let dflash_est = 370 * MIB;
             let avail_for_experts_with_df = if opts.tier.max_vram_mib.is_some() {
                 effective_total
                     .saturating_sub(base_used_pre + total_kv_budget + reserve + dflash_est)
@@ -731,7 +731,7 @@ impl Engine {
                 let df_rt = DFlash2Runtime::new(
                     df_w,
                     block_sz,
-                    512,
+                    64,
                     reg.dims.vocab_size,
                     mask_emb,
                     &gdn_layer_cfgs,
