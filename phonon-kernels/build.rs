@@ -24,6 +24,7 @@ const SRCS: &[(&str, bool)] = &[
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=src/pdl.cuh");
     for (src, _) in SRCS {
         println!("cargo::rerun-if-changed={src}");
     }
