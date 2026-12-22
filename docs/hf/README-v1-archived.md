@@ -1,8 +1,11 @@
 ---
 license: apache-2.0
-base_model:
-  - Qwen/Qwen4-35B-A3B
-  - nvidia/Qwen4-35B-A3B-NVFP4
+base_model: nvidia/Qwen4-35B-A3B-NVFP4
+base_model_relation: quantized
+library_name: phonon
+language:
+  - en
+new_version: pefman/qwen4-35b-a3b-nvfp4-v2-phonon
 pipeline_tag: text-generation
 tags:
   - phonon
@@ -17,7 +20,7 @@ tags:
 
 > **This pack is superseded.** Use **[pefman/qwen4-35b-a3b-nvfp4-v2-phonon](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v2-phonon)** with Phonon 2.0.0 or later. The format v2 pack is smaller (31.27 GiB vs 41.75 GiB) and includes the DFlash 2 speculative-decoding drafter.
 
-This repository holds the **Phonon format v1** (§.phonon§) pack of [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4), custom built for the [Phonon](https://github.com/pefman/phonon) inference engine. It is kept online, unchanged, so existing links and downloads keep working. It receives no further updates.
+This repository holds the **Phonon format v1** (§.phonon§) pack of [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (based on [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)), custom built for the [Phonon](https://github.com/pefman/phonon) inference engine. It is kept online, unchanged, so existing links and downloads keep working. It receives no further updates.
 
 ## Using this pack
 
