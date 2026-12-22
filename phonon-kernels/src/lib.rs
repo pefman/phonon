@@ -1147,10 +1147,16 @@ mod cuda {
 
     pub fn stream_sync_poll(event: &CudaEvent, stream: &CudaStream) -> Result<(), CudaError> {
         event_record(event, stream)?;
-        while !event_query(event)? {
+        // Brief spin (~150-250 us) catches fast T=1..4 decode router syncs without OS wakeup
+        // latency, then falls back to blocking stream_sync so long kernels / prefill / multi-user
+        // contention do not burn a CPU core.
+        for _ in 0..512u32 {
+            if event_query(event)? {
+                return Ok(());
+            }
             std::hint::spin_loop();
         }
-        Ok(())
+        stream_sync(stream)
     }
 
     pub fn copy_h2d_async(

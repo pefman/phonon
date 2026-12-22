@@ -1934,9 +1934,14 @@ impl Engine {
                     }
                 }
             }
-            // Fast event-query poll for router top-8 D2H (avoids blocking OS sleep in cudaStreamSynchronize).
-            phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
-                .map_err(map_err)?;
+            // Fast event-query poll for small decode/verify chunks; blocking sync for prefill (t > 4)
+            // so concurrent server/HTTP threads are not starved during multi-millisecond prefill layers.
+            if t <= 4 {
+                phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
+                    .map_err(map_err)?;
+            } else {
+                phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+            }
 
             let routed_ids_slice = unsafe {
                 std::slice::from_raw_parts(
@@ -3576,7 +3581,12 @@ impl Engine {
                 &chain.stream,
             )
             .map_err(map_err)?;
-            phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+            if t <= 4 {
+                phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
+                    .map_err(map_err)?;
+            } else {
+                phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+            }
 
             let routed_ids_slice = unsafe {
                 std::slice::from_raw_parts(
@@ -3722,54 +3732,119 @@ impl Engine {
             .batch_logits_dev
             .as_mut()
             .ok_or_else(|| EngineError::Invalid("batch_logits_dev not allocated".into()))?;
-        get_mat(&self.reg.lm_head)?.linear_dev_async(
-            &chain.block_in_dev,
-            batch_logits,
-            t,
-            vocab_size,
-            h,
-            &chain.stream,
-        )?;
-
+        let lm_mat = get_mat(&self.reg.lm_head)?;
         if fast_greedy {
             let batch_ids = chain.batch_ids_dev.as_mut().unwrap();
             let batch_lps = chain.batch_lps_dev.as_mut().unwrap();
-            for row in 0..t {
-                phonon_kernels::argmax_top5_row_dev(
-                    batch_logits,
-                    row * vocab_size,
+            if let DenseMat::VramInt8Row { buf, scales_off } = lm_mat
+                && t <= 4
+                && (h & 15) == 0
+            {
+                phonon_kernels::lm_head_int8_row_argmax_top5_dev(
+                    &chain.block_in_dev,
+                    buf,
+                    *scales_off,
                     &mut chain.argmax_scratch_dev,
                     batch_ids,
-                    row * 5,
                     batch_lps,
+                    t,
                     vocab_size,
+                    h,
                     &chain.stream,
                 )
                 .map_err(map_err)?;
+            } else {
+                lm_mat.linear_dev_async(
+                    &chain.block_in_dev,
+                    batch_logits,
+                    t,
+                    vocab_size,
+                    h,
+                    &chain.stream,
+                )?;
+                for row in 0..t {
+                    phonon_kernels::argmax_top5_row_dev(
+                        batch_logits,
+                        row * vocab_size,
+                        &mut chain.argmax_scratch_dev,
+                        batch_ids,
+                        row * 5,
+                        batch_lps,
+                        vocab_size,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                }
             }
             let ids_bytes = t * 5 * 4;
             let lps_bytes = t * 5 * 4;
-            let mut host_ids = vec![0u8; ids_bytes];
-            let mut host_lps = vec![0u8; lps_bytes];
-            phonon_kernels::copy_d2h_async(batch_ids, 0, &mut host_ids, &chain.stream)
+            if t <= DFLASH2_MAX_BLOCK {
+                phonon_kernels::copy_d2h_async(
+                    batch_ids,
+                    0,
+                    &mut chain.pinned_verify_top5.as_mut_slice()[..ids_bytes],
+                    &chain.stream,
+                )
                 .map_err(map_err)?;
-            phonon_kernels::copy_d2h_async(batch_lps, 0, &mut host_lps, &chain.stream)
+                phonon_kernels::copy_d2h_async(
+                    batch_lps,
+                    0,
+                    &mut chain.pinned_verify_top5.as_mut_slice()[ids_bytes..ids_bytes + lps_bytes],
+                    &chain.stream,
+                )
                 .map_err(map_err)?;
-            phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
-
-            let ids_u32 =
-                unsafe { std::slice::from_raw_parts(host_ids.as_ptr() as *const u32, t * 5) };
-            let lps_f32 =
-                unsafe { std::slice::from_raw_parts(host_lps.as_ptr() as *const f32, t * 5) };
-            let mut outs = Vec::with_capacity(t);
-            for row in 0..t {
-                outs.push(StepOut::Greedy {
-                    token_id: ids_u32[row * 5],
-                    logprob: lps_f32[row * 5],
-                });
+                phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
+                    .map_err(map_err)?;
+                let ids_u32 = unsafe {
+                    std::slice::from_raw_parts(
+                        chain.pinned_verify_top5.as_ptr() as *const u32,
+                        t * 5,
+                    )
+                };
+                let lps_f32 = unsafe {
+                    std::slice::from_raw_parts(
+                        chain.pinned_verify_top5.as_ptr().add(ids_bytes) as *const f32,
+                        t * 5,
+                    )
+                };
+                let mut outs = Vec::with_capacity(t);
+                for row in 0..t {
+                    outs.push(StepOut::Greedy {
+                        token_id: ids_u32[row * 5],
+                        logprob: lps_f32[row * 5],
+                    });
+                }
+                Ok(outs)
+            } else {
+                let mut host_ids = vec![0u8; ids_bytes];
+                let mut host_lps = vec![0u8; lps_bytes];
+                phonon_kernels::copy_d2h_async(batch_ids, 0, &mut host_ids, &chain.stream)
+                    .map_err(map_err)?;
+                phonon_kernels::copy_d2h_async(batch_lps, 0, &mut host_lps, &chain.stream)
+                    .map_err(map_err)?;
+                phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+                let ids_u32 =
+                    unsafe { std::slice::from_raw_parts(host_ids.as_ptr() as *const u32, t * 5) };
+                let lps_f32 =
+                    unsafe { std::slice::from_raw_parts(host_lps.as_ptr() as *const f32, t * 5) };
+                let mut outs = Vec::with_capacity(t);
+                for row in 0..t {
+                    outs.push(StepOut::Greedy {
+                        token_id: ids_u32[row * 5],
+                        logprob: lps_f32[row * 5],
+                    });
+                }
+                Ok(outs)
             }
-            Ok(outs)
         } else {
+            lm_mat.linear_dev_async(
+                &chain.block_in_dev,
+                batch_logits,
+                t,
+                vocab_size,
+                h,
+                &chain.stream,
+            )?;
             let mut all_logits = vec![0.0f32; t * vocab_size];
             let dst_u8 = unsafe {
                 std::slice::from_raw_parts_mut(
