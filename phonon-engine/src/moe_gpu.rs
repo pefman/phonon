@@ -1660,7 +1660,7 @@ impl MoeWorkspace {
         };
         let mut slot_used = [false, false];
         if !stream_chunks.is_empty() {
-            self.enqueue_stream_chunk(weights, pool, stream_chunks[0], first_stream_slot, false)?;
+            self.enqueue_stream_chunk(weights, pool, stream_chunks[0], first_stream_slot, true)?;
         }
 
         // Stage routing metadata in mapped write-combined pinned_meta (zero Copy-Engine H2D!)
@@ -1837,10 +1837,8 @@ impl MoeWorkspace {
             let ram_exps = pool.ram_experts_for_layer(next_layer, self.slot_experts);
             if !ram_exps.is_empty() {
                 let pf_slot = last_used_slot ^ 1;
-                if slot_used[pf_slot] {
-                    stream_wait_event(&self.copy_stream, &self.compute_done[pf_slot])
-                        .map_err(map_err)?;
-                }
+                stream_wait_event(&self.copy_stream, &self.compute_done[pf_slot])
+                    .map_err(map_err)?;
                 let mut pf_eids = Vec::with_capacity(ram_exps.len());
                 for (sub_idx, (eid, slab, byte_off)) in ram_exps.into_iter().enumerate() {
                     let src = pool.pinned_slice(slab, byte_off);

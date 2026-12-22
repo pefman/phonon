@@ -241,6 +241,7 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
         max_running: 1,
         dflash: cli.dflash,
         dflash_block: cli.dflash_block,
+        ..Default::default()
     };
     let mut engine = Engine::load(&cli.model, Some(&tokenizer_dir), opts)
         .map_err(|e| format!("failed to load engine: {e}"))?;

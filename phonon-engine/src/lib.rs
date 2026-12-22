@@ -21,6 +21,7 @@ pub mod loader;
 pub mod moe;
 pub mod moe_gpu;
 pub mod ple;
+pub mod prefix_cache;
 pub mod qsa;
 pub mod registry;
 pub mod sampling;

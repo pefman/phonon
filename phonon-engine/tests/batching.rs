@@ -65,6 +65,7 @@ fn make_opts(max_running: usize, max_seq_len: usize, max_vram_mib: Option<usize>
         max_running,
         dflash: None,
         dflash_block: 4,
+        ..Default::default()
     }
 }
 

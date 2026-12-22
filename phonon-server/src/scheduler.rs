@@ -219,6 +219,7 @@ fn finish_slot(
 ) {
     let sid = slot.slot_id;
     slot.rp.finish();
+    let had_err = err.is_some();
     match err {
         None => {
             let _ = slot.token_tx.send(TokenEvent::Done);
@@ -227,7 +228,9 @@ fn finish_slot(
             let _ = slot.token_tx.send(TokenEvent::Error(msg));
         }
     }
-    engine.reset_slot(sid);
+    if had_err {
+        engine.reset_slot(sid);
+    }
     if dflash_state.as_ref().is_some_and(|d| d.slot_id == sid) {
         *dflash_state = None;
     }
@@ -310,14 +313,26 @@ fn scheduler_loop_batched(
             if req.gen_opts.stop_on_eos && !req.stop_token_ids.contains(&eos_id) {
                 req.stop_token_ids.push(eos_id);
             }
-            let slot_id = free_slots.pop_front().unwrap();
-            engine.reset_slot(slot_id);
+            // Prefer the free slot with the longest in-place prefix match.
+            let best_free_idx = free_slots
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, &sid)| engine.slot_cached_prefix_len(sid, &req.prompt_ids))
+                .map(|(i, _)| i)
+                .unwrap();
+            let slot_id = free_slots.remove(best_free_idx).unwrap();
+            let cached_offset = match engine.prepare_slot_for_prompt(slot_id, &req.prompt_ids) {
+                Ok(n) => n,
+                Err(_) => {
+                    engine.reset_slot(slot_id);
+                    0
+                }
+            };
             let rng_state = req.gen_opts.sampling.map(|s| s.seed.max(1)).unwrap_or(1);
             let rp = progress.begin(req.queue_ticket, req.prompt_ids.len());
-            // Create a dummy QueueTicket? No, req.queue_ticket was moved into progress.begin;
-            // we can't move req after moving one field unless we store the rest or pass a dummy.
-            // Wait: let's destructure or Option-wrap queue_ticket? Better: ActiveSlot doesn't need req.queue_ticket!
-            // (See SubmitRequest: we'll take a dummy or destructure cleanly below.)
+            if cached_offset > 0 {
+                prefill_counter.store(cached_offset, Ordering::Relaxed);
+            }
             active.push(ActiveSlot {
                 slot_id,
                 prompt_ids: req.prompt_ids,
@@ -326,7 +341,9 @@ fn scheduler_loop_batched(
                 token_tx: req.token_tx,
                 cancel_flag: req.cancel_flag,
                 rp,
-                phase: SlotPhase::Prefilling { offset: 0 },
+                phase: SlotPhase::Prefilling {
+                    offset: cached_offset,
+                },
                 rng_state,
             });
         }
@@ -367,6 +384,13 @@ fn scheduler_loop_batched(
             match engine.prefill_slot_chunk(slot_id, &chunk_vec, is_last, fast_greedy) {
                 Ok(maybe_out) => {
                     prefill_counter.store(end, Ordering::Relaxed);
+                    if chunk_vec.len() == full_prefill_chunk
+                        && end.is_multiple_of(full_prefill_chunk)
+                        && (prompt_len - end < full_prefill_chunk
+                            || (end / full_prefill_chunk).is_multiple_of(8))
+                    {
+                        let _ = engine.snapshot_slot_prefix(slot_id);
+                    }
                     if is_last {
                         let step_out = maybe_out.expect("last prefill chunk must return StepOut");
                         let (tok_id, lp) = {

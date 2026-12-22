@@ -46,6 +46,7 @@ fn make_opts(dflash: Option<bool>, dflash_block: usize, max_running: usize) -> E
         max_running,
         dflash,
         dflash_block,
+        ..Default::default()
     }
 }
 

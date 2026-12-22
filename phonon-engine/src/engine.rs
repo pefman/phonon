@@ -30,6 +30,11 @@ use crate::ple::{
     NgramStore, PleConvStateGpu, PleState, PleWeightsGpu, compute_ngram_ids, ple_dilated_conv_seq,
     ple_gate_cpu,
 };
+use crate::prefix_cache::{
+    DEFAULT_PREFIX_CACHE_MIB, MIN_SNAPSHOT_TOKENS, PrefixCache, PrefixCacheStats, PrefixEntry,
+    capture_cpu_snapshot, capture_gpu_snapshot, longest_common_prefix, restore_cpu_snapshot,
+    restore_gpu_snapshot,
+};
 use crate::qsa::{QsaConfig, QsaGpuWorkspace, QsaWeightsGpu, qsa_core_forward};
 use crate::registry::{LayerKind, Registry};
 use crate::sampling::{logits_to_top_p_probs, sample_from_probs};
@@ -54,6 +59,8 @@ pub struct EngineOpts {
     pub dflash: Option<bool>,
     /// DFlash 2 block size (4..=8, default 4).
     pub dflash_block: usize,
+    /// Host-RAM prefix cache budget in MiB (0 disables prefix caching; uses 0 VRAM).
+    pub prefix_cache_mib: usize,
 }
 
 impl Default for EngineOpts {
@@ -67,6 +74,10 @@ impl Default for EngineOpts {
             max_running: 1,
             dflash: None,
             dflash_block: DFLASH2_DEFAULT_BLOCK,
+            prefix_cache_mib: std::env::var("PHONON_PREFIX_CACHE_MIB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(DEFAULT_PREFIX_CACHE_MIB),
         }
     }
 }
@@ -177,6 +188,10 @@ pub struct SeqSlot {
     pub(crate) ple_state: PleState,
     pub(crate) ple_state_gpu: Option<PleConvStateGpu>,
     pub(crate) pos_cursor: usize,
+    /// Exact token sequence [0..pos_cursor] currently materialized in this slot.
+    pub(crate) cached_tokens: Vec<u32>,
+    /// True if a forward pass failed mid-way and this slot's state must not be reused.
+    pub(crate) dirty: bool,
     /// Per-slot CUDA graph execs for GDN decode (embed this slot's state pointers).
     pub(crate) decode_gdn_pre_router: Vec<Option<phonon_kernels::CudaGraphExec>>,
 }
@@ -219,6 +234,8 @@ pub struct Engine {
     dflash_t1_ms_ema: f64,
     /// Number of T=1 decode steps timed so far (first 2 skipped to avoid CUDA-graph capture noise).
     dflash_t1_samples: usize,
+    /// Host-RAM LRU prefix cache (0 bytes VRAM).
+    prefix_cache: PrefixCache,
 }
 
 impl Engine {
@@ -628,6 +645,8 @@ impl Engine {
                 ple_state,
                 ple_state_gpu,
                 pos_cursor: 0,
+                cached_tokens: Vec::new(),
+                dirty: false,
                 decode_gdn_pre_router: Vec::new(),
             });
         }
@@ -816,6 +835,7 @@ impl Engine {
             16,
             false,
         )?;
+        let prefix_cache_mib = opts.prefix_cache_mib;
         let mut engine = Self {
             reg,
             weights,
@@ -846,6 +866,7 @@ impl Engine {
             dflash_last_captured_end_pos: 0,
             dflash_t1_ms_ema: 0.0,
             dflash_t1_samples: 0,
+            prefix_cache: PrefixCache::new(prefix_cache_mib),
         };
 
         // Optional --calibrate startup pass (prefill-only on ~40 mixed tokens before allocating slabs).
@@ -1063,6 +1084,183 @@ impl Engine {
         }
         slot.ple_state.reset();
         slot.pos_cursor = 0;
+        slot.cached_tokens.clear();
+        slot.dirty = false;
+    }
+
+    /// Enable or disable prefix caching at runtime (e.g. for A/B tests).
+    pub fn set_prefix_cache_enabled(&mut self, enabled: bool) {
+        self.prefix_cache.set_enabled(enabled);
+    }
+
+    /// Clear all cached prefix snapshots and invalidate in-place slot token history.
+    pub fn clear_prefix_cache(&mut self) {
+        self.prefix_cache.clear();
+        for slot in &mut self.slots {
+            slot.cached_tokens.clear();
+        }
+    }
+
+    /// Return current prefix cache hit/miss/eviction statistics.
+    pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
+        self.prefix_cache.stats()
+    }
+
+    /// Length of the usable common prefix already materialized in slot_id for prompt_ids.
+    pub fn slot_cached_prefix_len(&self, slot_id: usize, prompt_ids: &[u32]) -> usize {
+        if !self.prefix_cache.enabled() || prompt_ids.len() <= 1 {
+            return 0;
+        }
+        let slot = &self.slots[slot_id];
+        if slot.dirty || slot.pos_cursor == 0 {
+            return 0;
+        }
+        longest_common_prefix(&slot.cached_tokens, prompt_ids).min(prompt_ids.len() - 1)
+    }
+
+    /// Capture slot_id's current KV + GDN + PLE state into the Host-RAM LRU prefix cache.
+    pub fn snapshot_slot_prefix(&mut self, slot_id: usize) -> EngineResult<bool> {
+        if !self.prefix_cache.enabled() {
+            return Ok(false);
+        }
+        let slot = &self.slots[slot_id];
+        if slot.dirty
+            || slot.pos_cursor < MIN_SNAPSHOT_TOKENS
+            || slot.cached_tokens.len() != slot.pos_cursor
+        {
+            return Ok(false);
+        }
+        if self.prefix_cache.contains_exact(&slot.cached_tokens) {
+            return Ok(false);
+        }
+        let tokens = slot.cached_tokens.clone();
+        let seq_len = slot.pos_cursor;
+        let ngram_ctx = slot.ple_state.ngram_context.clone();
+        let kv_mode = self.opts.kv_mode;
+
+        let gpu_snap = if let (Some(cws), Some(ple_gpu)) = (&self.chain_ws, &slot.ple_state_gpu) {
+            Some(capture_gpu_snapshot(
+                &slot.kv_caches_gpu,
+                &slot.gdn_states_gpu,
+                ple_gpu,
+                seq_len,
+                &cws.stream,
+            )?)
+        } else {
+            None
+        };
+        let cpu_snap = if gpu_snap.is_none() {
+            Some(capture_cpu_snapshot(
+                &slot.kv_caches,
+                &slot.gdn_states,
+                &slot.ple_state,
+            ))
+        } else {
+            None
+        };
+
+        let entry = PrefixEntry::new(tokens, kv_mode, ngram_ctx, gpu_snap, cpu_snap);
+        Ok(self.prefix_cache.insert(entry))
+    }
+
+    /// Prepare slot_id to prefill prompt_ids, reusing in-place VRAM state or restoring
+    /// the longest matching Host-RAM prefix snapshot when available.
+    /// Returns the number of leading tokens already materialized in slot_id
+    /// (always < prompt_ids.len() so at least 1 token is prefilled to produce logits).
+    pub fn prepare_slot_for_prompt(
+        &mut self,
+        slot_id: usize,
+        prompt_ids: &[u32],
+    ) -> EngineResult<usize> {
+        if !self.prefix_cache.enabled() || prompt_ids.len() <= 1 {
+            self.reset_slot(slot_id);
+            return Ok(0);
+        }
+        let max_prefix = prompt_ids.len() - 1;
+
+        // Tier 0: exact in-place VRAM hit (zero copies, 0.0 ms).
+        let (inplace_lcp, slot_pos, slot_dirty) = {
+            let slot = &self.slots[slot_id];
+            let lcp = if slot.dirty || slot.cached_tokens.len() != slot.pos_cursor {
+                0
+            } else {
+                longest_common_prefix(&slot.cached_tokens, prompt_ids).min(max_prefix)
+            };
+            (lcp, slot.pos_cursor, slot.dirty)
+        };
+        let chunk_sz = self.prefill_chunk;
+        if !slot_dirty
+            && slot_pos > 0
+            && slot_pos.is_multiple_of(chunk_sz)
+            && inplace_lcp == slot_pos
+        {
+            self.prefix_cache.stats.hits_inplace += 1;
+            self.prefix_cache.stats.tokens_saved += inplace_lcp as u64;
+            return Ok(inplace_lcp);
+        }
+
+        // Before overwriting a clean live slot aligned to prefill_chunk, lazily save it to Host RAM.
+        if !slot_dirty && slot_pos >= MIN_SNAPSHOT_TOKENS && slot_pos.is_multiple_of(chunk_sz) {
+            let _ = self.snapshot_slot_prefix(slot_id);
+        }
+
+        // Tier 1: Host-RAM LRU lookup for longest strict prefix of prompt_ids.
+        let found = self.prefix_cache.find_longest_prefix(prompt_ids).cloned();
+
+        if let Some(entry) = found {
+            let c = entry.tokens.len();
+            let skip_kv = !slot_dirty && c <= inplace_lcp && entry.gpu.is_some();
+            if let Some(ref gpu_snap) = entry.gpu {
+                let slot = &mut self.slots[slot_id];
+                if let (Some(cws), Some(ple_gpu)) = (&self.chain_ws, slot.ple_state_gpu.as_mut()) {
+                    restore_gpu_snapshot(
+                        gpu_snap,
+                        c,
+                        skip_kv,
+                        &mut slot.kv_caches_gpu,
+                        &mut slot.gdn_states_gpu,
+                        ple_gpu,
+                        &cws.stream,
+                    )?;
+                } else {
+                    self.reset_slot(slot_id);
+                    self.prefix_cache.stats.misses += 1;
+                    return Ok(0);
+                }
+            } else if let Some(ref cpu_snap) = entry.cpu {
+                let slot = &mut self.slots[slot_id];
+                restore_cpu_snapshot(
+                    cpu_snap,
+                    &mut slot.kv_caches,
+                    &mut slot.gdn_states,
+                    &mut slot.ple_state,
+                );
+            } else {
+                self.reset_slot(slot_id);
+                self.prefix_cache.stats.misses += 1;
+                return Ok(0);
+            }
+
+            let slot = &mut self.slots[slot_id];
+            slot.ple_state
+                .ngram_context
+                .copy_from_slice(&entry.ple_ngram_context);
+            slot.pos_cursor = c;
+            slot.cached_tokens = entry.tokens;
+            slot.dirty = false;
+            if skip_kv {
+                self.prefix_cache.stats.hits_partial_kv += 1;
+            } else {
+                self.prefix_cache.stats.hits_host += 1;
+            }
+            self.prefix_cache.stats.tokens_saved += c as u64;
+            return Ok(c);
+        }
+
+        // Miss: clean reset.
+        self.reset_slot(slot_id);
+        self.prefix_cache.stats.misses += 1;
+        Ok(0)
     }
 
     /// Reset all recurrent (GDN, PLE) and KV-cache states for all slots.
@@ -2215,6 +2413,7 @@ impl Engine {
         )?;
 
         slot.pos_cursor += t;
+        slot.cached_tokens.extend_from_slice(token_ids);
 
         if fast_greedy {
             phonon_kernels::argmax_top5_dev(
@@ -2273,11 +2472,14 @@ impl Engine {
         accepted_idx: usize,
         verify_t: usize,
         ngram_ctx: &[u32],
+        kept_tokens: &[u32],
     ) -> EngineResult<()> {
         let n_kept = accepted_idx + 1;
         let new_len = start_pos + n_kept;
         let slot = &mut self.slots[slot_id];
         slot.pos_cursor = new_len;
+        slot.cached_tokens.truncate(start_pos);
+        slot.cached_tokens.extend_from_slice(kept_tokens);
         slot.ple_state.ngram_context.copy_from_slice(ngram_ctx);
 
         if n_kept == verify_t {
@@ -2713,6 +2915,7 @@ impl Engine {
         // 4. LM head -> vocab logits [248320].
         let logits = self.linear(&self.reg.lm_head, &final_h, 1, self.reg.dims.vocab_size, h)?;
         self.slots[0].pos_cursor += t;
+        self.slots[0].cached_tokens.extend_from_slice(token_ids);
 
         Ok((logits, routed_chunk))
     }
@@ -2752,7 +2955,19 @@ impl Engine {
                 self.opts.max_seq_len
             )));
         }
-        self.reset_state();
+        let t0 = Instant::now();
+        let allow_prefix_cache = !hooks.is_enabled() && !gen_opts.record_routed_experts;
+        let cached_prefix = if allow_prefix_cache {
+            self.prepare_slot_for_prompt(0, prompt_ids)?
+        } else {
+            self.reset_state();
+            0
+        };
+        if cached_prefix > 0
+            && let Some(p) = &self.prefill_progress
+        {
+            p.fetch_add(cached_prefix, std::sync::atomic::Ordering::Relaxed);
+        }
 
         let mut token_ids = Vec::with_capacity(gen_opts.max_tokens);
         let mut logprobs = Vec::with_capacity(gen_opts.max_tokens);
@@ -2787,13 +3002,22 @@ impl Engine {
             && self.hc_ws.is_some();
 
         if use_dflash_spec {
-            return self.generate_streaming_dflash(prompt_ids, gen_opts, hooks, on_token);
+            return self.generate_streaming_dflash(
+                prompt_ids,
+                cached_prefix,
+                t0,
+                gen_opts,
+                hooks,
+                on_token,
+            );
         }
 
         // Chunked prefill sized to GPU workspace capacity (2048 on >=14 GiB VRAM, 1024 on 12 GiB floor).
-        let t0 = Instant::now();
         let mut last_out = ForwardOut::Logits(Vec::new());
-        let chunks: Vec<&[u32]> = prompt_ids.chunks(self.prefill_chunk).collect();
+        let chunks: Vec<&[u32]> = prompt_ids[cached_prefix..]
+            .chunks(self.prefill_chunk)
+            .collect();
+        let last_full_ci = chunks.iter().rposition(|c| c.len() == self.prefill_chunk);
         for (ci, chunk) in chunks.iter().enumerate() {
             if let Some(ref cf) = self.cancel_flag
                 && cf.load(std::sync::atomic::Ordering::Relaxed)
@@ -2831,6 +3055,14 @@ impl Engine {
             }
             if let Some(p) = &self.prefill_progress {
                 p.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            if allow_prefix_cache
+                && chunk.len() == self.prefill_chunk
+                && self.slots[0].pos_cursor.is_multiple_of(self.prefill_chunk)
+                && (Some(ci) == last_full_ci
+                    || (self.slots[0].pos_cursor / self.prefill_chunk).is_multiple_of(8))
+            {
+                let _ = self.snapshot_slot_prefix(0);
             }
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -3560,8 +3792,9 @@ impl Engine {
         }
 
         self.last_chain_cur_is_a = cur_is_a;
-        for &(slot_id, _) in items {
+        for &(slot_id, tok) in items {
             self.slots[slot_id].pos_cursor += 1;
+            self.slots[slot_id].cached_tokens.push(tok);
         }
 
         // Final HC mix + batched LM head [B, vocab_size]
@@ -3670,6 +3903,8 @@ impl Engine {
     fn generate_streaming_dflash<F>(
         &mut self,
         prompt_ids: &[u32],
+        cached_prefix: usize,
+        t0: Instant,
         gen_opts: GenerateOpts,
         hooks: &mut HookBus,
         mut on_token: F,
@@ -3684,9 +3919,11 @@ impl Engine {
         let mut top5 = Vec::with_capacity(gen_opts.max_tokens);
         let mut stats = DFlash2Stats::default();
 
-        let t0 = Instant::now();
         let mut last_out = ForwardOut::Logits(Vec::new());
-        let chunks: Vec<&[u32]> = prompt_ids.chunks(self.prefill_chunk).collect();
+        let chunks: Vec<&[u32]> = prompt_ids[cached_prefix..]
+            .chunks(self.prefill_chunk)
+            .collect();
+        let last_full_ci = chunks.iter().rposition(|c| c.len() == self.prefill_chunk);
         for (ci, chunk) in chunks.iter().enumerate() {
             if let Some(ref cf) = self.cancel_flag
                 && cf.load(std::sync::atomic::Ordering::Relaxed)
@@ -3707,6 +3944,13 @@ impl Engine {
             last_out = out;
             if let Some(p) = &self.prefill_progress {
                 p.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            if chunk.len() == self.prefill_chunk
+                && self.slots[0].pos_cursor.is_multiple_of(self.prefill_chunk)
+                && (Some(ci) == last_full_ci
+                    || (self.slots[0].pos_cursor / self.prefill_chunk).is_multiple_of(8))
+            {
+                let _ = self.snapshot_slot_prefix(0);
             }
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4010,6 +4254,7 @@ impl Engine {
             accepted,
             q_len,
             &ngram_snaps[accepted],
+            &verify_toks[..accepted + 1],
         )?;
         stats.rollback_ms += tr.elapsed().as_secs_f64() * 1000.0;
 
