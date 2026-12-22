@@ -958,6 +958,7 @@ __global__ void __launch_bounds__(256) grouped_gemma_rmsnorm_bf16w_v2_kernel(
                 v1.w * inv_rms * (1.0f + wf1.y)
             );
         }
+        __syncthreads();
         pdl_trigger();
         return;
     }
@@ -988,6 +989,7 @@ __global__ void __launch_bounds__(256) grouped_gemma_rmsnorm_bf16w_v2_kernel(
         float wi = __bfloat162float(w[w_base + i]);
         out[base + i] = x[base + i] * inv_rms * (1.0f + wi);
     }
+    __syncthreads();
     pdl_trigger();
 }
 
@@ -1098,6 +1100,7 @@ __global__ void __launch_bounds__(128) hc_mix_down_fp8_multi_kernel(
         float v = total * scale;
         gate_down[static_cast<size_t>(lane) * lowrank + col] = v / (1.0f + expf(-v));
     }
+    __syncthreads();
     pdl_trigger();
 }
 
