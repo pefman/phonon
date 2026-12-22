@@ -103,6 +103,7 @@ __global__ void dflash2_rope_q_kernel(
     int num_q_heads,
     int head_dim,
     int start_pos,
+    const int32_t* __restrict__ params_dev,
     double rope_theta
 ) {
     int half = head_dim / 2;
@@ -115,7 +116,8 @@ __global__ void dflash2_rope_q_kernel(
     int h = rem % num_q_heads;
     int t = rem / num_q_heads;
 
-    double pos = static_cast<double>(start_pos + t);
+    int sp = params_dev ? params_dev[0] : start_pos;
+    double pos = static_cast<double>(sp + t);
     double inv_freq = 1.0 / pow(rope_theta, static_cast<double>(2 * d) / static_cast<double>(head_dim));
     float angle = static_cast<float>(pos * inv_freq);
     float c = cosf(angle);
@@ -141,6 +143,7 @@ __global__ void dflash2_rope_k_and_ring_kernel(
     int num_kv_heads,
     int head_dim,
     int start_pos,
+    const int32_t* __restrict__ params_dev,
     int ring_cap,
     double rope_theta
 ) {
@@ -154,7 +157,8 @@ __global__ void dflash2_rope_k_and_ring_kernel(
     int h = rem % num_kv_heads;
     int t = rem / num_kv_heads;
 
-    int abs_pos = (start_pos - ctx_len) + t;
+    int sp = params_dev ? params_dev[0] : start_pos;
+    int abs_pos = (sp - ctx_len) + t;
     double inv_freq = 1.0 / pow(rope_theta, static_cast<double>(2 * d) / static_cast<double>(head_dim));
     float angle = static_cast<float>(static_cast<double>(abs_pos) * inv_freq);
     float c = cosf(angle);
@@ -199,12 +203,16 @@ __global__ void dflash2_sliding_gqa_attn_kernel(
     int start_pos,
     int ring_cap,
     int sliding_window,
-    int min_valid_pos
+    int min_valid_pos,
+    const int32_t* __restrict__ params_dev
 ) {
     int hq = blockIdx.x;
     int qi = blockIdx.y;
     int d = threadIdx.x;
     if (hq >= num_q_heads || qi >= q_len || d >= head_dim) return;
+
+    int sp = params_dev ? params_dev[0] : start_pos;
+    int mv = params_dev ? params_dev[1] : min_valid_pos;
 
     int kv_groups = num_q_heads / num_kv_heads;
     int hkv = hq / kv_groups;
@@ -212,12 +220,12 @@ __global__ void dflash2_sliding_gqa_attn_kernel(
 
     float q_val = q[(static_cast<size_t>(qi) * num_q_heads + hq) * head_dim + d];
 
-    int q_pos = start_pos + qi;
+    int q_pos = sp + qi;
     int k_min = q_pos - sliding_window + 1;
     if (k_min < 0) k_min = 0;
-    int ring_oldest = start_pos - ring_cap;
+    int ring_oldest = sp - ring_cap;
     if (k_min < ring_oldest) k_min = ring_oldest;
-    if (k_min < min_valid_pos) k_min = min_valid_pos;
+    if (k_min < mv) k_min = mv;
     int k_max = q_pos;
 
     float m_i = -1e30f;
@@ -228,13 +236,13 @@ __global__ void dflash2_sliding_gqa_attn_kernel(
 
     for (int k_pos = k_min; k_pos <= k_max; ++k_pos) {
         float k_val, v_val;
-        if (k_pos < start_pos) {
+        if (k_pos < sp) {
             int slot = k_pos % ring_cap;
             size_t off = (static_cast<size_t>(slot) * num_kv_heads + hkv) * head_dim + d;
             k_val = __bfloat162float(k_ring[off]);
             v_val = __bfloat162float(v_ring[off]);
         } else {
-            int ni = k_pos - start_pos;
+            int ni = k_pos - sp;
             size_t off = (static_cast<size_t>(ni) * num_kv_heads + hkv) * head_dim + d;
             k_val = k_noise[off];
             v_val = v_noise[off];
@@ -290,12 +298,13 @@ __global__ void dflash2_selector_greedy_kernel(
     int m_slots,
     int top_k,
     int rank,
-    int32_t anchor_id
+    int32_t anchor_id,
+    const int32_t* __restrict__ params_dev
 ) {
     int r = threadIdx.x;
     __shared__ float smem[8];
     __shared__ int32_t s_pred;
-    if (r == 0) s_pred = anchor_id;
+    if (r == 0) s_pred = params_dev ? params_dev[2] : anchor_id;
     __syncthreads();
 
     for (int pos = 0; pos < m_slots; ++pos) {
@@ -478,7 +487,7 @@ extern "C" int phonon_dflash2_rope_kv_ring_write(
     int total_q = q_len * num_q_heads * half;
     if (total_q > 0) {
         dflash2_rope_q_kernel<<<(total_q + 255) / 256, 256, 0, s>>>(
-            static_cast<float*>(q), q_len, num_q_heads, head_dim, start_pos, rope_theta
+            static_cast<float*>(q), q_len, num_q_heads, head_dim, start_pos, nullptr, rope_theta
         );
     }
     int total_k = (ctx_len + q_len) * num_kv_heads * half;
@@ -494,6 +503,54 @@ extern "C" int phonon_dflash2_rope_kv_ring_write(
             num_kv_heads,
             head_dim,
             start_pos,
+            nullptr,
+            ring_cap,
+            rope_theta
+        );
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_dflash2_rope_kv_ring_write_devparams(
+    void* q,
+    const void* k_ctx,
+    const void* v_ctx,
+    void* k_noise,
+    void* k_ring,
+    void* v_ring,
+    int ctx_len,
+    int q_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    const void* params_dev,
+    int ring_cap,
+    double rope_theta,
+    void* stream
+) {
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int32_t* pdev = static_cast<const int32_t*>(params_dev);
+    int half = head_dim / 2;
+    int total_q = q_len * num_q_heads * half;
+    if (total_q > 0) {
+        dflash2_rope_q_kernel<<<(total_q + 255) / 256, 256, 0, s>>>(
+            static_cast<float*>(q), q_len, num_q_heads, head_dim, 0, pdev, rope_theta
+        );
+    }
+    int total_k = (ctx_len + q_len) * num_kv_heads * half;
+    if (total_k > 0) {
+        dflash2_rope_k_and_ring_kernel<<<(total_k + 255) / 256, 256, 0, s>>>(
+            static_cast<const float*>(k_ctx),
+            static_cast<const float*>(v_ctx),
+            static_cast<float*>(k_noise),
+            static_cast<__nv_bfloat16*>(k_ring),
+            static_cast<__nv_bfloat16*>(v_ring),
+            ctx_len,
+            q_len,
+            num_kv_heads,
+            head_dim,
+            0,
+            pdev,
             ring_cap,
             rope_theta
         );
@@ -535,7 +592,47 @@ extern "C" int phonon_dflash2_sliding_gqa_attn_bounded(
         start_pos,
         ring_cap,
         sliding_window,
-        min_valid_pos
+        min_valid_pos,
+        nullptr
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_dflash2_sliding_gqa_attn_bounded_devparams(
+    const void* q,
+    const void* k_ring,
+    const void* v_ring,
+    const void* k_noise,
+    const void* v_noise,
+    void* out,
+    int q_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    const void* params_dev,
+    int ring_cap,
+    int sliding_window,
+    void* stream
+) {
+    if (q_len <= 0) return 0;
+    dim3 grid(num_q_heads, q_len);
+    dim3 block(head_dim);
+    dflash2_sliding_gqa_attn_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(q),
+        static_cast<const __nv_bfloat16*>(k_ring),
+        static_cast<const __nv_bfloat16*>(v_ring),
+        static_cast<const float*>(k_noise),
+        static_cast<const float*>(v_noise),
+        static_cast<float*>(out),
+        q_len,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        0,
+        ring_cap,
+        sliding_window,
+        0,
+        static_cast<const int32_t*>(params_dev)
     );
     return static_cast<int>(cudaGetLastError());
 }
@@ -583,7 +680,40 @@ extern "C" int phonon_dflash2_selector_greedy(
         m_slots,
         top_k,
         rank,
-        anchor_id
+        anchor_id,
+        nullptr
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_dflash2_selector_greedy_devparams(
+    const void* h_proj,
+    const void* cand_ids,
+    const void* unary_logits,
+    const void* pred_cb,
+    const void* succ_cb,
+    void* selected_ids,
+    void* out_scores,
+    int m_slots,
+    int top_k,
+    int rank,
+    const void* params_dev,
+    void* stream
+) {
+    if (m_slots <= 0) return 0;
+    dflash2_selector_greedy_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(h_proj),
+        static_cast<const int32_t*>(cand_ids),
+        static_cast<const float*>(unary_logits),
+        static_cast<const __nv_bfloat16*>(pred_cb),
+        static_cast<const __nv_bfloat16*>(succ_cb),
+        static_cast<int32_t*>(selected_ids),
+        static_cast<float*>(out_scores),
+        m_slots,
+        top_k,
+        rank,
+        0,
+        static_cast<const int32_t*>(params_dev)
     );
     return static_cast<int>(cudaGetLastError());
 }

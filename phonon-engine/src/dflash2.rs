@@ -13,13 +13,15 @@ use phonon_core::CODEC_INT8_ROW;
 use phonon_core::header::DrafterInfo;
 use phonon_kernels::dflash2::{
     DFlash2Params, DFlash2Workspace, DraftKvRing, Int8PerRowLinear,
-    dflash2_forward_block_bounded_dev, dflash2_ingest_ctx_dev, dflash2_selector_greedy_dev,
+    dflash2_forward_block_bounded_dev, dflash2_forward_block_bounded_devparams,
+    dflash2_ingest_ctx_dev, dflash2_selector_greedy_dev, dflash2_selector_greedy_devparams,
     dflash2_topk_dev,
 };
 use phonon_kernels::{
-    CudaStream, DeviceBuf, MappedPinnedBuf, alloc_bytes, alloc_pinned_mapped_bytes, copy_d2d_async,
-    copy_d2h_async, copy_h2d_async, linear_bf16_w_dev_async, memset_zero_async, stream_sync,
-    upload_bytes,
+    CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, MappedPinnedBuf, alloc_bytes,
+    alloc_pinned_mapped_bytes, copy_d2d_async, copy_d2h_async, copy_h2d_async, graph_launch,
+    linear_bf16_w_dev_async, memset_zero_async, stream_begin_capture,
+    stream_end_capture_instantiate, stream_sync, stream_sync_poll, upload_bytes,
 };
 
 use crate::dense::DenseMat;
@@ -267,6 +269,11 @@ pub struct DFlash2Runtime {
     /// Reusable pinned host buffers for zero-alloc async H2D anchor upload and D2H draft download.
     pub anchor_pinned: MappedPinnedBuf,
     pub selected_ids_pinned: MappedPinnedBuf,
+    /// Mapped pinned [start_pos, min_valid_pos, anchor_id, 0] (i32) for CUDA-graphed draft_block.
+    pub draft_params_pinned: MappedPinnedBuf,
+    pub draft_done_ev: CudaEvent,
+    pub draft_graphs: HashMap<(usize, usize), CudaGraphExec>,
+    pub use_cuda_graphs: bool,
     /// Single pre-verify GDN snapshot per layer (62.8 MiB total across 30 GDN layers).
     pub gdn_snap_conv: Vec<Option<DeviceBuf>>,
     pub gdn_snap_ssm: Vec<Option<DeviceBuf>>,
@@ -335,6 +342,9 @@ impl DFlash2Runtime {
         }
         let anchor_pinned = alloc_pinned_mapped_bytes(h * 4).map_err(map_err)?;
         let selected_ids_pinned = alloc_pinned_mapped_bytes(max_m * 4).map_err(map_err)?;
+        let draft_params_pinned = alloc_pinned_mapped_bytes(16).map_err(map_err)?;
+        let draft_done_ev = phonon_kernels::create_event().map_err(map_err)?;
+        let use_cuda_graphs = std::env::var("PHONON_CUDA_GRAPHS").ok().as_deref() != Some("0");
         let final_out_dev = alloc_bytes(max_b * h * 4).map_err(map_err)?;
         let mask_hidden_dev = alloc_bytes(max_m * h * 4).map_err(map_err)?;
         let verify_logits_dev = alloc_bytes(max_b * vocab_size * 4).map_err(map_err)?;
@@ -427,6 +437,10 @@ impl DFlash2Runtime {
             mask_emb_host,
             anchor_pinned,
             selected_ids_pinned,
+            draft_params_pinned,
+            draft_done_ev,
+            draft_graphs: HashMap::new(),
+            use_cuda_graphs,
             gdn_snap_conv,
             gdn_snap_ssm,
             gdn_replay_qkv,
@@ -508,103 +522,166 @@ impl DFlash2Runtime {
         let anchor_bytes =
             unsafe { std::slice::from_raw_parts(anchor_emb.as_ptr() as *const u8, h * 4) };
         self.anchor_pinned.as_mut_slice()[..h * 4].copy_from_slice(anchor_bytes);
-        copy_h2d_async(
-            &mut self.noise_emb_dev,
-            0,
-            &self.anchor_pinned.as_mut_slice()[..h * 4],
-            stream,
-        )
-        .map_err(map_err)?;
 
-        dflash2_forward_block_bounded_dev(
-            &self.weights.params,
-            &self.taps_dev,
-            &self.noise_emb_dev,
-            ctx_len,
-            q_len,
-            start_pos,
-            min_valid_pos,
-            &self.weights.proj,
-            &self.weights.bf16_small,
-            &mut self.kv_ring,
-            &mut self.ws,
-            &mut self.final_out_dev,
-            stream,
-        )
-        .map_err(map_err)?;
+        let p_slice = self.draft_params_pinned.as_mut_slice();
+        p_slice[0..4].copy_from_slice(&(start_pos as i32).to_le_bytes());
+        p_slice[4..8].copy_from_slice(&(min_valid_pos as i32).to_le_bytes());
+        p_slice[8..12].copy_from_slice(&(anchor_id as i32).to_le_bytes());
 
-        copy_d2d_async(
-            &mut self.mask_hidden_dev,
-            0,
-            &self.final_out_dev,
-            h * 4,
-            m * h * 4,
-            stream,
-        )
-        .map_err(map_err)?;
+        let key = (q_len, ctx_len);
+        if self.use_cuda_graphs && self.draft_graphs.contains_key(&key) {
+            let exec = self.draft_graphs.get(&key).unwrap();
+            graph_launch(exec, stream).map_err(map_err)?;
+            stream_sync_poll(&self.draft_done_ev, stream).map_err(map_err)?;
+        } else {
+            let capturing = self.use_cuda_graphs;
+            if capturing {
+                stream_sync(stream).map_err(map_err)?;
+                stream_begin_capture(stream).map_err(map_err)?;
+            }
 
-        lm_head.linear_dev_async(
-            &self.mask_hidden_dev,
-            &mut self.verify_logits_dev,
-            m,
-            vocab_size,
-            h,
-            stream,
-        )?;
+            copy_h2d_async(
+                &mut self.noise_emb_dev,
+                0,
+                &self.anchor_pinned.as_mut_slice()[..h * 4],
+                stream,
+            )
+            .map_err(map_err)?;
 
-        dflash2_topk_dev(
-            &self.verify_logits_dev,
-            &mut self.cand_ids_dev,
-            &mut self.cand_unary_dev,
-            m,
-            vocab_size,
-            top_k,
-            stream,
-        )
-        .map_err(map_err)?;
+            if capturing {
+                dflash2_forward_block_bounded_devparams(
+                    &self.weights.params,
+                    &self.taps_dev,
+                    &self.noise_emb_dev,
+                    ctx_len,
+                    q_len,
+                    &self.draft_params_pinned,
+                    &self.weights.proj,
+                    &self.weights.bf16_small,
+                    &mut self.kv_ring,
+                    &mut self.ws,
+                    &mut self.final_out_dev,
+                    stream,
+                )
+                .map_err(map_err)?;
+            } else {
+                dflash2_forward_block_bounded_dev(
+                    &self.weights.params,
+                    &self.taps_dev,
+                    &self.noise_emb_dev,
+                    ctx_len,
+                    q_len,
+                    start_pos,
+                    min_valid_pos,
+                    &self.weights.proj,
+                    &self.weights.bf16_small,
+                    &mut self.kv_ring,
+                    &mut self.ws,
+                    &mut self.final_out_dev,
+                    stream,
+                )
+                .map_err(map_err)?;
+            }
 
-        let h_proj_w = self
-            .weights
-            .bf16_small
-            .get("candidate_selector.hidden_projection.weight")
-            .ok_or_else(|| {
-                EngineError::Invalid("drafter.candidate_selector.hidden_projection.weight".into())
-            })?;
-        linear_bf16_w_dev_async(
-            &self.mask_hidden_dev,
-            h_proj_w,
-            &mut self.h_proj_dev,
-            m,
-            rank,
-            h,
-            stream,
-        )
-        .map_err(map_err)?;
+            copy_d2d_async(
+                &mut self.mask_hidden_dev,
+                0,
+                &self.final_out_dev,
+                h * 4,
+                m * h * 4,
+                stream,
+            )
+            .map_err(map_err)?;
 
-        dflash2_selector_greedy_dev(
-            &self.h_proj_dev,
-            &self.cand_ids_dev,
-            &self.cand_unary_dev,
-            &self.weights.pred_codebook_pinned,
-            &self.weights.succ_codebook_pinned,
-            &mut self.selected_ids_dev,
-            Some(&mut self.selected_scores_dev),
-            m,
-            top_k,
-            rank,
-            anchor_id as i32,
-            stream,
-        )
-        .map_err(map_err)?;
+            lm_head.linear_dev_async(
+                &self.mask_hidden_dev,
+                &mut self.verify_logits_dev,
+                m,
+                vocab_size,
+                h,
+                stream,
+            )?;
 
-        copy_d2h_async(
-            &self.selected_ids_dev,
-            0,
-            &mut self.selected_ids_pinned.as_mut_slice()[..m * 4],
-            stream,
-        )
-        .map_err(map_err)?;
-        stream_sync(stream).map_err(map_err)?;
+            dflash2_topk_dev(
+                &self.verify_logits_dev,
+                &mut self.cand_ids_dev,
+                &mut self.cand_unary_dev,
+                m,
+                vocab_size,
+                top_k,
+                stream,
+            )
+            .map_err(map_err)?;
+
+            let h_proj_w = self
+                .weights
+                .bf16_small
+                .get("candidate_selector.hidden_projection.weight")
+                .ok_or_else(|| {
+                    EngineError::Invalid(
+                        "drafter.candidate_selector.hidden_projection.weight".into(),
+                    )
+                })?;
+            linear_bf16_w_dev_async(
+                &self.mask_hidden_dev,
+                h_proj_w,
+                &mut self.h_proj_dev,
+                m,
+                rank,
+                h,
+                stream,
+            )
+            .map_err(map_err)?;
+
+            if capturing {
+                dflash2_selector_greedy_devparams(
+                    &self.h_proj_dev,
+                    &self.cand_ids_dev,
+                    &self.cand_unary_dev,
+                    &self.weights.pred_codebook_pinned,
+                    &self.weights.succ_codebook_pinned,
+                    &mut self.selected_ids_dev,
+                    Some(&mut self.selected_scores_dev),
+                    m,
+                    top_k,
+                    rank,
+                    &self.draft_params_pinned,
+                    stream,
+                )
+                .map_err(map_err)?;
+            } else {
+                dflash2_selector_greedy_dev(
+                    &self.h_proj_dev,
+                    &self.cand_ids_dev,
+                    &self.cand_unary_dev,
+                    &self.weights.pred_codebook_pinned,
+                    &self.weights.succ_codebook_pinned,
+                    &mut self.selected_ids_dev,
+                    Some(&mut self.selected_scores_dev),
+                    m,
+                    top_k,
+                    rank,
+                    anchor_id as i32,
+                    stream,
+                )
+                .map_err(map_err)?;
+            }
+
+            copy_d2h_async(
+                &self.selected_ids_dev,
+                0,
+                &mut self.selected_ids_pinned.as_mut_slice()[..m * 4],
+                stream,
+            )
+            .map_err(map_err)?;
+
+            if capturing {
+                let exec = stream_end_capture_instantiate(stream).map_err(map_err)?;
+                graph_launch(&exec, stream).map_err(map_err)?;
+                self.draft_graphs.insert(key, exec);
+            }
+            stream_sync_poll(&self.draft_done_ev, stream).map_err(map_err)?;
+        }
         let drafts: Vec<u32> = self.selected_ids_pinned.as_mut_slice()[..m * 4]
             .chunks_exact(4)
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as u32)
