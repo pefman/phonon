@@ -93,6 +93,33 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    fn phonon_dflash2_sliding_gqa_attn_bounded(
+        q: *const c_void,
+        k_ring: *const c_void,
+        v_ring: *const c_void,
+        k_noise: *const c_void,
+        v_noise: *const c_void,
+        out: *mut c_void,
+        q_len: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        start_pos: i32,
+        ring_cap: i32,
+        sliding_window: i32,
+        min_valid_pos: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn phonon_dflash2_scatter_tap_f32(
+        src: *const c_void,
+        dst: *mut c_void,
+        src_tok_off: i32,
+        t_len: i32,
+        hidden_size: i32,
+        tap_idx: i32,
+        num_taps: i32,
+        stream: *mut c_void,
+    ) -> i32;
     fn phonon_dflash2_topk_f32(
         logits: *const c_void,
         out_ids: *mut c_void,
@@ -1048,5 +1075,398 @@ pub fn dflash2_ingest_ctx_dev<L: DFlash2Linear>(
             stream,
         )?;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dflash2_sliding_gqa_attn_bounded_dev(
+    q: &DeviceBuf,
+    k_ring: &DeviceBuf,
+    v_ring: &DeviceBuf,
+    k_noise: &DeviceBuf,
+    v_noise: &DeviceBuf,
+    out: &mut DeviceBuf,
+    q_len: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    start_pos: usize,
+    ring_cap: usize,
+    sliding_window: usize,
+    min_valid_pos: usize,
+    stream: &CudaStream,
+) -> Result<(), CudaError> {
+    #[cfg(phonon_has_cuda)]
+    {
+        check_rc(unsafe {
+            phonon_dflash2_sliding_gqa_attn_bounded(
+                q.as_ptr(),
+                k_ring.as_ptr(),
+                v_ring.as_ptr(),
+                k_noise.as_ptr(),
+                v_noise.as_ptr(),
+                out.as_mut_ptr(),
+                q_len as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                start_pos as i32,
+                ring_cap as i32,
+                sliding_window as i32,
+                min_valid_pos as i32,
+                stream.raw(),
+            )
+        })
+    }
+    #[cfg(not(phonon_has_cuda))]
+    {
+        let _ = (q, k_ring, v_ring, k_noise, v_noise, out, q_len, num_q_heads, num_kv_heads, head_dim, start_pos, ring_cap, sliding_window, min_valid_pos, stream);
+        Err(CudaError(-1))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dflash2_scatter_tap_dev(
+    src: &DeviceBuf,
+    dst: &mut DeviceBuf,
+    src_tok_off: usize,
+    t_len: usize,
+    hidden_size: usize,
+    tap_idx: usize,
+    num_taps: usize,
+    stream: &CudaStream,
+) -> Result<(), CudaError> {
+    #[cfg(phonon_has_cuda)]
+    {
+        check_rc(unsafe {
+            phonon_dflash2_scatter_tap_f32(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                src_tok_off as i32,
+                t_len as i32,
+                hidden_size as i32,
+                tap_idx as i32,
+                num_taps as i32,
+                stream.raw(),
+            )
+        })
+    }
+    #[cfg(not(phonon_has_cuda))]
+    {
+        let _ = (src, dst, src_tok_off, t_len, hidden_size, tap_idx, num_taps, stream);
+        Err(CudaError(-1))
+    }
+}
+
+/// Bounded variant of dflash2_forward_block_dev that only attends to KV ring positions >= min_valid_pos.
+#[allow(clippy::too_many_arguments)]
+pub fn dflash2_forward_block_bounded_dev<L: DFlash2Linear>(
+    params: &DFlash2Params,
+    target_hidden: &DeviceBuf,
+    noise_emb: &DeviceBuf,
+    ctx_len: usize,
+    q_len: usize,
+    start_pos: usize,
+    min_valid_pos: usize,
+    proj: &L,
+    bf16_small: &HashMap<String, DeviceBuf>,
+    kv_ring: &mut DraftKvRing,
+    ws: &mut DFlash2Workspace,
+    final_out: &mut DeviceBuf,
+    stream: &CudaStream,
+) -> Result<(), CudaError> {
+    let h = params.hidden_size;
+    let inter = params.intermediate_size;
+    let q_dim = params.num_q_heads * params.head_dim;
+    let kv_dim = params.num_kv_heads * params.head_dim;
+    let conv_dyn_dim = 2 * params.conv_kernel_size * (h / params.conv_group_size);
+    let eps = params.rms_norm_eps;
+    let get_bf16 = |name: &str| bf16_small.get(name).ok_or(CudaError(-3));
+
+    if ctx_len > 0 {
+        proj.linear(
+            target_hidden,
+            "fc.weight",
+            &mut ws.ctx_proj,
+            ctx_len,
+            h,
+            params.num_tap_layers * h,
+            stream,
+        )?;
+        dflash2_rmsnorm_dev(
+            &ws.ctx_proj,
+            get_bf16("hidden_norm.weight")?,
+            &mut ws.ctx_feat,
+            ctx_len,
+            h,
+            eps,
+            stream,
+        )?;
+    }
+
+    crate::copy_d2d_async(&mut ws.hidden_a, 0, noise_emb, 0, q_len * h * 4, stream)?;
+
+    for li in 0..params.num_layers {
+        let p = format!("layers.{li}");
+        dflash2_rmsnorm_dev(
+            &ws.hidden_a,
+            get_bf16(&format!("{p}.input_layernorm.weight"))?,
+            &mut ws.normed,
+            q_len,
+            h,
+            eps,
+            stream,
+        )?;
+        linear_bf16_w_dev_async(
+            &ws.normed,
+            get_bf16(&format!("{p}.attention_conv.kernel_projection.weight"))?,
+            &mut ws.conv_dyn,
+            q_len,
+            conv_dyn_dim,
+            h,
+            stream,
+        )?;
+        dflash2_dynamic_conv_dev(
+            &ws.normed,
+            &ws.conv_dyn,
+            get_bf16(&format!("{p}.attention_conv.base_kernel"))?,
+            &mut ws.conv_out,
+            q_len,
+            h,
+            params.conv_kernel_size,
+            params.conv_group_size,
+            0,
+            stream,
+        )?;
+        proj.linear(
+            &ws.conv_out,
+            &format!("{p}.self_attn.q_proj.weight"),
+            &mut ws.q_buf,
+            q_len,
+            q_dim,
+            h,
+            stream,
+        )?;
+        dflash2_rmsnorm_dev(
+            &ws.q_buf,
+            get_bf16(&format!("{p}.self_attn.q_norm.weight"))?,
+            &mut ws.q_normed,
+            q_len * params.num_q_heads,
+            params.head_dim,
+            eps,
+            stream,
+        )?;
+        if ctx_len > 0 {
+            proj.linear(
+                &ws.ctx_feat,
+                &format!("{p}.self_attn.k_proj.weight"),
+                &mut ws.k_ctx,
+                ctx_len,
+                kv_dim,
+                h,
+                stream,
+            )?;
+            dflash2_rmsnorm_dev(
+                &ws.k_ctx,
+                get_bf16(&format!("{p}.self_attn.k_norm.weight"))?,
+                &mut ws.k_ctx_normed,
+                ctx_len * params.num_kv_heads,
+                params.head_dim,
+                eps,
+                stream,
+            )?;
+            proj.linear(
+                &ws.ctx_feat,
+                &format!("{p}.self_attn.v_proj.weight"),
+                &mut ws.v_ctx,
+                ctx_len,
+                kv_dim,
+                h,
+                stream,
+            )?;
+        }
+        proj.linear(
+            &ws.conv_out,
+            &format!("{p}.self_attn.k_proj.weight"),
+            &mut ws.k_noise,
+            q_len,
+            kv_dim,
+            h,
+            stream,
+        )?;
+        dflash2_rmsnorm_dev(
+            &ws.k_noise,
+            get_bf16(&format!("{p}.self_attn.k_norm.weight"))?,
+            &mut ws.k_noise_normed,
+            q_len * params.num_kv_heads,
+            params.head_dim,
+            eps,
+            stream,
+        )?;
+        proj.linear(
+            &ws.conv_out,
+            &format!("{p}.self_attn.v_proj.weight"),
+            &mut ws.v_noise,
+            q_len,
+            kv_dim,
+            h,
+            stream,
+        )?;
+        dflash2_rope_kv_ring_write_dev(
+            &mut ws.q_normed,
+            &ws.k_ctx_normed,
+            &ws.v_ctx,
+            &mut ws.k_noise_normed,
+            &mut kv_ring.k_rings[li],
+            &mut kv_ring.v_rings[li],
+            ctx_len,
+            q_len,
+            params.num_q_heads,
+            params.num_kv_heads,
+            params.head_dim,
+            start_pos,
+            kv_ring.ring_cap,
+            params.rope_theta,
+            stream,
+        )?;
+        dflash2_sliding_gqa_attn_bounded_dev(
+            &ws.q_normed,
+            &kv_ring.k_rings[li],
+            &kv_ring.v_rings[li],
+            &ws.k_noise_normed,
+            &ws.v_noise,
+            &mut ws.attn_out,
+            q_len,
+            params.num_q_heads,
+            params.num_kv_heads,
+            params.head_dim,
+            start_pos,
+            kv_ring.ring_cap,
+            params.sliding_window,
+            min_valid_pos,
+            stream,
+        )?;
+        proj.linear(
+            &ws.attn_out,
+            &format!("{p}.self_attn.o_proj.weight"),
+            &mut ws.o_out,
+            q_len,
+            h,
+            q_dim,
+            stream,
+        )?;
+        dflash2_dynamic_conv_dev(
+            &ws.o_out,
+            &ws.conv_dyn,
+            get_bf16(&format!("{p}.attention_conv.base_kernel"))?,
+            &mut ws.conv_out,
+            q_len,
+            h,
+            params.conv_kernel_size,
+            params.conv_group_size,
+            1,
+            stream,
+        )?;
+        dflash2_residual_add_dev(
+            &ws.hidden_a,
+            &ws.conv_out,
+            &mut ws.hidden_b,
+            q_len * h,
+            stream,
+        )?;
+        dflash2_rmsnorm_dev(
+            &ws.hidden_b,
+            get_bf16(&format!("{p}.post_attention_layernorm.weight"))?,
+            &mut ws.normed,
+            q_len,
+            h,
+            eps,
+            stream,
+        )?;
+        linear_bf16_w_dev_async(
+            &ws.normed,
+            get_bf16(&format!("{p}.mlp_conv.kernel_projection.weight"))?,
+            &mut ws.conv_dyn,
+            q_len,
+            conv_dyn_dim,
+            h,
+            stream,
+        )?;
+        dflash2_dynamic_conv_dev(
+            &ws.normed,
+            &ws.conv_dyn,
+            get_bf16(&format!("{p}.mlp_conv.base_kernel"))?,
+            &mut ws.conv_out,
+            q_len,
+            h,
+            params.conv_kernel_size,
+            params.conv_group_size,
+            0,
+            stream,
+        )?;
+        proj.linear(
+            &ws.conv_out,
+            &format!("{p}.mlp.gate_proj.weight"),
+            &mut ws.gate_out,
+            q_len,
+            inter,
+            h,
+            stream,
+        )?;
+        proj.linear(
+            &ws.conv_out,
+            &format!("{p}.mlp.up_proj.weight"),
+            &mut ws.up_out,
+            q_len,
+            inter,
+            h,
+            stream,
+        )?;
+        silu_mul_dev(
+            &ws.gate_out,
+            &ws.up_out,
+            &mut ws.mlp_mid,
+            q_len * inter,
+            stream,
+        )?;
+        proj.linear(
+            &ws.mlp_mid,
+            &format!("{p}.mlp.down_proj.weight"),
+            &mut ws.down_out,
+            q_len,
+            h,
+            inter,
+            stream,
+        )?;
+        dflash2_dynamic_conv_dev(
+            &ws.down_out,
+            &ws.conv_dyn,
+            get_bf16(&format!("{p}.mlp_conv.base_kernel"))?,
+            &mut ws.conv_out,
+            q_len,
+            h,
+            params.conv_kernel_size,
+            params.conv_group_size,
+            1,
+            stream,
+        )?;
+        dflash2_residual_add_dev(
+            &ws.hidden_b,
+            &ws.conv_out,
+            &mut ws.hidden_a,
+            q_len * h,
+            stream,
+        )?;
+    }
+
+    dflash2_rmsnorm_dev(
+        &ws.hidden_a,
+        get_bf16("norm.weight")?,
+        final_out,
+        q_len,
+        h,
+        eps,
+        stream,
+    )?;
     Ok(())
 }

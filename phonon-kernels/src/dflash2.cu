@@ -198,7 +198,8 @@ __global__ void dflash2_sliding_gqa_attn_kernel(
     int head_dim,
     int start_pos,
     int ring_cap,
-    int sliding_window
+    int sliding_window,
+    int min_valid_pos
 ) {
     int hq = blockIdx.x;
     int qi = blockIdx.y;
@@ -216,6 +217,7 @@ __global__ void dflash2_sliding_gqa_attn_kernel(
     if (k_min < 0) k_min = 0;
     int ring_oldest = start_pos - ring_cap;
     if (k_min < ring_oldest) k_min = ring_oldest;
+    if (k_min < min_valid_pos) k_min = min_valid_pos;
     int k_max = q_pos;
 
     float m_i = -1e30f;
@@ -499,7 +501,7 @@ extern "C" int phonon_dflash2_rope_kv_ring_write(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int phonon_dflash2_sliding_gqa_attn(
+extern "C" int phonon_dflash2_sliding_gqa_attn_bounded(
     const void* q,
     const void* k_ring,
     const void* v_ring,
@@ -513,6 +515,7 @@ extern "C" int phonon_dflash2_sliding_gqa_attn(
     int start_pos,
     int ring_cap,
     int sliding_window,
+    int min_valid_pos,
     void* stream
 ) {
     if (q_len <= 0) return 0;
@@ -531,7 +534,8 @@ extern "C" int phonon_dflash2_sliding_gqa_attn(
         head_dim,
         start_pos,
         ring_cap,
-        sliding_window
+        sliding_window,
+        min_valid_pos
     );
     return static_cast<int>(cudaGetLastError());
 }
@@ -601,6 +605,74 @@ extern "C" int phonon_dflash2_topk_f32(
         m_slots,
         vocab_size,
         top_k
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_dflash2_sliding_gqa_attn(
+    const void* q,
+    const void* k_ring,
+    const void* v_ring,
+    const void* k_noise,
+    const void* v_noise,
+    void* out,
+    int q_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int start_pos,
+    int ring_cap,
+    int sliding_window,
+    void* stream
+) {
+    return phonon_dflash2_sliding_gqa_attn_bounded(
+        q, k_ring, v_ring, k_noise, v_noise, out,
+        q_len, num_q_heads, num_kv_heads, head_dim,
+        start_pos, ring_cap, sliding_window, 0, stream
+    );
+}
+
+// 8. Scatter one target tap tensor [T, H] into concatenated taps [T, num_taps * H] at slot tap_idx.
+__global__ void dflash2_scatter_tap_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int src_tok_off,
+    int t_len,
+    int hidden_size,
+    int tap_idx,
+    int num_taps
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = t_len * hidden_size;
+    if (idx >= total) return;
+    int tok = idx / hidden_size;
+    int col = idx % hidden_size;
+    size_t src_idx = static_cast<size_t>(src_tok_off + tok) * hidden_size + col;
+    dst[(static_cast<size_t>(tok) * num_taps + tap_idx) * hidden_size + col] = src[src_idx];
+}
+
+extern "C" int phonon_dflash2_scatter_tap_f32(
+    const void* src,
+    void* dst,
+    int src_tok_off,
+    int t_len,
+    int hidden_size,
+    int tap_idx,
+    int num_taps,
+    void* stream
+) {
+    int total = t_len * hidden_size;
+    if (total <= 0) return 0;
+    int block = 256;
+    int grid = (total + block - 1) / block;
+    dflash2_scatter_tap_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(src),
+        static_cast<float*>(dst),
+        src_tok_off,
+        t_len,
+        hidden_size,
+        tap_idx,
+        num_taps
     );
     return static_cast<int>(cudaGetLastError());
 }

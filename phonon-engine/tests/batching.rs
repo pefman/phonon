@@ -68,6 +68,8 @@ fn make_opts(
         mtp,
         mtp_draft: 2,
         max_running,
+        dflash: None,
+        dflash_block: 8,
     }
 }
 
