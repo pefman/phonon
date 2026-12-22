@@ -1012,15 +1012,22 @@ pub struct ChainWorkspace {
     pub argmax_lps_dev: phonon_kernels::DeviceBuf,
     // Pinned host staging buffers
     pub pinned_io: phonon_kernels::PinnedBuf,
-    pub pinned_router_ids: phonon_kernels::PinnedBuf,
-    pub pinned_router_weights: phonon_kernels::PinnedBuf,
+    pub pinned_router_ids: phonon_kernels::MappedPinnedBuf,
+    pub pinned_router_weights: phonon_kernels::MappedPinnedBuf,
     pub pinned_top5: phonon_kernels::PinnedBuf,
-    // Stage 4: per-layer static T=1 CUDA graphs (enabled by default; PHONON_CUDA_GRAPHS=0 disables).
+    pub pinned_verify_top5: phonon_kernels::PinnedBuf,
+    pub pos_dev: phonon_kernels::DeviceBuf,
+    pub pinned_pos: phonon_kernels::PinnedBuf,
+    pub router_done_ev: phonon_kernels::CudaEvent,
+    // Stage 4 / Phase 2 W6: per-layer T=1 and T=4 verify CUDA graphs (PHONON_CUDA_GRAPHS=0 disables).
     pub cuda_graphs_enabled: bool,
     pub decode_gdn_pre_router: Vec<Option<phonon_kernels::CudaGraphExec>>,
     pub decode_shared: Vec<Option<phonon_kernels::CudaGraphExec>>,
     pub decode_post_moe: Vec<Option<phonon_kernels::CudaGraphExec>>,
     pub decode_final_fast: Option<phonon_kernels::CudaGraphExec>,
+    pub verify_shared_t4: Vec<Option<phonon_kernels::CudaGraphExec>>,
+    pub verify_post_moe_t4: Vec<Option<phonon_kernels::CudaGraphExec>>,
+    pub verify_final_fast_t4: Option<phonon_kernels::CudaGraphExec>,
 }
 
 impl ChainWorkspace {
@@ -1073,16 +1080,23 @@ impl ChainWorkspace {
             argmax_ids_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
             argmax_lps_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
             pinned_io: phonon_kernels::alloc_pinned_bytes(io_bytes).map_err(map_err)?,
-            pinned_router_ids: phonon_kernels::alloc_pinned_bytes(t * top_k * 4)
+            pinned_router_ids: phonon_kernels::alloc_pinned_mapped_cached_bytes(t * top_k * 4)
                 .map_err(map_err)?,
-            pinned_router_weights: phonon_kernels::alloc_pinned_bytes(t * top_k * 4)
+            pinned_router_weights: phonon_kernels::alloc_pinned_mapped_cached_bytes(t * top_k * 4)
                 .map_err(map_err)?,
             pinned_top5: phonon_kernels::alloc_pinned_bytes(64).map_err(map_err)?,
+            pinned_verify_top5: phonon_kernels::alloc_pinned_bytes(512).map_err(map_err)?,
+            pos_dev: phonon_kernels::alloc_bytes(16).map_err(map_err)?,
+            pinned_pos: phonon_kernels::alloc_pinned_bytes(16).map_err(map_err)?,
+            router_done_ev: phonon_kernels::create_event().map_err(map_err)?,
             cuda_graphs_enabled: std::env::var("PHONON_CUDA_GRAPHS").ok().as_deref() != Some("0"),
             decode_gdn_pre_router: Vec::new(),
             decode_shared: Vec::new(),
             decode_post_moe: Vec::new(),
             decode_final_fast: None,
+            verify_shared_t4: Vec::new(),
+            verify_post_moe_t4: Vec::new(),
+            verify_final_fast_t4: None,
         })
     }
 

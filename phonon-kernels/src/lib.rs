@@ -163,6 +163,10 @@ impl MappedPinnedBuf {
         self.len_bytes
     }
 
+    pub fn as_ptr(&self) -> *const u8 {
+        self.host_ptr
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len_bytes == 0
     }
@@ -267,6 +271,11 @@ mod cuda {
         fn phonon_cuda_free_host_thp(ptr: *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_malloc_host_wc(out: *mut *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_malloc_host_mapped(
+            out_host: *mut *mut c_void,
+            out_dev: *mut *mut c_void,
+            bytes: usize,
+        ) -> i32;
+        fn phonon_cuda_malloc_host_mapped_cached(
             out_host: *mut *mut c_void,
             out_dev: *mut *mut c_void,
             bytes: usize,
@@ -452,6 +461,7 @@ mod cuda {
         fn phonon_cuda_event_create(out: *mut *mut c_void) -> i32;
         fn phonon_cuda_event_destroy(event: *mut c_void) -> i32;
         fn phonon_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> i32;
+        fn phonon_cuda_event_query(event: *mut c_void) -> i32;
         fn phonon_gemm_f32_host(
             a: *const f32,
             b: *const f32,
@@ -1040,6 +1050,17 @@ mod cuda {
         })
     }
 
+    pub fn alloc_pinned_mapped_cached_bytes(bytes: usize) -> Result<MappedPinnedBuf, CudaError> {
+        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        check(unsafe { phonon_cuda_malloc_host_mapped_cached(&mut host_ptr, &mut dev_ptr, bytes) })?;
+        Ok(MappedPinnedBuf {
+            host_ptr: host_ptr as *mut u8,
+            dev_ptr,
+            len_bytes: bytes,
+        })
+    }
+
     pub fn create_stream() -> Result<CudaStream, CudaError> {
         let mut raw: *mut c_void = std::ptr::null_mut();
         check(unsafe { phonon_cuda_stream_create(&mut raw) })?;
@@ -1099,6 +1120,25 @@ mod cuda {
 
     pub fn event_record(event: &CudaEvent, stream: &CudaStream) -> Result<(), CudaError> {
         check(unsafe { phonon_cuda_event_record(event.raw(), stream.raw()) })
+    }
+
+    pub fn event_query(event: &CudaEvent) -> Result<bool, CudaError> {
+        let code = unsafe { phonon_cuda_event_query(event.raw()) };
+        if code == 0 {
+            Ok(true)
+        } else if code == -1 {
+            Ok(false)
+        } else {
+            Err(CudaError(code))
+        }
+    }
+
+    pub fn stream_sync_poll(event: &CudaEvent, stream: &CudaStream) -> Result<(), CudaError> {
+        event_record(event, stream)?;
+        while !event_query(event)? {
+            std::hint::spin_loop();
+        }
+        Ok(())
     }
 
     pub fn copy_h2d_async(
@@ -2554,6 +2594,31 @@ mod cuda {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_topk_softmax_mapped_dev(
+        logits_dev: &DeviceBuf,
+        out_ids: &mut MappedPinnedBuf,
+        out_weights: &mut MappedPinnedBuf,
+        t: usize,
+        num_experts: usize,
+        top_k: usize,
+        norm_topk_prob: bool,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_router_topk_softmax_dev(
+                logits_dev.as_ptr() as *const f32,
+                out_ids.dev_ptr as *mut u32,
+                out_weights.dev_ptr as *mut f32,
+                t as i32,
+                num_experts as i32,
+                top_k as i32,
+                if norm_topk_prob { 1 } else { 0 },
+                stream.raw(),
+            )
+        })
+    }
+
     pub fn argmax_top5_dev(
         logits_dev: &DeviceBuf,
         scratch_dev: &mut DeviceBuf,
@@ -3078,6 +3143,9 @@ mod cuda {
     pub fn alloc_pinned_mapped_bytes(_bytes: usize) -> Result<MappedPinnedBuf, CudaError> {
         Err(CudaError(-1))
     }
+    pub fn alloc_pinned_mapped_cached_bytes(_bytes: usize) -> Result<MappedPinnedBuf, CudaError> {
+        Err(CudaError(-1))
+    }
     pub fn create_stream() -> Result<CudaStream, CudaError> {
         Err(CudaError(-1))
     }
@@ -3104,6 +3172,12 @@ mod cuda {
     }
 
     pub fn event_record(_event: &CudaEvent, _stream: &CudaStream) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn event_query(_event: &CudaEvent) -> Result<bool, CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn stream_sync_poll(_event: &CudaEvent, _stream: &CudaStream) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
     pub fn copy_h2d_async(
@@ -3885,6 +3959,11 @@ mod cuda {
     ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_topk_softmax_mapped_dev(
+        _logits_dev: &DeviceBuf, _out_ids: &mut MappedPinnedBuf, _out_weights: &mut MappedPinnedBuf,
+        _t: usize, _num_experts: usize, _top_k: usize, _norm_topk_prob: bool, _stream: &CudaStream,
+    ) -> Result<(), CudaError> { Err(CudaError(-1)) }
     pub fn argmax_top5_dev(
         _l: &DeviceBuf,
         _sc: &mut DeviceBuf,
@@ -3953,10 +4032,10 @@ mod cuda {
 }
 
 pub use cuda::{
-    CudaGraphExec, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes,
+    CudaGraphExec, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes, alloc_pinned_mapped_cached_bytes,
     alloc_pinned_thp_bytes, alloc_pinned_wc_bytes, argmax_top5_dev, argmax_top5_row_dev,
     copy_d2d_async, copy_d2h_async, copy_h2d_async, create_event, create_stream, download_bytes,
-    download_f32, embed_repeat_hc_dev, event_record, gdn_conv1d_silu_dev, gdn_conv1d_silu_row_dev,
+    download_f32, embed_repeat_hc_dev, event_query, event_record, gdn_conv1d_silu_dev, gdn_conv1d_silu_row_dev,
     gdn_recurrence_gated_norm_dev, gdn_recurrence_gated_norm_exact_dev,
     gdn_recurrence_gated_norm_row_dev, gemm_f32_host, gemma_rmsnorm_dev, gemma_rmsnorm_host,
     graph_launch, hc_add_broadcast_dev, hc_combine_bf16_dev, hc_combine_fp8_row_dev,
@@ -3971,10 +4050,10 @@ pub use cuda::{
     nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr,
     ple_dilated_conv_dev, ple_dilated_conv_row_dev, ple_dilated_conv_step_dev, ple_gate_dev,
     qsa_gqa_dev, qsa_gqa_pos_dev, qsa_gqa_row_dev, qsa_prep_and_kv_append_dev, qsa_prep_and_kv_append_pos_dev, qsa_prep_and_kv_append_row_dev,
-    router_topk_softmax_dev, shared_add_hc_combine_bf16_dev, shared_add_hc_combine_fp8_row_dev,
+    router_topk_softmax_dev, router_topk_softmax_mapped_dev, shared_add_hc_combine_bf16_dev, shared_add_hc_combine_fp8_row_dev,
     shared_expert_add_dev, shared_expert_gate_up_silu_sgate_dev,
     shared_expert_gate_up_silu_sgate_int8_row_dev, silu_mul_dev, silu_mul_host,
-    stream_begin_capture, stream_end_capture_instantiate, stream_sync, stream_wait_event, sync,
+    stream_begin_capture, stream_end_capture_instantiate, stream_sync, stream_sync_poll, stream_wait_event, sync,
     upload_bytes, upload_f32, w4a4_expert_host,
 };
 

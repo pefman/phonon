@@ -945,17 +945,6 @@ __global__ void qsa_gqa_split_stage1_multi_q_warp_kernel(
     const int p_end = min(max_causal_len, p_start + chunk);
 
     if (p_start >= p_end) {
-        #pragma unroll
-        for (int tok = 0; tok < T_Q; ++tok) {
-            const int th = tok * nh + h;
-            const size_t dst_base = ((size_t)th * num_splits + sp) * 256 + lane * 8;
-            if (lane == 0) {
-                partial_m[th * num_splits + sp] = -INFINITY;
-                partial_l[th * num_splits + sp] = 0.0f;
-            }
-            *reinterpret_cast<float4*>(partial_acc + dst_base) = make_float4(0.f, 0.f, 0.f, 0.f);
-            *reinterpret_cast<float4*>(partial_acc + dst_base + 4) = make_float4(0.f, 0.f, 0.f, 0.f);
-        }
         pdl_trigger();
         return;
     }
@@ -1089,7 +1078,9 @@ __global__ void qsa_gqa_split_stage2_multi_q_kernel(
     const float* __restrict__ gate_in,
     float* __restrict__ out,
     int nh,
-    int num_splits
+    int num_splits,
+    int t_q,
+    const int* __restrict__ start_pos_dev
 ) {
     const int h = blockIdx.x;
     const int tok = blockIdx.y;
@@ -1097,15 +1088,28 @@ __global__ void qsa_gqa_split_stage2_multi_q_kernel(
     if (h >= nh || d >= 256) return;
 
     pdl_wait();
+    int active_splits = num_splits;
+    if (start_pos_dev) {
+        const int max_causal_len = (*start_pos_dev) + t_q;
+        int chunk = 64;
+        if (max_causal_len > 64 * num_splits) {
+            chunk = (max_causal_len <= 256 * num_splits) ? 256
+                  : (((max_causal_len + num_splits - 1) / num_splits + 15) & ~15);
+        }
+        active_splits = (max_causal_len + chunk - 1) / chunk;
+        if (active_splits < 1) active_splits = 1;
+        if (active_splits > num_splits) active_splits = num_splits;
+    }
+
     const int th = tok * nh + h;
     float m_global = -INFINITY;
-    for (int sp = 0; sp < num_splits; ++sp) {
+    for (int sp = 0; sp < active_splits; ++sp) {
         m_global = fmaxf(m_global, partial_m[th * num_splits + sp]);
     }
 
     float l_global = 0.0f;
     float acc_global = 0.0f;
-    for (int sp = 0; sp < num_splits; ++sp) {
+    for (int sp = 0; sp < active_splits; ++sp) {
         float l_sp = partial_l[th * num_splits + sp];
         if (l_sp == 0.0f) continue;
         float w = expf(partial_m[th * num_splits + sp] - m_global);
@@ -1693,7 +1697,7 @@ extern "C" int phonon_qsa_gqa_dev(
             }
             if (err != cudaSuccess) return static_cast<int>(err);
             err = launch_pdl(qsa_gqa_split_stage2_multi_q_kernel, dim3(nh, step, 1), dim3(256), 0, s,
-                partial_acc, partial_m, partial_l, g_blk, o_blk, nh, splits);
+                partial_acc, partial_m, partial_l, g_blk, o_blk, nh, splits, step, (const int*)nullptr);
             if (err != cudaSuccess) return static_cast<int>(err);
             tok += step;
         }
@@ -1823,6 +1827,6 @@ extern "C" int phonon_qsa_gqa_pos_dev(
     }
     if (err != cudaSuccess) return static_cast<int>(err);
     err = launch_pdl(qsa_gqa_split_stage2_multi_q_kernel, dim3(nh, T, 1), dim3(256), 0, s,
-        partial_acc, partial_m, partial_l, gate_in, out, nh, fixed_splits);
+        partial_acc, partial_m, partial_l, gate_in, out, nh, fixed_splits, T, start_pos_dev);
     return static_cast<int>(err);
 }

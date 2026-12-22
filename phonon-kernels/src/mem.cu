@@ -45,6 +45,21 @@ extern "C" int phonon_cuda_malloc_host_mapped(void** out_host, void** out_dev, s
     return 0;
 }
 
+extern "C" int phonon_cuda_malloc_host_mapped_cached(void** out_host, void** out_dev, size_t bytes) {
+    if (out_host == nullptr || out_dev == nullptr) return 1;
+    *out_host = nullptr;
+    *out_dev = nullptr;
+    if (bytes == 0) return 0;
+    cudaError_t err = cudaHostAlloc(out_host, bytes, cudaHostAllocMapped);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    err = cudaHostGetDevicePointer(out_dev, *out_host, 0);
+    if (err != cudaSuccess) {
+        cudaFreeHost(*out_host);
+        *out_host = nullptr;
+        return static_cast<int>(err);
+    }
+    return 0;
+}
 
 extern "C" int phonon_cuda_malloc_host_thp(void** out, size_t bytes) {
     if (out == nullptr) return 1;
@@ -161,6 +176,14 @@ extern "C" int phonon_cuda_event_record(void* event, void* stream) {
     if (event == nullptr) return 1;
     return static_cast<int>(cudaEventRecord(
         static_cast<cudaEvent_t>(event), static_cast<cudaStream_t>(stream)));
+}
+
+extern "C" int phonon_cuda_event_query(void* event) {
+    if (event == nullptr) return 1;
+    cudaError_t err = cudaEventQuery(static_cast<cudaEvent_t>(event));
+    if (err == cudaSuccess) return 0;
+    if (err == cudaErrorNotReady) return -1;
+    return static_cast<int>(err);
 }
 
 extern "C" int phonon_cuda_mem_get_info(size_t* free_bytes, size_t* total_bytes) {

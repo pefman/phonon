@@ -177,8 +177,10 @@ pub struct SeqSlot {
     pub(crate) ple_state: PleState,
     pub(crate) ple_state_gpu: Option<PleConvStateGpu>,
     pub(crate) pos_cursor: usize,
-    /// Per-slot CUDA graph execs for GDN decode (embed this slot's state pointers).
+    /// Per-slot CUDA graph execs for T=1 decode (all 40 layers: GDN + QSA).
     pub(crate) decode_gdn_pre_router: Vec<Option<phonon_kernels::CudaGraphExec>>,
+    /// Per-slot CUDA graph execs for T=4 DFlash verify (all 40 layers: GDN + QSA).
+    pub(crate) verify_pre_router_t4: Vec<Option<phonon_kernels::CudaGraphExec>>,
 }
 
 /// Loaded Qwen4-35B-A3B-NVFP4 inference engine.
@@ -629,6 +631,7 @@ impl Engine {
                 ple_state_gpu,
                 pos_cursor: 0,
                 decode_gdn_pre_router: Vec::new(),
+                verify_pre_router_t4: Vec::new(),
             });
         }
         if let Some(ref ws) = gdn_ws {
@@ -1365,8 +1368,10 @@ impl Engine {
 
         let mut cur_is_a = true;
 
-        let use_graphs = t == 1 && !hooks.is_enabled() && chain.cuda_graphs_enabled;
-        if use_graphs {
+        let graph_t1 = t == 1 && !is_dflash_verify && !hooks.is_enabled() && chain.cuda_graphs_enabled;
+        let graph_t4 = t == 4 && is_dflash_verify && !hooks.is_enabled() && chain.cuda_graphs_enabled;
+        let use_graphs = graph_t1 || graph_t4;
+        if graph_t1 {
             if slot.decode_gdn_pre_router.len() < num_layers {
                 slot.decode_gdn_pre_router.resize_with(num_layers, || None);
             }
@@ -1374,6 +1379,25 @@ impl Engine {
                 chain.decode_shared.resize_with(num_layers, || None);
                 chain.decode_post_moe.resize_with(num_layers, || None);
             }
+        } else if graph_t4 {
+            if slot.verify_pre_router_t4.len() < num_layers {
+                slot.verify_pre_router_t4.resize_with(num_layers, || None);
+            }
+            if chain.verify_shared_t4.len() < num_layers {
+                chain.verify_shared_t4.resize_with(num_layers, || None);
+                chain.verify_post_moe_t4.resize_with(num_layers, || None);
+            }
+        }
+        if use_graphs {
+            let pos_i32 = slot.pos_cursor as i32;
+            chain.pinned_pos.as_mut_slice()[..4].copy_from_slice(&pos_i32.to_ne_bytes());
+            phonon_kernels::copy_h2d_async(
+                &mut chain.pos_dev,
+                0,
+                &chain.pinned_pos.as_slice()[..4],
+                &chain.stream,
+            )
+            .map_err(map_err)?;
         }
 
         if is_dflash_verify {
@@ -1602,19 +1626,34 @@ impl Engine {
                 }
             }
 
-            let gdn_graph_hit = use_graphs
-                && layer.kind == LayerKind::Gdn
-                && slot.decode_gdn_pre_router[li].is_some();
-            if gdn_graph_hit {
-                phonon_kernels::graph_launch(
-                    slot.decode_gdn_pre_router[li].as_ref().unwrap(),
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
+            let pre_graph_hit = if graph_t1 {
+                slot.decode_gdn_pre_router[li].is_some()
+            } else if graph_t4 {
+                slot.verify_pre_router_t4[li].is_some()
+            } else {
+                false
+            };
+            if pre_graph_hit {
+                if layer.kind == LayerKind::Qsa {
+                    let kv = slot.kv_caches_gpu[li].as_mut().unwrap();
+                    if slot.pos_cursor + t > kv.max_seq_len {
+                        return Err(EngineError::Invalid(format!(
+                            "QSA KV cache overflow: pos {} + {} > max_seq_len {}",
+                            slot.pos_cursor, t, kv.max_seq_len
+                        )));
+                    }
+                    kv.seq_len = slot.pos_cursor + t;
+                }
+                let exec = if graph_t1 {
+                    slot.decode_gdn_pre_router[li].as_ref().unwrap()
+                } else {
+                    slot.verify_pre_router_t4[li].as_ref().unwrap()
+                };
+                phonon_kernels::graph_launch(exec, &chain.stream).map_err(map_err)?;
                 cur_is_a = !cur_is_a;
             } else {
-                let capturing_gdn = use_graphs && layer.kind == LayerKind::Gdn;
-                if capturing_gdn {
+                let capturing_pre = use_graphs;
+                if capturing_pre {
                     phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
                     phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
                 }
@@ -1759,18 +1798,34 @@ impl Engine {
                             h,
                             &chain.stream,
                         )?;
-                        qsa_ws.forward_chunk_dev(
-                            &qsa_cfg,
-                            slot.kv_caches_gpu[li].as_mut().unwrap(),
-                            self.qsa_weights_gpu[li].as_ref().unwrap(),
-                            &chain.attn_qkv_dev,
-                            &chain.attn_a_dev,
-                            &chain.attn_b_dev,
-                            &mut chain.attn_core_dev,
-                            slot.pos_cursor,
-                            t,
-                            &chain.stream,
-                        )?;
+                        if capturing_pre {
+                            qsa_ws.forward_chunk_pos_dev(
+                                &qsa_cfg,
+                                slot.kv_caches_gpu[li].as_mut().unwrap(),
+                                self.qsa_weights_gpu[li].as_ref().unwrap(),
+                                &chain.attn_qkv_dev,
+                                &chain.attn_a_dev,
+                                &chain.attn_b_dev,
+                                &mut chain.attn_core_dev,
+                                &chain.pos_dev,
+                                slot.pos_cursor,
+                                t,
+                                &chain.stream,
+                            )?;
+                        } else {
+                            qsa_ws.forward_chunk_dev(
+                                &qsa_cfg,
+                                slot.kv_caches_gpu[li].as_mut().unwrap(),
+                                self.qsa_weights_gpu[li].as_ref().unwrap(),
+                                &chain.attn_qkv_dev,
+                                &chain.attn_a_dev,
+                                &chain.attn_b_dev,
+                                &mut chain.attn_core_dev,
+                                slot.pos_cursor,
+                                t,
+                                &chain.stream,
+                            )?;
+                        }
                         get_mat(&q.o_proj)?.linear_dev_async(
                             &chain.attn_core_dev,
                             &mut chain.block_out_dev,
@@ -1856,10 +1911,10 @@ impl Engine {
                     hooks.record(&format!("router_l{li:03}"), &[t, num_experts], &rdump);
                 }
 
-                phonon_kernels::router_topk_softmax_dev(
+                phonon_kernels::router_topk_softmax_mapped_dev(
                     &chain.router_logits_dev,
-                    &mut chain.routed_ids_dev,
-                    &mut chain.routed_weights_dev,
+                    &mut chain.pinned_router_ids,
+                    &mut chain.pinned_router_weights,
                     t,
                     num_experts,
                     top_k,
@@ -1868,31 +1923,20 @@ impl Engine {
                 )
                 .map_err(map_err)?;
 
-                let rbytes = t * top_k * 4;
-                phonon_kernels::copy_d2h_async(
-                    &chain.routed_ids_dev,
-                    0,
-                    &mut chain.pinned_router_ids.as_mut_slice()[..rbytes],
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::copy_d2h_async(
-                    &chain.routed_weights_dev,
-                    0,
-                    &mut chain.pinned_router_weights.as_mut_slice()[..rbytes],
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-
-                if capturing_gdn {
+                if capturing_pre {
                     let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
                         .map_err(map_err)?;
                     phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
-                    slot.decode_gdn_pre_router[li] = Some(exec);
+                    if graph_t1 {
+                        slot.decode_gdn_pre_router[li] = Some(exec);
+                    } else {
+                        slot.verify_pre_router_t4[li] = Some(exec);
+                    }
                 }
             }
-            // The ONE host sync per layer: read top-8 expert IDs so ExpertPool can schedule tiered H2D.
-            phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+            // Fast event-query poll for router top-8 D2H (avoids blocking OS sleep in cudaStreamSynchronize).
+            phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
+                .map_err(map_err)?;
 
             let routed_ids_slice = unsafe {
                 std::slice::from_raw_parts(
@@ -1909,12 +1953,20 @@ impl Engine {
 
             // Immediately enqueue shared-expert BF16 projections on chain.stream so they OVERLAP
             // with host ExpertPool bucketing and copy_stream RAM-expert H2D!
-            if use_graphs && chain.decode_shared[li].is_some() {
-                phonon_kernels::graph_launch(
-                    chain.decode_shared[li].as_ref().unwrap(),
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
+            let sh_graph_hit = if graph_t1 {
+                chain.decode_shared[li].is_some()
+            } else if graph_t4 {
+                chain.verify_shared_t4[li].is_some()
+            } else {
+                false
+            };
+            if sh_graph_hit {
+                let exec = if graph_t1 {
+                    chain.decode_shared[li].as_ref().unwrap()
+                } else {
+                    chain.verify_shared_t4[li].as_ref().unwrap()
+                };
+                phonon_kernels::graph_launch(exec, &chain.stream).map_err(map_err)?;
             } else {
                 if use_graphs {
                     phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
@@ -1986,7 +2038,11 @@ impl Engine {
                     let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
                         .map_err(map_err)?;
                     phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
-                    chain.decode_shared[li] = Some(exec);
+                    if graph_t1 {
+                        chain.decode_shared[li] = Some(exec);
+                    } else {
+                        chain.verify_shared_t4[li] = Some(exec);
+                    }
                 }
             }
 
@@ -2013,12 +2069,20 @@ impl Engine {
                 &chain.stream,
             )?;
 
-            if use_graphs && chain.decode_post_moe[li].is_some() {
-                phonon_kernels::graph_launch(
-                    chain.decode_post_moe[li].as_ref().unwrap(),
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
+            let pm_graph_hit = if graph_t1 {
+                chain.decode_post_moe[li].is_some()
+            } else if graph_t4 {
+                chain.verify_post_moe_t4[li].is_some()
+            } else {
+                false
+            };
+            if pm_graph_hit {
+                let exec = if graph_t1 {
+                    chain.decode_post_moe[li].as_ref().unwrap()
+                } else {
+                    chain.verify_post_moe_t4[li].as_ref().unwrap()
+                };
+                phonon_kernels::graph_launch(exec, &chain.stream).map_err(map_err)?;
                 cur_is_a = !cur_is_a;
             } else {
                 if use_graphs {
@@ -2049,7 +2113,11 @@ impl Engine {
                     let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
                         .map_err(map_err)?;
                     phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
-                    chain.decode_post_moe[li] = Some(exec);
+                    if graph_t1 {
+                        chain.decode_post_moe[li] = Some(exec);
+                    } else {
+                        chain.verify_post_moe_t4[li] = Some(exec);
+                    }
                 }
             }
         }
@@ -2065,6 +2133,42 @@ impl Engine {
                 .dflash
                 .as_mut()
                 .expect("DFlash runtime must be initialized for DFlashVerify");
+            if fast_greedy && graph_t4 && chain.verify_final_fast_t4.is_some() {
+                phonon_kernels::graph_launch(
+                    chain.verify_final_fast_t4.as_ref().unwrap(),
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
+                    .map_err(map_err)?;
+                let ids_bytes = t * 5 * 4;
+                let ids_u32 = unsafe {
+                    std::slice::from_raw_parts(
+                        chain.pinned_verify_top5.as_ptr() as *const u32,
+                        t * 5,
+                    )
+                };
+                let lps_f32 = unsafe {
+                    std::slice::from_raw_parts(
+                        chain.pinned_verify_top5.as_ptr().add(ids_bytes) as *const f32,
+                        t * 5,
+                    )
+                };
+                let mut out_rows = Vec::with_capacity(t);
+                for tok in 0..t {
+                    let base = tok * 5;
+                    let top5: Vec<(u32, f32)> = (0..5)
+                        .map(|i| (ids_u32[base + i], lps_f32[base + i]))
+                        .collect();
+                    out_rows.push((ids_u32[base], lps_f32[base], top5));
+                }
+                return Ok((ForwardOut::VerifyGreedy(out_rows), routed_chunk));
+            }
+            let capturing_vfinal = fast_greedy && graph_t4;
+            if capturing_vfinal {
+                phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+                phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
+            }
             let h_cur = if cur_is_a {
                 &chain.hidden_a_dev
             } else {
@@ -2106,18 +2210,41 @@ impl Engine {
                 }
                 let ids_bytes = t * 5 * 4;
                 let lps_bytes = t * 5 * 4;
-                let mut host_ids = vec![0u8; ids_bytes];
-                let mut host_lps = vec![0u8; lps_bytes];
-                phonon_kernels::copy_d2h_async(&df.verify_ids_dev, 0, &mut host_ids, &chain.stream)
+                phonon_kernels::copy_d2h_async(
+                    &df.verify_ids_dev,
+                    0,
+                    &mut chain.pinned_verify_top5.as_mut_slice()[..ids_bytes],
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                phonon_kernels::copy_d2h_async(
+                    &df.verify_lps_dev,
+                    0,
+                    &mut chain.pinned_verify_top5.as_mut_slice()[ids_bytes..ids_bytes + lps_bytes],
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                if capturing_vfinal {
+                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
+                        .map_err(map_err)?;
+                    phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
+                    chain.verify_final_fast_t4 = Some(exec);
+                }
+                phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
                     .map_err(map_err)?;
-                phonon_kernels::copy_d2h_async(&df.verify_lps_dev, 0, &mut host_lps, &chain.stream)
-                    .map_err(map_err)?;
-                phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
 
-                let ids_u32 =
-                    unsafe { std::slice::from_raw_parts(host_ids.as_ptr() as *const u32, t * 5) };
-                let lps_f32 =
-                    unsafe { std::slice::from_raw_parts(host_lps.as_ptr() as *const f32, t * 5) };
+                let ids_u32 = unsafe {
+                    std::slice::from_raw_parts(
+                        chain.pinned_verify_top5.as_ptr() as *const u32,
+                        t * 5,
+                    )
+                };
+                let lps_f32 = unsafe {
+                    std::slice::from_raw_parts(
+                        chain.pinned_verify_top5.as_ptr().add(ids_bytes) as *const f32,
+                        t * 5,
+                    )
+                };
                 let mut out_rows = Vec::with_capacity(t);
                 for tok in 0..t {
                     let base = tok * 5;
@@ -2144,6 +2271,31 @@ impl Engine {
                 }
                 return Ok((ForwardOut::VerifyLogits(rows), routed_chunk));
             }
+        }
+
+        slot.pos_cursor += t;
+
+        if fast_greedy && graph_t1 && chain.decode_final_fast.is_some() {
+            phonon_kernels::graph_launch(
+                chain.decode_final_fast.as_ref().unwrap(),
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+            phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
+                .map_err(map_err)?;
+            let ids =
+                unsafe { std::slice::from_raw_parts(chain.pinned_top5.as_ptr() as *const u32, 5) };
+            let lps = unsafe {
+                std::slice::from_raw_parts(chain.pinned_top5.as_ptr().add(20) as *const f32, 5)
+            };
+            let top5: Vec<(u32, f32)> = (0..5).map(|i| (ids[i], lps[i])).collect();
+            return Ok((ForwardOut::GreedyTop5(ids[0], lps[0], top5), routed_chunk));
+        }
+
+        let capturing_t1_final = fast_greedy && graph_t1;
+        if capturing_t1_final {
+            phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+            phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
         }
 
         // 3. Final hyper_connection_mixer (last token only, zero copy via offset)
@@ -2177,8 +2329,6 @@ impl Engine {
             &chain.stream,
         )?;
 
-        slot.pos_cursor += t;
-
         if fast_greedy {
             phonon_kernels::argmax_top5_dev(
                 &chain.logits_dev,
@@ -2203,7 +2353,14 @@ impl Engine {
                 &chain.stream,
             )
             .map_err(map_err)?;
-            phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+            if capturing_t1_final {
+                let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
+                    .map_err(map_err)?;
+                phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
+                chain.decode_final_fast = Some(exec);
+            }
+            phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
+                .map_err(map_err)?;
 
             let ids =
                 unsafe { std::slice::from_raw_parts(chain.pinned_top5.as_ptr() as *const u32, 5) };
