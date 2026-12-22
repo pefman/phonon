@@ -11,10 +11,10 @@ pub mod kv;
 pub mod loader;
 pub mod moe;
 pub mod moe_gpu;
-pub mod mtp;
 pub mod ple;
 pub mod qsa;
 pub mod registry;
+pub mod sampling;
 pub mod tiering;
 pub mod tokenizer;
 

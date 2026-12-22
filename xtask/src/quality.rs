@@ -686,7 +686,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
 
     if (run_q1 && ref_cache.is_none()) || (run_q2 && tasks_ref_cache.is_none()) {
-        eprintln!("quality: loading v1 reference pack {}...", v1_pack.display());
+        eprintln!(
+            "quality: loading v1 reference pack {}...",
+            v1_pack.display()
+        );
         let mut eng1 = load_engine(&v1_pack, &tokenizer)?;
         if run_q1 && ref_cache.is_none() {
             let s = suite.as_ref().unwrap();
@@ -706,7 +709,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if run_q2 && tasks_ref_cache.is_none() {
             let ts = tasks.as_ref().unwrap();
             let h = tasks_hash.as_ref().unwrap();
-            eprintln!("quality: capturing v1 Q2 task accuracy on {} tasks...", ts.len());
+            eprintln!(
+                "quality: capturing v1 Q2 task accuracy on {} tasks...",
+                ts.len()
+            );
             let results = run_tasks_on_engine(&mut eng1, ts, "v1")?;
             let c = TaskRefCache {
                 suite_hash: h.clone(),
@@ -971,4 +977,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Err("Gate Q2 failed".into())
     }
 }
-

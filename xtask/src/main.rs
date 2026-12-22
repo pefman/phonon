@@ -185,33 +185,10 @@ fn golden_cmd(args: &[String]) -> ExitCode {
     let mut pack_path = root.join("models/packs/qwen4-35b-a3b-nvfp4.phonon");
     let mut tok_dir = root.join("models/source/nvfp4-official/tokenizer-compat");
     let mut kv_mode = KvMode::Nvfp4;
-    let mut mtp = false;
-    let mut mtp_draft = 1usize;
 
     let mut i = 0;
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
-            ("--mtp", Some(v)) => {
-                mtp = match v.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => {
-                        eprintln!("xtask golden: invalid --mtp '{v}' (expected on|off)");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                i += 2;
-            }
-            ("--mtp-draft", Some(v)) => {
-                match v.parse::<usize>() {
-                    Ok(n) if (1..=3).contains(&n) => mtp_draft = n,
-                    _ => {
-                        eprintln!("xtask golden: invalid --mtp-draft '{v}' (expected 1..=3)");
-                        return ExitCode::FAILURE;
-                    }
-                }
-                i += 2;
-            }
             ("--trace", Some(v)) => {
                 trace_dir = PathBuf::from(v);
                 i += 2;
@@ -242,9 +219,7 @@ fn golden_cmd(args: &[String]) -> ExitCode {
         }
     }
 
-    match golden::run_golden_with_mtp(
-        &root, &trace_dir, &pack_path, &tok_dir, kv_mode, mtp, mtp_draft,
-    ) {
+    match golden::run_golden(&root, &trace_dir, &pack_path, &tok_dir, kv_mode) {
         Ok(report) => {
             report.print_summary();
             if report.hard_pass() {

@@ -46,7 +46,6 @@ pub struct AppState {
     pub model_id: String,
     pub max_seq_len: usize,
     pub max_running: usize,
-    pub mtp_active: bool,
     pub dflash_active: bool,
     pub dflash_block: usize,
     pub default_thinking: bool,
@@ -84,7 +83,6 @@ impl AppState {
     ) -> Self {
         let max_seq_len = engine.max_seq_len();
         let max_running = engine.max_running();
-        let mtp_active = engine.mtp_active();
         let dflash_active = engine.dflash_active();
         let dflash_block = engine.dflash_block();
         let eos_token_id = engine.eos_token_id();
@@ -97,7 +95,6 @@ impl AppState {
             model_id: model_id.into(),
             max_seq_len,
             max_running,
-            mtp_active,
             dflash_active,
             dflash_block,
             default_thinking,
@@ -160,7 +157,6 @@ async fn handle_models(State(state): State<AppState>) -> Json<ModelsResponse> {
             owned_by: "phonon",
             context_length: state.max_seq_len,
             max_model_len: state.max_seq_len,
-            mtp: state.mtp_active,
             dflash: state.dflash_active,
             dflash_block: state.dflash_block,
             max_running: state.max_running,

@@ -4,7 +4,7 @@
 //!   cargo test --release -p phonon-engine --test batching -- --ignored --nocapture --test-threads=1
 
 use phonon_engine::EngineError;
-use phonon_engine::engine::{Engine, EngineOpts, GenerateOpts, SoloMtpState};
+use phonon_engine::engine::{Engine, EngineOpts, GenerateOpts};
 use phonon_engine::hooks::HookBus;
 use phonon_engine::loader::KvMode;
 use phonon_engine::tiering::TierOpts;
@@ -50,12 +50,7 @@ fn load_golden_prompt0() -> (Vec<u32>, Vec<u32>) {
     (prompt_ids, gen_ids)
 }
 
-fn make_opts(
-    max_running: usize,
-    max_seq_len: usize,
-    max_vram_mib: Option<usize>,
-    mtp: bool,
-) -> EngineOpts {
+fn make_opts(max_running: usize, max_seq_len: usize, max_vram_mib: Option<usize>) -> EngineOpts {
     EngineOpts {
         kv_mode: KvMode::default(),
         max_seq_len,
@@ -65,11 +60,9 @@ fn make_opts(
             max_vram_mib,
             ..TierOpts::default()
         },
-        mtp,
-        mtp_draft: 2,
         max_running,
         dflash: None,
-        dflash_block: 8,
+        dflash_block: 4,
     }
 }
 
@@ -120,8 +113,7 @@ fn gate_b1_b2_bitwise_batch_invariance_n2_n4() {
 
     // 1. Ground truth from N=1 Engine (also verifies Gate B1 vs golden trace)
     let solo_outputs: Vec<Vec<u32>> = {
-        let mut eng1 =
-            Engine::load(&pack, None, make_opts(1, 4096, None, false)).expect("load N=1");
+        let mut eng1 = Engine::load(&pack, None, make_opts(1, 4096, None)).expect("load N=1");
         let outs: Vec<Vec<u32>> = prompts
             .iter()
             .zip(targets.iter())
@@ -155,7 +147,7 @@ fn gate_b1_b2_bitwise_batch_invariance_n2_n4() {
     };
 
     // 2. Load N=4 Engine
-    let mut eng4 = Engine::load(&pack, None, make_opts(4, 4096, None, false)).expect("load N=4");
+    let mut eng4 = Engine::load(&pack, None, make_opts(4, 4096, None)).expect("load N=4");
 
     // 2a. B1 on N=4 solo
     let n4_solo0 = run_solo_greedy(&mut eng4, &prompts[0], targets[0]);
@@ -275,7 +267,7 @@ fn gate_b3_cancel_and_slot_reuse() {
         315, 1550, 264, 3491, 2326, 13,
     ];
 
-    let mut eng = Engine::load(&pack, None, make_opts(2, 4096, None, false)).expect("load N=2");
+    let mut eng = Engine::load(&pack, None, make_opts(2, 4096, None)).expect("load N=2");
     let solo_b = run_solo_greedy(&mut eng, &p_b, 24);
     let solo_c = run_solo_greedy(&mut eng, &p_c, 16);
 
@@ -365,7 +357,7 @@ fn gate_b4_vram_floor_12gb_and_refusal() {
     let prompt = vec![9707u32, 11, 1246, 525, 498, 30];
 
     for n in [2usize, 4] {
-        let mut eng = Engine::load(&pack, None, make_opts(n, 16384, Some(12 * gib_mib), false))
+        let mut eng = Engine::load(&pack, None, make_opts(n, 16384, Some(12 * gib_mib)))
             .unwrap_or_else(|e| panic!("Gate B4 FAILED: 12 GiB floor at N={n} @ 16K refused: {e}"));
         let vram_exp = eng.vram_experts();
         assert!(
@@ -396,7 +388,7 @@ fn gate_b4_vram_floor_12gb_and_refusal() {
     }
 
     // Over-budget refusal: 10 GiB with N=16 @ 16K must refuse cleanly with largest fitting N
-    let err = match Engine::load(&pack, None, make_opts(16, 16384, Some(10 * gib_mib), false)) {
+    let err = match Engine::load(&pack, None, make_opts(16, 16384, Some(10 * gib_mib))) {
         Ok(_) => panic!("Gate B4 FAILED: expected InsufficientVram for 10 GiB N=16 @ 16K"),
         Err(e) => e,
     };
@@ -410,108 +402,6 @@ fn gate_b4_vram_floor_12gb_and_refusal() {
         }
         other => panic!("Gate B4 FAILED: expected InsufficientVram, got {other}"),
     }
-}
-
-/// Dynamic MTP: active at 1 slot -> paused at 2 slots -> resumed at 1 slot,
-/// asserting 100% greedy token-identity with solo N=1.
-#[test]
-#[ignore]
-fn gate_dynamic_mtp_pause_resume_invariance() {
-    let pack = default_pack_path();
-    if !pack.exists() {
-        eprintln!("SKIP: pack not found at {}", pack.display());
-        return;
-    }
-    let (golden_prompt, _) = load_golden_prompt0();
-    let prompt_b = vec![
-        785u32, 6722, 315, 9625, 374, 220, 17, 15, 15, 15, 13, 3555, 279, 1378, 3691, 315, 1660,
-        26, 220,
-    ];
-
-    let mut eng = Engine::load(&pack, None, make_opts(2, 4096, None, true)).expect("load N=2 MTP");
-    assert!(eng.mtp_enabled(), "MTP must be enabled");
-
-    // Solo ground truth (MTP off via direct prefill+decode_batch_step at B=1)
-    let solo_a = run_solo_greedy(&mut eng, &golden_prompt, 32);
-    let solo_b = run_solo_greedy(&mut eng, &prompt_b, 12);
-
-    // Phase A: slot 0 solo with dynamic MTP for first ~10 tokens
-    eng.reset_slot(0);
-    let mut rng = 1u64;
-    let (mut last_a, _) = Engine::sample_step_out(
-        eng.prefill_slot_chunk(0, &golden_prompt, true, true)
-            .unwrap()
-            .unwrap(),
-        None,
-        &mut rng,
-    );
-    let mut gen_a = vec![last_a];
-    // First solo decode step + prime MTP
-    let out1 = eng.decode_batch_step(&[(0, last_a)], true).unwrap();
-    last_a = Engine::sample_step_out(out1[0].clone(), None, &mut rng).0;
-    gen_a.push(last_a);
-    let mut mtp_st: SoloMtpState = eng
-        .mtp_prime_from_last_t1(0, last_a, None, &mut rng)
-        .unwrap();
-    while gen_a.len() < 10 {
-        let emitted = eng
-            .mtp_solo_decode_step(&mut mtp_st, last_a, 10 - gen_a.len(), None, &mut rng)
-            .unwrap();
-        for (tid, _) in emitted {
-            gen_a.push(tid);
-            last_a = tid;
-        }
-    }
-
-    // Phase B: admit slot 1 -> PAUSE MTP -> batched B=2 decode until slot 1 finishes (12 tokens)
-    eng.reset_slot(1);
-    let (mut last_b, _) = Engine::sample_step_out(
-        eng.prefill_slot_chunk(1, &prompt_b, true, true)
-            .unwrap()
-            .unwrap(),
-        None,
-        &mut rng,
-    );
-    let mut gen_b = vec![last_b];
-    while gen_b.len() < 12 {
-        let outs = eng
-            .decode_batch_step(&[(0, last_a), (1, last_b)], true)
-            .unwrap();
-        last_a = Engine::sample_step_out(outs[0].clone(), None, &mut rng).0;
-        last_b = Engine::sample_step_out(outs[1].clone(), None, &mut rng).0;
-        gen_a.push(last_a);
-        gen_b.push(last_b);
-    }
-    eng.reset_slot(1);
-
-    // Phase C: slot 0 solo again -> RESUME dynamic MTP until 32 tokens
-    let out_r = eng.decode_batch_step(&[(0, last_a)], true).unwrap();
-    last_a = Engine::sample_step_out(out_r[0].clone(), None, &mut rng).0;
-    gen_a.push(last_a);
-    let mut mtp_st2 = eng
-        .mtp_prime_from_last_t1(0, last_a, None, &mut rng)
-        .unwrap();
-    while gen_a.len() < 32 {
-        let emitted = eng
-            .mtp_solo_decode_step(&mut mtp_st2, last_a, 32 - gen_a.len(), None, &mut rng)
-            .unwrap();
-        for (tid, _) in emitted {
-            gen_a.push(tid);
-            last_a = tid;
-        }
-    }
-
-    assert_eq!(
-        gen_a, solo_a,
-        "Dynamic MTP FAILED: slot 0 diverged across 1->2->1 pause/resume"
-    );
-    assert_eq!(
-        gen_b, solo_b,
-        "Dynamic MTP FAILED: slot 1 diverged during B=2 batch"
-    );
-    eprintln!(
-        "[Dynamic MTP] 1 -> 2 -> 1 pause/resume PASSED (slot 0: 32/32 exact, slot 1: 12/12 exact)"
-    );
 }
 
 /// Dynamic DFlash 2: active at 1 slot -> paused at 2 slots -> resumed at 1 slot,
@@ -536,7 +426,7 @@ fn gate_dynamic_dflash_pause_resume_invariance() {
         26, 220,
     ];
 
-    let mut opts = make_opts(2, 4096, None, false);
+    let mut opts = make_opts(2, 4096, None);
     opts.dflash = Some(true);
     opts.dflash_block = 4;
     let mut eng = Engine::load(&pack, None, opts).expect("load N=2 DFlash2");

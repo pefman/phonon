@@ -534,18 +534,6 @@ pub fn run_golden(
     tok_dir: &Path,
     kv_mode: KvMode,
 ) -> Result<GoldenReport, String> {
-    run_golden_with_mtp(repo_root, trace_dir, pack_path, tok_dir, kv_mode, false, 1)
-}
-
-pub fn run_golden_with_mtp(
-    repo_root: &Path,
-    trace_dir: &Path,
-    pack_path: &Path,
-    tok_dir: &Path,
-    kv_mode: KvMode,
-    mtp: bool,
-    mtp_draft: usize,
-) -> Result<GoldenReport, String> {
     let trace_path = trace_dir.join("trace.json");
     let captures_dir = trace_dir.join("captures");
     let manifest_path = captures_dir.join("manifest.jsonl");
@@ -566,8 +554,6 @@ pub fn run_golden_with_mtp(
         max_seq_len: 8192,
         mlock_host: false,
         upload_dense_to_vram: true,
-        mtp,
-        mtp_draft,
         ..EngineOpts::default()
     };
     let mut engine = Engine::load(pack_path, Some(tok_dir), opts).map_err(|e| e.to_string())?;
@@ -698,24 +684,6 @@ pub fn run_golden_with_mtp(
                     diag_t3_matched_pairs += 1;
                 }
             }
-        }
-        if let Some(ms) = &out.mtp_stats {
-            let rates: Vec<String> = (0..3)
-                .filter(|&j| ms.drafted_per_pos[j] > 0)
-                .map(|j| {
-                    let p = ms.drafted_per_pos[j];
-                    let a = ms.accepted_per_pos[j];
-                    format!("pos{j}:{a}/{p}({:.1}%)", 100.0 * a as f64 / p as f64)
-                })
-                .collect();
-            eprintln!(
-                "MTP prompt {pi}: steps={} mean_acc={:.2} draft={:.1}ms verify={:.1}ms [{}]",
-                ms.verify_steps,
-                ms.mean_tokens_per_step() - 1.0,
-                ms.draft_ms,
-                ms.verify_ms,
-                rates.join(" ")
-            );
         }
 
         prompt_timings.push(PromptTiming {

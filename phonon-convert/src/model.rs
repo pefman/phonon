@@ -888,7 +888,11 @@ pub fn build_plan_with_options(
                         phonon_core::CODEC_BF16,
                         phonon_core::codec_name(phonon_core::CODEC_BF16).to_string(),
                     );
-                    (phonon_core::CODEC_BF16, "BF16".to_string(), meta.end - meta.start)
+                    (
+                        phonon_core::CODEC_BF16,
+                        "BF16".to_string(),
+                        meta.end - meta.start,
+                    )
                 }
             };
             let full_name = format!("drafter.{raw_name}");

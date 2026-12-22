@@ -28,10 +28,8 @@ Options:
   --context <TOKENS>             Context / KV cache length in tokens (default: 8192; 131072 for 128K)
   --thinking <on|off>            Default thinking mode when request does not specify (env PHONON_THINKING; default: on)
   --progress <on|off>            Live per-request progress line on stderr (env PHONON_PROGRESS; default: on when stderr is a terminal)
-  --dflash <on|off>              DFlash 2 block speculative decoding (default: on when pack has drafter)
+  --dflash <on|off>              DFlash 2 block speculative decoding (default: on; needs a pack with a drafter section)
   --dflash-block <4..8>          DFlash 2 block size in tokens (default: 4)
-  --mtp <on|off>                 MTP speculative decoding (default: off)
-  --mtp-draft <1|2|3>            MTP draft tokens per step (default: 1)
   --max-running <N>              Max concurrent requests for continuous batching (env PHONON_MAX_RUNNING; 1..=16, default: 1)
 
 Memory tiering:
@@ -93,8 +91,6 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         },
         Err(_) => None,
     };
-    let mut mtp = false;
-    let mut mtp_draft = 1usize;
     let mut dflash: Option<bool> = None;
     let mut dflash_block = 4usize;
     let mut max_running: usize = match std::env::var("PHONON_MAX_RUNNING") {
@@ -269,35 +265,6 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                 }
                 i += 2;
             }
-            "--mtp" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("phonon-server: --mtp requires on|off");
-                    return ExitCode::FAILURE;
-                };
-                mtp = match val.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => {
-                        eprintln!("phonon-server: invalid --mtp '{val}' (expected on|off)");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                i += 2;
-            }
-            "--mtp-draft" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("phonon-server: --mtp-draft requires 1..=3");
-                    return ExitCode::FAILURE;
-                };
-                match val.parse::<usize>() {
-                    Ok(n) if (1..=3).contains(&n) => mtp_draft = n,
-                    _ => {
-                        eprintln!("phonon-server: invalid --mtp-draft '{val}' (expected 1..=3)");
-                        return ExitCode::FAILURE;
-                    }
-                }
-                i += 2;
-            }
             "--max-running" => {
                 let Some(val) = args.get(i + 1) else {
                     eprintln!("phonon-server: --max-running requires an integer 1..=16\n\n{usage}");
@@ -378,8 +345,6 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
             kv_mode,
             max_seq_len: context,
             tier,
-            mtp,
-            mtp_draft,
             max_running,
             dflash,
             dflash_block,

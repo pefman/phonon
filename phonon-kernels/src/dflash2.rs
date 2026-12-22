@@ -1120,7 +1120,23 @@ pub fn dflash2_sliding_gqa_attn_bounded_dev(
     }
     #[cfg(not(phonon_has_cuda))]
     {
-        let _ = (q, k_ring, v_ring, k_noise, v_noise, out, q_len, num_q_heads, num_kv_heads, head_dim, start_pos, ring_cap, sliding_window, min_valid_pos, stream);
+        let _ = (
+            q,
+            k_ring,
+            v_ring,
+            k_noise,
+            v_noise,
+            out,
+            q_len,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            start_pos,
+            ring_cap,
+            sliding_window,
+            min_valid_pos,
+            stream,
+        );
         Err(CudaError(-1))
     }
 }
@@ -1153,7 +1169,16 @@ pub fn dflash2_scatter_tap_dev(
     }
     #[cfg(not(phonon_has_cuda))]
     {
-        let _ = (src, dst, src_tok_off, t_len, hidden_size, tap_idx, num_taps, stream);
+        let _ = (
+            src,
+            dst,
+            src_tok_off,
+            t_len,
+            hidden_size,
+            tap_idx,
+            num_taps,
+            stream,
+        );
         Err(CudaError(-1))
     }
 }

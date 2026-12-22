@@ -138,7 +138,9 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
             "drafter" => {
                 let v = value.as_deref().unwrap_or("");
                 if v.is_empty() {
-                    return Err(PhError::Config(format!("--drafter requires a directory\n{USAGE}")));
+                    return Err(PhError::Config(format!(
+                        "--drafter requires a directory\n{USAGE}"
+                    )));
                 }
                 drafter_dir = Some(v.to_string());
             }
@@ -157,7 +159,14 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
         serde_json::from_slice(&std::fs::read(src.join("hf_quant_config.json"))?)?;
     let qc = parse_quant_config(&qc_value)?;
     let st = SafetensorsDir::open(src)?;
-    let plan = build_plan_with_options(&st, &qc, slice, dense_subset.as_deref(), profile, drafter_dir.as_deref().map(Path::new))?;
+    let plan = build_plan_with_options(
+        &st,
+        &qc,
+        slice,
+        dense_subset.as_deref(),
+        profile,
+        drafter_dir.as_deref().map(Path::new),
+    )?;
     convert_plan(&st, &plan, out)?;
 
     let header = header_from(&plan);

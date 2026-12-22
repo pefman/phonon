@@ -827,33 +827,6 @@ mod cuda {
             vocab_size: i32,
             stream: *mut c_void,
         ) -> i32;
-        fn phonon_gdn_conv1d_silu_step_dev(
-            qkv_in: *const f32,
-            tok_offset: usize,
-            state_in: *const f32,
-            state_out: *mut f32,
-            conv_w: *const f32,
-            qkv_act: *mut f32,
-            qkv_dim: i32,
-            stream: *mut c_void,
-        ) -> i32;
-        fn phonon_gdn_decode_split_step_dev(
-            qkv_act: *const f32,
-            a_in: *const f32,
-            b_in: *const f32,
-            z_in: *const f32,
-            tok_offset: usize,
-            a_log: *const f32,
-            dt_bias: *const f32,
-            norm_w: *const f32,
-            ssm_in: *const f32,
-            ssm_out: *mut f32,
-            out: *mut f32,
-            num_k_heads: i32,
-            num_v_heads: i32,
-            eps: f32,
-            stream: *mut c_void,
-        ) -> i32;
         fn phonon_ple_dilated_conv_step_dev(
             state_in_dev: *const f32,
             state_out_dev: *mut f32,
@@ -2800,70 +2773,6 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_conv1d_silu_step_dev(
-        qkv_in: &DeviceBuf,
-        tok_offset: usize,
-        state_in: &DeviceBuf,
-        state_out: &mut DeviceBuf,
-        conv_w: &DeviceBuf,
-        qkv_act: &mut DeviceBuf,
-        qkv_dim: usize,
-        stream: &CudaStream,
-    ) -> Result<(), CudaError> {
-        check(unsafe {
-            phonon_gdn_conv1d_silu_step_dev(
-                qkv_in.as_ptr() as *const f32,
-                tok_offset,
-                state_in.as_ptr() as *const f32,
-                state_out.as_mut_ptr() as *mut f32,
-                conv_w.as_ptr() as *const f32,
-                qkv_act.as_mut_ptr() as *mut f32,
-                qkv_dim as i32,
-                stream.raw(),
-            )
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn gdn_decode_split_step_dev(
-        qkv_act: &DeviceBuf,
-        a_in: &DeviceBuf,
-        b_in: &DeviceBuf,
-        z_in: &DeviceBuf,
-        tok_offset: usize,
-        a_log: &DeviceBuf,
-        dt_bias: &DeviceBuf,
-        norm_w: &DeviceBuf,
-        ssm_in: &DeviceBuf,
-        ssm_out: &mut DeviceBuf,
-        out: &mut DeviceBuf,
-        num_k_heads: usize,
-        num_v_heads: usize,
-        eps: f32,
-        stream: &CudaStream,
-    ) -> Result<(), CudaError> {
-        check(unsafe {
-            phonon_gdn_decode_split_step_dev(
-                qkv_act.as_ptr() as *const f32,
-                a_in.as_ptr() as *const f32,
-                b_in.as_ptr() as *const f32,
-                z_in.as_ptr() as *const f32,
-                tok_offset,
-                a_log.as_ptr() as *const f32,
-                dt_bias.as_ptr() as *const f32,
-                norm_w.as_ptr() as *const f32,
-                ssm_in.as_ptr() as *const f32,
-                ssm_out.as_mut_ptr() as *mut f32,
-                out.as_mut_ptr() as *mut f32,
-                num_k_heads as i32,
-                num_v_heads as i32,
-                eps,
-                stream.raw(),
-            )
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn ple_dilated_conv_step_dev(
         state_in_dev: &DeviceBuf,
         state_out_dev: &mut DeviceBuf,
@@ -3771,13 +3680,13 @@ pub use cuda::{
     CudaGraphExec, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes,
     alloc_pinned_wc_bytes, argmax_top5_dev, argmax_top5_row_dev, copy_d2d_async, copy_d2h_async,
     copy_h2d_async, create_event, create_stream, download_bytes, download_f32, embed_repeat_hc_dev,
-    event_record, gdn_conv1d_silu_dev, gdn_conv1d_silu_row_dev, gdn_conv1d_silu_step_dev,
-    gdn_decode_split_step_dev, gdn_recurrence_gated_norm_dev, gdn_recurrence_gated_norm_exact_dev, gdn_recurrence_gated_norm_row_dev,
-    gemm_f32_host, gemma_rmsnorm_dev, gemma_rmsnorm_host, graph_launch, hc_add_broadcast_dev,
-    hc_combine_bf16_dev, hc_combine_fp8_row_dev, hc_mix_bf16_dev, hc_mix_bf16_offset_dev,
-    hc_mix_fp8_row_dev, hc_mix_fp8_row_offset_dev, hello_inplace, linear_bf16_w_dev,
-    linear_bf16_w_dev_async, linear_fp8_row_dev_async, linear_int8_row_dev_async, mem_get_info,
-    memset_zero_async, moe_weighted_reduce_dev, moe_weighted_reduce_meta_ptr,
+    event_record, gdn_conv1d_silu_dev, gdn_conv1d_silu_row_dev, gdn_recurrence_gated_norm_dev,
+    gdn_recurrence_gated_norm_exact_dev, gdn_recurrence_gated_norm_row_dev, gemm_f32_host,
+    gemma_rmsnorm_dev, gemma_rmsnorm_host, graph_launch, hc_add_broadcast_dev, hc_combine_bf16_dev,
+    hc_combine_fp8_row_dev, hc_mix_bf16_dev, hc_mix_bf16_offset_dev, hc_mix_fp8_row_dev,
+    hc_mix_fp8_row_offset_dev, hello_inplace, linear_bf16_w_dev, linear_bf16_w_dev_async,
+    linear_fp8_row_dev_async, linear_int8_row_dev_async, mem_get_info, memset_zero_async,
+    moe_weighted_reduce_dev, moe_weighted_reduce_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_meta_ptr,
     nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr,

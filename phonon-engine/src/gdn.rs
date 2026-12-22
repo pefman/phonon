@@ -272,8 +272,8 @@ pub fn gdn_core_seq(
 
 use phonon_kernels::{
     CudaStream, DeviceBuf, PinnedBuf, alloc_bytes, alloc_pinned_bytes, copy_d2h_async,
-    copy_h2d_async, create_stream, gdn_conv1d_silu_dev, gdn_recurrence_gated_norm_dev, gdn_recurrence_gated_norm_exact_dev,
-    memset_zero_async, stream_sync, upload_f32,
+    copy_h2d_async, create_stream, gdn_conv1d_silu_dev, gdn_recurrence_gated_norm_dev,
+    gdn_recurrence_gated_norm_exact_dev, memset_zero_async, stream_sync, upload_f32,
 };
 
 use crate::{EngineError, EngineResult};
@@ -283,8 +283,6 @@ pub struct GdnStateGpu {
     pub cfg: GdnConfig,
     pub conv_state: DeviceBuf,
     pub ssm_state: DeviceBuf,
-    pub conv_snaps: Vec<DeviceBuf>,
-    pub ssm_snaps: Vec<DeviceBuf>,
 }
 
 impl GdnStateGpu {
@@ -302,8 +300,6 @@ impl GdnStateGpu {
             cfg,
             conv_state,
             ssm_state,
-            conv_snaps: Vec::new(),
-            ssm_snaps: Vec::new(),
         })
     }
 
@@ -314,54 +310,6 @@ impl GdnStateGpu {
         memset_zero_async(&mut self.conv_state, 0, c_len, stream).map_err(map_err)?;
         memset_zero_async(&mut self.ssm_state, 0, s_len, stream).map_err(map_err)?;
         Ok(())
-    }
-
-    pub fn alloc_mtp_snaps(&mut self, slots: usize, stream: &CudaStream) -> EngineResult<usize> {
-        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        let c_len = self.conv_state.len_bytes();
-        let s_len = self.ssm_state.len_bytes();
-        self.conv_snaps.clear();
-        self.ssm_snaps.clear();
-        let mut total = 0usize;
-        for _ in 0..slots {
-            let mut cs = alloc_bytes(c_len).map_err(map_err)?;
-            let mut ss = alloc_bytes(s_len).map_err(map_err)?;
-            memset_zero_async(&mut cs, 0, c_len, stream).map_err(map_err)?;
-            memset_zero_async(&mut ss, 0, s_len, stream).map_err(map_err)?;
-            total += c_len + s_len;
-            self.conv_snaps.push(cs);
-            self.ssm_snaps.push(ss);
-        }
-        Ok(total)
-    }
-
-    pub fn commit_mtp_snap(&mut self, accepted_idx: usize) {
-        std::mem::swap(&mut self.conv_state, &mut self.conv_snaps[accepted_idx]);
-        std::mem::swap(&mut self.ssm_state, &mut self.ssm_snaps[accepted_idx]);
-    }
-
-    pub fn alloc_shared_mtp_snaps(
-        cfg: GdnConfig,
-        slots: usize,
-        stream: &CudaStream,
-    ) -> EngineResult<(Vec<DeviceBuf>, Vec<DeviceBuf>, usize)> {
-        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        let hist = cfg.conv_kernel.saturating_sub(1);
-        let c_len = cfg.qkv_dim() * hist * 4;
-        let s_len = cfg.num_v_heads * cfg.head_k_dim * cfg.head_v_dim * 4;
-        let mut conv_snaps = Vec::with_capacity(slots);
-        let mut ssm_snaps = Vec::with_capacity(slots);
-        let mut total = 0usize;
-        for _ in 0..slots {
-            let mut cs = alloc_bytes(c_len).map_err(map_err)?;
-            let mut ss = alloc_bytes(s_len).map_err(map_err)?;
-            memset_zero_async(&mut cs, 0, c_len, stream).map_err(map_err)?;
-            memset_zero_async(&mut ss, 0, s_len, stream).map_err(map_err)?;
-            total += c_len + s_len;
-            conv_snaps.push(cs);
-            ssm_snaps.push(ss);
-        }
-        Ok((conv_snaps, ssm_snaps, total))
     }
 }
 
@@ -646,182 +594,5 @@ impl GdnGpuWorkspace {
             stream,
         )
         .map_err(map_err)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-
-    /// Multi-token GDN step writing snapshots into external shared snapshot buffers
-    /// (for dynamic MTP across multiple SeqSlots without duplicating snapshot VRAM).
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_chunk_dev_snap_ext(
-        &mut self,
-        state: &GdnStateGpu,
-        conv_snaps: &mut [DeviceBuf],
-        ssm_snaps: &mut [DeviceBuf],
-        w: &GdnWeightsGpu,
-        qkv_dev: &DeviceBuf,
-        a_dev: &DeviceBuf,
-        b_dev: &DeviceBuf,
-        z_dev: &DeviceBuf,
-        out_dev: &mut DeviceBuf,
-        t: usize,
-        stream: &CudaStream,
-    ) -> EngineResult<()> {
-        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        let cfg = state.cfg;
-        assert!(t >= 1 && t <= conv_snaps.len() && t <= ssm_snaps.len());
-        let qkv_dim = cfg.qkv_dim();
-
-        for tok in 0..t {
-            if tok == 0 {
-                phonon_kernels::gdn_conv1d_silu_step_dev(
-                    qkv_dev,
-                    0,
-                    &state.conv_state,
-                    &mut conv_snaps[0],
-                    &w.conv1d_weight,
-                    &mut self.qkv_act_dev,
-                    qkv_dim,
-                    stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::gdn_decode_split_step_dev(
-                    &self.qkv_act_dev,
-                    a_dev,
-                    b_dev,
-                    z_dev,
-                    0,
-                    &w.a_log,
-                    &w.dt_bias,
-                    &w.norm_weight,
-                    &state.ssm_state,
-                    &mut ssm_snaps[0],
-                    out_dev,
-                    cfg.num_k_heads,
-                    cfg.num_v_heads,
-                    cfg.rms_norm_eps,
-                    stream,
-                )
-                .map_err(map_err)?;
-            } else {
-                let (c_left, c_right) = conv_snaps.split_at_mut(tok);
-                phonon_kernels::gdn_conv1d_silu_step_dev(
-                    qkv_dev,
-                    tok,
-                    &c_left[tok - 1],
-                    &mut c_right[0],
-                    &w.conv1d_weight,
-                    &mut self.qkv_act_dev,
-                    qkv_dim,
-                    stream,
-                )
-                .map_err(map_err)?;
-                let (s_left, s_right) = ssm_snaps.split_at_mut(tok);
-                phonon_kernels::gdn_decode_split_step_dev(
-                    &self.qkv_act_dev,
-                    a_dev,
-                    b_dev,
-                    z_dev,
-                    tok,
-                    &w.a_log,
-                    &w.dt_bias,
-                    &w.norm_weight,
-                    &s_left[tok - 1],
-                    &mut s_right[0],
-                    out_dev,
-                    cfg.num_k_heads,
-                    cfg.num_v_heads,
-                    cfg.rms_norm_eps,
-                    stream,
-                )
-                .map_err(map_err)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn forward_chunk_dev_snap(
-        &mut self,
-        state: &mut GdnStateGpu,
-        w: &GdnWeightsGpu,
-        qkv_dev: &DeviceBuf,
-        a_dev: &DeviceBuf,
-        b_dev: &DeviceBuf,
-        z_dev: &DeviceBuf,
-        out_dev: &mut DeviceBuf,
-        t: usize,
-        stream: &CudaStream,
-    ) -> EngineResult<()> {
-        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        let cfg = state.cfg;
-        assert!(t >= 1 && t <= state.conv_snaps.len() && t <= state.ssm_snaps.len());
-        let qkv_dim = cfg.qkv_dim();
-
-        for tok in 0..t {
-            if tok == 0 {
-                phonon_kernels::gdn_conv1d_silu_step_dev(
-                    qkv_dev,
-                    0,
-                    &state.conv_state,
-                    &mut state.conv_snaps[0],
-                    &w.conv1d_weight,
-                    &mut self.qkv_act_dev,
-                    qkv_dim,
-                    stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::gdn_decode_split_step_dev(
-                    &self.qkv_act_dev,
-                    a_dev,
-                    b_dev,
-                    z_dev,
-                    0,
-                    &w.a_log,
-                    &w.dt_bias,
-                    &w.norm_weight,
-                    &state.ssm_state,
-                    &mut state.ssm_snaps[0],
-                    out_dev,
-                    cfg.num_k_heads,
-                    cfg.num_v_heads,
-                    cfg.rms_norm_eps,
-                    stream,
-                )
-                .map_err(map_err)?;
-            } else {
-                let (c_left, c_right) = state.conv_snaps.split_at_mut(tok);
-                phonon_kernels::gdn_conv1d_silu_step_dev(
-                    qkv_dev,
-                    tok,
-                    &c_left[tok - 1],
-                    &mut c_right[0],
-                    &w.conv1d_weight,
-                    &mut self.qkv_act_dev,
-                    qkv_dim,
-                    stream,
-                )
-                .map_err(map_err)?;
-                let (s_left, s_right) = state.ssm_snaps.split_at_mut(tok);
-                phonon_kernels::gdn_decode_split_step_dev(
-                    &self.qkv_act_dev,
-                    a_dev,
-                    b_dev,
-                    z_dev,
-                    tok,
-                    &w.a_log,
-                    &w.dt_bias,
-                    &w.norm_weight,
-                    &s_left[tok - 1],
-                    &mut s_right[0],
-                    out_dev,
-                    cfg.num_k_heads,
-                    cfg.num_v_heads,
-                    cfg.rms_norm_eps,
-                    stream,
-                )
-                .map_err(map_err)?;
-            }
-        }
-        Ok(())
     }
 }

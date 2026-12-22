@@ -152,7 +152,8 @@ impl DFlash2WeightsGpu {
             EngineError::Invalid("drafter.candidate_selector.successor_codebook".into())
         })?;
 
-        let tap_attn_in_layers: Vec<usize> = info.target_layer_ids.iter().map(|&id| id + 1).collect();
+        let tap_attn_in_layers: Vec<usize> =
+            info.target_layer_ids.iter().map(|&id| id + 1).collect();
         let params = DFlash2Params {
             num_layers: info.num_hidden_layers,
             hidden_size: info.hidden_size,
@@ -299,13 +300,9 @@ impl DFlash2Runtime {
         let top_k = weights.info.selector_top_k;
         let rank = weights.info.selector_rank;
 
-        let kv_ring = DraftKvRing::alloc(
-            p.num_layers,
-            p.sliding_window,
-            p.num_kv_heads,
-            p.head_dim,
-        )
-        .map_err(map_err)?;
+        let kv_ring =
+            DraftKvRing::alloc(p.num_layers, p.sliding_window, p.num_kv_heads, p.head_dim)
+                .map_err(map_err)?;
 
         let ws = DFlash2Workspace::alloc(
             DFLASH2_CTX_CHUNK,
@@ -508,9 +505,8 @@ impl DFlash2Runtime {
         let top_k = self.weights.info.selector_top_k;
         let rank = self.weights.info.selector_rank;
 
-        let anchor_bytes = unsafe {
-            std::slice::from_raw_parts(anchor_emb.as_ptr() as *const u8, h * 4)
-        };
+        let anchor_bytes =
+            unsafe { std::slice::from_raw_parts(anchor_emb.as_ptr() as *const u8, h * 4) };
         self.anchor_pinned.as_mut_slice()[..h * 4].copy_from_slice(anchor_bytes);
         copy_h2d_async(
             &mut self.noise_emb_dev,
@@ -572,9 +568,7 @@ impl DFlash2Runtime {
             .bf16_small
             .get("candidate_selector.hidden_projection.weight")
             .ok_or_else(|| {
-                EngineError::Invalid(
-                    "drafter.candidate_selector.hidden_projection.weight".into(),
-                )
+                EngineError::Invalid("drafter.candidate_selector.hidden_projection.weight".into())
             })?;
         linear_bf16_w_dev_async(
             &self.mask_hidden_dev,

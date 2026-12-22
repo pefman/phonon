@@ -12,6 +12,11 @@ use crate::dense::{
     hc_mix_cpu, linear_bf16_cpu, linear_bf16_gpu_dev, shared_expert_gate_up_silu_sgate_mat_dev,
     sigmoid, silu_and_mul_cpu,
 };
+use crate::dflash2::{
+    DFLASH2_COOLDOWN_INIT, DFLASH2_COOLDOWN_MAX, DFLASH2_COOLDOWN_WARM_TAPS, DFLASH2_DEFAULT_BLOCK,
+    DFLASH2_INITIAL_MIN_AL, DFLASH2_MAX_BLOCK, DFLASH2_MIN_BLOCK, DFlash2Runtime, DFlash2Stats,
+    DFlash2WeightsGpu, SoloDFlashState, speculative_accept_deterministic,
+};
 use crate::expert_pool::ExpertPool;
 use crate::gdn::{
     GdnConfig, GdnGpuWorkspace, GdnState, GdnStateGpu, GdnWeights, GdnWeightsGpu, gdn_core_seq,
@@ -21,22 +26,13 @@ use crate::kv::{KvCache, KvCacheGpu};
 use crate::loader::{EngineWeights, KvMode, PlacementOpts};
 use crate::moe::{ExpertProjView, eval_w4a4_expert, topk_softmax};
 use crate::moe_gpu::{ExpertSlotLayout, MoeWorkspace};
-use crate::dflash2::{
-    DFLASH2_COOLDOWN_INIT, DFLASH2_COOLDOWN_MAX, DFLASH2_COOLDOWN_WARM_TAPS,
-    DFLASH2_DEFAULT_BLOCK, DFLASH2_INITIAL_MIN_AL, DFLASH2_MAX_BLOCK, DFLASH2_MIN_BLOCK,
-    DFlash2Runtime, DFlash2Stats, DFlash2WeightsGpu, SoloDFlashState,
-    speculative_accept_deterministic,
-};
-use crate::mtp::{
-    MTP_MAX_DRAFT, MtpRuntime, MtpStats, MtpWeightsGpu, logits_to_top_p_probs, sample_from_probs,
-    speculative_reject_step,
-};
 use crate::ple::{
     NgramStore, PleConvStateGpu, PleState, PleWeightsGpu, compute_ngram_ids, ple_dilated_conv_seq,
     ple_gate_cpu,
 };
 use crate::qsa::{QsaConfig, QsaGpuWorkspace, QsaWeightsGpu, qsa_core_forward};
 use crate::registry::{LayerKind, Registry};
+use crate::sampling::{logits_to_top_p_probs, sample_from_probs};
 use crate::tiering::{
     ExpertProfile, MIB, ModelMemDims, NgramMode, SystemMemoryProbe, TierOpts, TierPlan,
     check_pre_dense_vram, kv_vram_budget_bytes, plan_tiers,
@@ -52,10 +48,6 @@ pub struct EngineOpts {
     pub mlock_host: bool,
     pub upload_dense_to_vram: bool,
     pub tier: TierOpts,
-    /// Enable MTP speculative decoding (opt-in, default false).
-    pub mtp: bool,
-    /// Number of MTP draft tokens per speculative step (1..=3, default 1).
-    pub mtp_draft: usize,
     /// Maximum concurrent sequences for continuous batching (1..=16, default 1).
     pub max_running: usize,
     /// DFlash 2 speculative decoding: None = auto (on when pack has drafter), Some(true) = force on, Some(false) = off.
@@ -72,8 +64,6 @@ impl Default for EngineOpts {
             mlock_host: false,
             upload_dense_to_vram: phonon_kernels::has_cuda(),
             tier: TierOpts::from_env().unwrap_or_default(),
-            mtp: false,
-            mtp_draft: 1,
             max_running: 1,
             dflash: None,
             dflash_block: DFLASH2_DEFAULT_BLOCK,
@@ -92,8 +82,6 @@ pub struct ResidencyStats {
     pub ram_expert_bytes: usize,
     pub ngram_mode: NgramMode,
     pub vram_reserve_bytes: usize,
-    pub mtp_active: bool,
-    pub mtp_vram_bytes: usize,
     pub dflash_active: bool,
     pub dflash_vram_bytes: usize,
     pub dflash_block: usize,
@@ -105,22 +93,17 @@ impl ResidencyStats {
         let vp = 100.0 * self.vram_experts as f64 / tot;
         let rp = 100.0 * self.ram_experts as f64 / tot;
         let sp = 100.0 * self.ssd_experts as f64 / tot;
-        let mtp_part = if self.dflash_active {
+        let spec_part = if self.dflash_active {
             format!(
                 ", dflash2(b={})={:.0} MiB VRAM",
                 self.dflash_block,
                 self.dflash_vram_bytes as f64 / (1024.0 * 1024.0)
             )
-        } else if self.mtp_active {
-            format!(
-                ", mtp={:.0} MiB VRAM",
-                self.mtp_vram_bytes as f64 / (1024.0 * 1024.0)
-            )
         } else {
             String::new()
         };
         format!(
-            "{vp:.1}% VRAM / {rp:.1}% pinned RAM / {sp:.1}% SSD (ngram={}{mtp_part})",
+            "{vp:.1}% VRAM / {rp:.1}% pinned RAM / {sp:.1}% SSD (ngram={}{spec_part})",
             self.ngram_mode.as_str()
         )
     }
@@ -166,7 +149,6 @@ pub struct Generation {
     pub routed_experts: Vec<Vec<Vec<u32>>>,
     pub prefill_ms: f64,
     pub decode_ms: f64,
-    pub mtp_stats: Option<MtpStats>,
     pub dflash_stats: Option<DFlash2Stats>,
 }
 
@@ -183,22 +165,7 @@ enum ForwardOut {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainOutMode {
     LastToken { fast_greedy: bool },
-    MtpVerify { fast_greedy: bool },
     DFlashVerify { fast_greedy: bool },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MtpHiddenSrc {
-    ChainA,
-    ChainB,
-    VerifyH,
-    ChainH,
-}
-
-enum MtpDraftOut {
-    None,
-    Greedy(u32),
-    Logits(Vec<f32>),
 }
 
 /// Per-sequence mutable state (KV cache, GDN recurrent state, PLE conv state, cursor).
@@ -244,11 +211,6 @@ pub struct Engine {
     prefill_progress: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     /// Optional cancellation flag checked between prefill chunks.
     cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    mtp: Option<MtpRuntime>,
-    /// Shared MTP rollback snapshot rings (1 set total, used whenever active_slots == 1).
-    mtp_gdn_snaps: Vec<Option<(Vec<DeviceBuf>, Vec<DeviceBuf>)>>,
-    mtp_ple_snaps: Vec<DeviceBuf>,
-    mtp_snap_vram_bytes: usize,
     last_chain_cur_is_a: bool,
     dflash: Option<DFlash2Runtime>,
     dflash_last_captured_len: usize,
@@ -692,116 +654,28 @@ impl Engine {
             ngram_section_bytes: weights.ngram_section_bytes(),
         };
 
-        // Optional MTP speculative decoding head + 1 shared set of GDN/PLE rollback snapshot rings.
-        // Allocated BEFORE mem_get_info() so plan_tiers automatically deducts MTP from the
-        // expert cache while keeping the 1 GB VRAM reserve untouched.
-        let mut mtp_runtime: Option<MtpRuntime> = None;
-        let mut mtp_gdn_snaps: Vec<Option<(Vec<DeviceBuf>, Vec<DeviceBuf>)>> = Vec::new();
-        let mut mtp_ple_snaps: Vec<DeviceBuf> = Vec::new();
-        let mut mtp_snap_vram_bytes: usize = 0;
-        let mut mtp_total_vram_bytes: usize = 0;
-        if opts.mtp && weights.has_mtp() && use_gpu_attn && chain_ws.is_some() {
-            let draft_k = opts.mtp_draft.clamp(1, MTP_MAX_DRAFT);
-            let snap_slots = draft_k + 1;
-            let (pre_free, pre_total) = phonon_kernels::mem_get_info()
-                .map_err(|e| EngineError::Cuda(format!("cudaMemGetInfo: {e}")))?;
-            let effective_total = opts.tier.max_vram_mib.map(|m| m * MIB).unwrap_or(pre_total);
-            let reserve = opts.tier.vram_reserve_mib * MIB;
-            let single_kv_est = kv_budget / 10;
-            let mtp_est =
-                weights.mtp_section_bytes() + single_kv_est + snap_slots * (63 * MIB) + 40 * MIB;
-            // D5: auto-disable MTP on low-VRAM cards (e.g. 12 GB) if expert cache would drop below 1024 experts (~1.8 GiB).
-            let ws_mib_pre = if prefill_chunk > 1024 { 720 } else { 290 };
-            let base_used_pre = dense_vram_bytes + attn_vram_bytes + (ws_mib_pre + 260) * MIB;
-            let avail_for_experts_with_mtp = if opts.tier.max_vram_mib.is_some() {
-                effective_total.saturating_sub(base_used_pre + total_kv_budget + reserve + mtp_est)
-            } else {
-                pre_free.saturating_sub(total_kv_budget + reserve + mtp_est)
-            };
-            let min_vram_experts_for_mtp = 1024usize;
-            if avail_for_experts_with_mtp / layout.stride_bytes < min_vram_experts_for_mtp {
-                eprintln!(
-                    "mtp: auto-disabled (would leave {} VRAM experts < {} floor on {:.1} GiB VRAM)",
-                    avail_for_experts_with_mtp / layout.stride_bytes,
-                    min_vram_experts_for_mtp,
-                    effective_total as f64 / (1024.0 * 1024.0 * 1024.0)
-                );
-            } else {
-                let mtp_w = MtpWeightsGpu::load(
-                    &weights,
-                    reg.dims.hidden_size,
-                    reg.dims.moe_intermediate_size,
-                    reg.dims.num_experts,
-                )?;
-                let mtp_rt = MtpRuntime::new(
-                    mtp_w,
-                    opts.kv_mode,
-                    qsa_cfg,
-                    opts.max_seq_len,
-                    prefill_chunk,
-                    reg.dims.hidden_size,
-                    reg.dims.hc_count,
-                    reg.dims.vocab_size,
-                    draft_k,
-                )?;
-                if let Some(ref ws) = gdn_ws {
-                    mtp_gdn_snaps.reserve(reg.dims.num_layers);
-                    for l in &reg.layers {
-                        if l.kind == LayerKind::Gdn {
-                            let (cs, ss, bytes) = GdnStateGpu::alloc_shared_mtp_snaps(
-                                gdn_cfg, snap_slots, &ws.stream,
-                            )?;
-                            mtp_snap_vram_bytes += bytes;
-                            mtp_gdn_snaps.push(Some((cs, ss)));
-                        } else {
-                            mtp_gdn_snaps.push(None);
-                        }
-                    }
-                    phonon_kernels::stream_sync(&ws.stream)
-                        .map_err(|e| EngineError::Cuda(e.to_string()))?;
-                }
-                if let (Some(cws), Some(pg)) = (&chain_ws, &slots[0].ple_state_gpu) {
-                    let (ps, bytes) = pg.alloc_snaps(snap_slots, &cws.stream)?;
-                    mtp_snap_vram_bytes += bytes;
-                    mtp_ple_snaps = ps;
-                    phonon_kernels::stream_sync(&cws.stream)
-                        .map_err(|e| EngineError::Cuda(e.to_string()))?;
-                }
-                mtp_total_vram_bytes = mtp_rt.total_vram_bytes + mtp_snap_vram_bytes;
-                eprintln!(
-                    "mtp: enabled (draft={}, weights+kv+scratch={:.1} MiB, gdn/ple snaps={:.1} MiB VRAM)",
-                    draft_k,
-                    mtp_rt.total_vram_bytes as f64 / (1024.0 * 1024.0),
-                    mtp_snap_vram_bytes as f64 / (1024.0 * 1024.0),
-                );
-                mtp_runtime = Some(mtp_rt);
-            }
-        } else if opts.mtp && !weights.has_mtp() {
-            return Err(EngineError::Invalid(
-                "--mtp on is not supported for this pack: pack has no MTP weights (Format v2 omits MTP)".into(),
-            ));
-        }
-
         // Optional DFlash 2 parallel block speculative drafter (Format v2 drafter section).
         let mut dflash_runtime: Option<DFlash2Runtime> = None;
         let mut dflash_total_vram_bytes: usize = 0;
         let want_dflash = match opts.dflash {
             Some(true) => true,
             Some(false) => false,
-            None => weights.has_drafter() && !opts.mtp,
+            None => weights.has_drafter(),
         };
         if want_dflash && weights.has_drafter() && use_gpu_attn && chain_ws.is_some() {
-            let block_sz = opts.dflash_block.clamp(DFLASH2_MIN_BLOCK, DFLASH2_MAX_BLOCK);
+            let block_sz = opts
+                .dflash_block
+                .clamp(DFLASH2_MIN_BLOCK, DFLASH2_MAX_BLOCK);
             let (pre_free, pre_total) = phonon_kernels::mem_get_info()
                 .map_err(|e| EngineError::Cuda(format!("cudaMemGetInfo: {e}")))?;
             let effective_total = opts.tier.max_vram_mib.map(|m| m * MIB).unwrap_or(pre_total);
             let reserve = opts.tier.vram_reserve_mib * MIB;
             let ws_mib_pre = if prefill_chunk > 1024 { 720 } else { 290 };
-            let base_used_pre =
-                dense_vram_bytes + attn_vram_bytes + mtp_total_vram_bytes + (ws_mib_pre + 260) * MIB;
+            let base_used_pre = dense_vram_bytes + attn_vram_bytes + (ws_mib_pre + 260) * MIB;
             let dflash_est = 390 * MIB;
             let avail_for_experts_with_df = if opts.tier.max_vram_mib.is_some() {
-                effective_total.saturating_sub(base_used_pre + total_kv_budget + reserve + dflash_est)
+                effective_total
+                    .saturating_sub(base_used_pre + total_kv_budget + reserve + dflash_est)
             } else {
                 pre_free.saturating_sub(total_kv_budget + reserve + dflash_est)
             };
@@ -881,13 +755,10 @@ impl Engine {
         } else {
             (0, 0)
         };
-        // Phonon's own VRAM baseline: uploaded dense + GDN/PLE GPU state (~63 MiB/slot) + workspaces + ~260 MiB CUDA ctx + optional MTP.
+        // Phonon's own VRAM baseline: uploaded dense + GDN/PLE GPU state (~63 MiB/slot) + workspaces + ~260 MiB CUDA ctx.
         let ws_mib = if prefill_chunk > 1024 { 720 } else { 290 };
-        let phonon_vram_used = dense_vram_bytes
-            + attn_vram_bytes
-            + mtp_total_vram_bytes
-            + dflash_total_vram_bytes
-            + (ws_mib + 260) * MIB;
+        let phonon_vram_used =
+            dense_vram_bytes + attn_vram_bytes + dflash_total_vram_bytes + (ws_mib + 260) * MIB;
         let probe = SystemMemoryProbe::probe_linux(vram_free, vram_total, phonon_vram_used);
 
         // Allocate GPU KV caches for all slots AFTER mem_get_info() so plan_tiers reserves total_kv_budget once.
@@ -965,10 +836,6 @@ impl Engine {
             prefill_chunk,
             prefill_progress: None,
             cancel_flag: None,
-            mtp: mtp_runtime,
-            mtp_gdn_snaps,
-            mtp_ple_snaps,
-            mtp_snap_vram_bytes,
             last_chain_cur_is_a: true,
             dflash: dflash_runtime,
             dflash_last_captured_len: 0,
@@ -1099,14 +966,12 @@ impl Engine {
                 ram_expert_bytes: st.ram_bytes,
                 ngram_mode: self.ngram_store.mode(),
                 vram_reserve_bytes: self.tier_plan.vram_reserve_bytes,
-                mtp_active: self.mtp.is_some(),
-                mtp_vram_bytes: self
-                    .mtp
-                    .as_ref()
-                    .map(|m| m.total_vram_bytes + self.mtp_snap_vram_bytes)
-                    .unwrap_or(0),
                 dflash_active: self.dflash.is_some(),
-                dflash_vram_bytes: self.dflash.as_ref().map(|d| d.total_vram_bytes).unwrap_or(0),
+                dflash_vram_bytes: self
+                    .dflash
+                    .as_ref()
+                    .map(|d| d.total_vram_bytes)
+                    .unwrap_or(0),
                 dflash_block: self.dflash.as_ref().map(|d| d.block_size).unwrap_or(0),
             }
         } else {
@@ -1119,25 +984,15 @@ impl Engine {
                 ram_expert_bytes: 0,
                 ngram_mode: self.ngram_store.mode(),
                 vram_reserve_bytes: self.tier_plan.vram_reserve_bytes,
-                mtp_active: self.mtp.is_some(),
-                mtp_vram_bytes: self
-                    .mtp
-                    .as_ref()
-                    .map(|m| m.total_vram_bytes + self.mtp_snap_vram_bytes)
-                    .unwrap_or(0),
                 dflash_active: self.dflash.is_some(),
-                dflash_vram_bytes: self.dflash.as_ref().map(|d| d.total_vram_bytes).unwrap_or(0),
+                dflash_vram_bytes: self
+                    .dflash
+                    .as_ref()
+                    .map(|d| d.total_vram_bytes)
+                    .unwrap_or(0),
                 dflash_block: self.dflash.as_ref().map(|d| d.block_size).unwrap_or(0),
             }
         }
-    }
-
-    pub fn mtp_active(&self) -> bool {
-        self.mtp.is_some()
-    }
-
-    pub fn mtp_draft_len(&self) -> usize {
-        self.mtp.as_ref().map(|m| m.draft_len).unwrap_or(0)
     }
 
     pub fn dflash_active(&self) -> bool {
@@ -1206,7 +1061,7 @@ impl Engine {
         slot.pos_cursor = 0;
     }
 
-    /// Reset all recurrent (GDN, PLE) and KV-cache states for all slots (and MTP).
+    /// Reset all recurrent (GDN, PLE) and KV-cache states for all slots.
     /// Run a teacher-forced forward pass on token_ids and return the final-token
     /// full-vocabulary FP32 logits ([vocab_size]).
     pub fn forward_logits(&mut self, token_ids: &[u32]) -> EngineResult<Vec<f32>> {
@@ -1218,9 +1073,6 @@ impl Engine {
     pub fn reset_state(&mut self) {
         for sid in 0..self.slots.len() {
             self.reset_slot(sid);
-        }
-        if let Some(ref mut m) = self.mtp {
-            m.reset();
         }
     }
 
@@ -1438,11 +1290,9 @@ impl Engine {
         record_routed: bool,
         out_mode: ChainOutMode,
     ) -> EngineResult<(ForwardOut, Vec<Vec<Vec<u32>>>)> {
-        let is_mtp_verify = matches!(out_mode, ChainOutMode::MtpVerify { .. });
         let is_dflash_verify = matches!(out_mode, ChainOutMode::DFlashVerify { .. });
         let fast_greedy = match out_mode {
             ChainOutMode::LastToken { fast_greedy }
-            | ChainOutMode::MtpVerify { fast_greedy }
             | ChainOutMode::DFlashVerify { fast_greedy } => fast_greedy,
         };
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
@@ -1716,46 +1566,6 @@ impl Engine {
                     )
                     .map_err(map_err)?;
                     cur_is_a = !cur_is_a;
-                } else if is_mtp_verify {
-                    for tok in 0..t {
-                        if tok == 0 {
-                            phonon_kernels::ple_dilated_conv_step_dev(
-                                &ple_gpu.conv_state,
-                                &mut self.mtp_ple_snaps[0],
-                                &chain.ple_conv_in_dev,
-                                &ple_w.conv1d_weight,
-                                &chain.ple_gated_dev,
-                                h_cur,
-                                h_nxt,
-                                0,
-                                ple_gpu.hc_hidden_size,
-                                ple_gpu.conv_kernel,
-                                ple_gpu.dilation,
-                                ple_gpu.conv_state_len,
-                                &chain.stream,
-                            )
-                            .map_err(map_err)?;
-                        } else {
-                            let (left, right) = self.mtp_ple_snaps.split_at_mut(tok);
-                            phonon_kernels::ple_dilated_conv_step_dev(
-                                &left[tok - 1],
-                                &mut right[0],
-                                &chain.ple_conv_in_dev,
-                                &ple_w.conv1d_weight,
-                                &chain.ple_gated_dev,
-                                h_cur,
-                                h_nxt,
-                                tok,
-                                ple_gpu.hc_hidden_size,
-                                ple_gpu.conv_kernel,
-                                ple_gpu.dilation,
-                                ple_gpu.conv_state_len,
-                                &chain.stream,
-                            )
-                            .map_err(map_err)?;
-                        }
-                    }
-                    cur_is_a = !cur_is_a;
                 } else {
                     phonon_kernels::ple_dilated_conv_dev(
                         &mut ple_gpu.conv_state,
@@ -1896,7 +1706,8 @@ impl Engine {
                             if t > 1 {
                                 let df = self.dflash.as_mut().unwrap();
                                 let n_save = t - 1;
-                                let qkv_dim = slot.gdn_states_gpu[li].as_ref().unwrap().cfg.qkv_dim();
+                                let qkv_dim =
+                                    slot.gdn_states_gpu[li].as_ref().unwrap().cfg.qkv_dim();
                                 let nv = slot.gdn_states_gpu[li].as_ref().unwrap().cfg.num_v_heads;
                                 phonon_kernels::copy_d2d_async(
                                     df.gdn_replay_qkv[li].as_mut().unwrap(),
@@ -1928,21 +1739,6 @@ impl Engine {
                             }
                             gdn_ws.forward_seq_exact_dev(
                                 slot.gdn_states_gpu[li].as_mut().unwrap(),
-                                self.gdn_weights_gpu[li].as_ref().unwrap(),
-                                &chain.attn_qkv_dev,
-                                &chain.attn_a_dev,
-                                &chain.attn_b_dev,
-                                &chain.attn_z_dev,
-                                &mut chain.attn_core_dev,
-                                t,
-                                &chain.stream,
-                            )?;
-                        } else if is_mtp_verify {
-                            let (cs, ss) = self.mtp_gdn_snaps[li].as_mut().unwrap();
-                            gdn_ws.forward_chunk_dev_snap_ext(
-                                slot.gdn_states_gpu[li].as_ref().unwrap(),
-                                cs,
-                                ss,
                                 self.gdn_weights_gpu[li].as_ref().unwrap(),
                                 &chain.attn_qkv_dev,
                                 &chain.attn_a_dev,
@@ -2349,20 +2145,10 @@ impl Engine {
                 let lps_bytes = t * 5 * 4;
                 let mut host_ids = vec![0u8; ids_bytes];
                 let mut host_lps = vec![0u8; lps_bytes];
-                phonon_kernels::copy_d2h_async(
-                    &df.verify_ids_dev,
-                    0,
-                    &mut host_ids,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::copy_d2h_async(
-                    &df.verify_lps_dev,
-                    0,
-                    &mut host_lps,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
+                phonon_kernels::copy_d2h_async(&df.verify_ids_dev, 0, &mut host_ids, &chain.stream)
+                    .map_err(map_err)?;
+                phonon_kernels::copy_d2h_async(&df.verify_lps_dev, 0, &mut host_lps, &chain.stream)
+                    .map_err(map_err)?;
                 phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
 
                 let ids_u32 =
@@ -2393,111 +2179,6 @@ impl Engine {
                 for tok in 0..t {
                     rows.push(all_logits[tok * vocab_size..(tok + 1) * vocab_size].to_vec());
                 }
-                return Ok((ForwardOut::VerifyLogits(rows), routed_chunk));
-            }
-        }
-
-        if is_mtp_verify {
-            let mtp = self
-                .mtp
-                .as_mut()
-                .expect("MTP runtime must be initialized for MtpVerify");
-            let h_cur = if cur_is_a {
-                &chain.hidden_a_dev
-            } else {
-                &chain.hidden_b_dev
-            };
-            phonon_kernels::copy_d2d_async(
-                &mut mtp.verify_h_dev,
-                0,
-                h_cur,
-                0,
-                t * hdim * 4,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-            hc_ws.hc_mix_mat_dev(
-                h_cur,
-                get_mat(&self.reg.final_hc_mixer.hc_norm)?,
-                get_mat(&self.reg.final_hc_mixer.input_mix_weight_down)?,
-                get_mat(&self.reg.final_hc_mixer.input_mix_weight_up)?,
-                &mut chain.normed_dev,
-                &mut chain.block_in_dev,
-                t,
-                eps,
-                &chain.stream,
-            )?;
-            get_mat(&self.reg.lm_head)?.linear_dev_async(
-                &chain.block_in_dev,
-                &mut mtp.verify_logits_dev,
-                t,
-                vocab_size,
-                h,
-                &chain.stream,
-            )?;
-
-            if fast_greedy {
-                for tok in 0..t {
-                    phonon_kernels::argmax_top5_row_dev(
-                        &mtp.verify_logits_dev,
-                        tok * vocab_size,
-                        &mut chain.argmax_scratch_dev,
-                        &mut mtp.verify_ids_dev,
-                        tok * 5,
-                        &mut mtp.verify_lps_dev,
-                        vocab_size,
-                        &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                }
-                let ids_bytes = t * 5 * 4;
-                let lps_bytes = t * 5 * 4;
-                let mut host_ids = vec![0u8; ids_bytes];
-                let mut host_lps = vec![0u8; lps_bytes];
-                phonon_kernels::copy_d2h_async(
-                    &mtp.verify_ids_dev,
-                    0,
-                    &mut host_ids,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::copy_d2h_async(
-                    &mtp.verify_lps_dev,
-                    0,
-                    &mut host_lps,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
-
-                let ids_u32 =
-                    unsafe { std::slice::from_raw_parts(host_ids.as_ptr() as *const u32, t * 5) };
-                let lps_f32 =
-                    unsafe { std::slice::from_raw_parts(host_lps.as_ptr() as *const f32, t * 5) };
-                let mut out_rows = Vec::with_capacity(t);
-                for tok in 0..t {
-                    let base = tok * 5;
-                    let top5: Vec<(u32, f32)> = (0..5)
-                        .map(|i| (ids_u32[base + i], lps_f32[base + i]))
-                        .collect();
-                    out_rows.push((ids_u32[base], lps_f32[base], top5));
-                }
-                return Ok((ForwardOut::VerifyGreedy(out_rows), routed_chunk));
-            } else {
-                let mut all_logits = vec![0.0f32; t * vocab_size];
-                let dst_u8 = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        all_logits.as_mut_ptr() as *mut u8,
-                        t * vocab_size * 4,
-                    )
-                };
-                phonon_kernels::copy_d2h_async(&mtp.verify_logits_dev, 0, dst_u8, &chain.stream)
-                    .map_err(map_err)?;
-                phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
-                let rows = all_logits
-                    .chunks_exact(vocab_size)
-                    .map(|c| c.to_vec())
-                    .collect();
                 return Ok((ForwardOut::VerifyLogits(rows), routed_chunk));
             }
         }
@@ -2585,32 +2266,6 @@ impl Engine {
         }
     }
 
-    fn commit_verify_mtp(
-        &mut self,
-        slot_id: usize,
-        start_pos: usize,
-        accepted_idx: usize,
-        ngram_ctx: &[u32],
-    ) {
-        let slot = &mut self.slots[slot_id];
-        for (li, st_opt) in slot.gdn_states_gpu.iter_mut().enumerate() {
-            if let (Some(st), Some((cs, ss))) = (st_opt.as_mut(), self.mtp_gdn_snaps[li].as_mut()) {
-                std::mem::swap(&mut st.conv_state, &mut cs[accepted_idx]);
-                std::mem::swap(&mut st.ssm_state, &mut ss[accepted_idx]);
-            }
-        }
-        slot.decode_gdn_pre_router.clear();
-        let new_len = start_pos + accepted_idx + 1;
-        for kv in slot.kv_caches_gpu.iter_mut().flatten() {
-            kv.seq_len = new_len;
-        }
-        if let Some(ref mut pg) = slot.ple_state_gpu {
-            std::mem::swap(&mut pg.conv_state, &mut self.mtp_ple_snaps[accepted_idx]);
-        }
-        slot.ple_state.ngram_context.copy_from_slice(ngram_ctx);
-        slot.pos_cursor = new_len;
-    }
-
     fn commit_verify_dflash(
         &mut self,
         slot_id: usize,
@@ -2693,528 +2348,6 @@ impl Engine {
             }
         }
         Ok(())
-    }
-
-    fn forward_mtp_dev(
-        &mut self,
-        token_ids: &[u32],
-        hidden_src: MtpHiddenSrc,
-        start_pos: usize,
-        compute_draft: bool,
-        fast_greedy: bool,
-    ) -> EngineResult<MtpDraftOut> {
-        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        let t = token_ids.len();
-        let h = self.reg.dims.hidden_size;
-        let hc = self.reg.dims.hc_count;
-        let hdim = hc * h;
-        let eps = self.reg.dims.rms_norm_eps;
-        let num_experts = self.reg.dims.num_experts;
-        let top_k = self.reg.dims.num_experts_per_tok;
-        let sh_inter = self.reg.dims.shared_expert_intermediate_size;
-        let vocab_size = self.reg.dims.vocab_size;
-        let qsa_cfg = QsaConfig::qwen4_default();
-
-        let emb = self.embed(token_ids)?;
-        let chain = self.chain_ws.as_mut().expect("chain_ws required for MTP");
-        let hc_ws = self.hc_ws.as_mut().expect("hc_ws required for MTP");
-        let qsa_ws = self.qsa_ws.as_mut().expect("qsa_ws required for MTP");
-        let moe_ws = self.moe_ws.as_mut().expect("moe_ws required for MTP");
-        let mtp = self.mtp.as_mut().expect("mtp runtime required");
-        let mw = &mtp.weights;
-
-        let lm_head_buf = match self.vram_mats.get(&self.reg.lm_head) {
-            Some(DenseMat::Vram(b)) => b,
-            _ => return Err(EngineError::Invalid("lm_head not in VRAM".into())),
-        };
-
-        let emb_bytes = t * h * 4;
-        let emb_u8 = unsafe { std::slice::from_raw_parts(emb.as_ptr() as *const u8, emb_bytes) };
-        chain.pinned_io.as_mut_slice()[..emb_bytes].copy_from_slice(emb_u8);
-        phonon_kernels::copy_h2d_async(
-            &mut chain.emb_dev,
-            0,
-            &chain.pinned_io.as_slice()[..emb_bytes],
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-
-        phonon_kernels::gemma_rmsnorm_dev(
-            &chain.emb_dev,
-            &mw.pre_fc_norm_embedding_w,
-            &mut mtp.emb_norm_dev,
-            t,
-            h,
-            eps,
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-        phonon_kernels::linear_bf16_w_dev_async(
-            &mtp.emb_norm_dev,
-            &mw.fc_embedding,
-            &mut mtp.emb_proj_dev,
-            t,
-            h,
-            h,
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-
-        let mut cur_is_a = match hidden_src {
-            MtpHiddenSrc::ChainA => {
-                phonon_kernels::gemma_rmsnorm_dev(
-                    &chain.hidden_a_dev,
-                    &mw.pre_fc_norm_hidden_w,
-                    &mut chain.normed_dev,
-                    t,
-                    hdim,
-                    eps,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(
-                    &chain.normed_dev,
-                    &mw.fc_hidden,
-                    &mut chain.hidden_b_dev,
-                    t * hc,
-                    h,
-                    h,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                false
-            }
-            MtpHiddenSrc::ChainB => {
-                phonon_kernels::gemma_rmsnorm_dev(
-                    &chain.hidden_b_dev,
-                    &mw.pre_fc_norm_hidden_w,
-                    &mut chain.normed_dev,
-                    t,
-                    hdim,
-                    eps,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(
-                    &chain.normed_dev,
-                    &mw.fc_hidden,
-                    &mut chain.hidden_a_dev,
-                    t * hc,
-                    h,
-                    h,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                true
-            }
-            MtpHiddenSrc::VerifyH => {
-                phonon_kernels::gemma_rmsnorm_dev(
-                    &mtp.verify_h_dev,
-                    &mw.pre_fc_norm_hidden_w,
-                    &mut chain.normed_dev,
-                    t,
-                    hdim,
-                    eps,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(
-                    &chain.normed_dev,
-                    &mw.fc_hidden,
-                    &mut chain.hidden_a_dev,
-                    t * hc,
-                    h,
-                    h,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                true
-            }
-            MtpHiddenSrc::ChainH => {
-                phonon_kernels::gemma_rmsnorm_dev(
-                    &mtp.chain_h_dev,
-                    &mw.pre_fc_norm_hidden_w,
-                    &mut chain.normed_dev,
-                    t,
-                    hdim,
-                    eps,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::linear_bf16_w_dev_async(
-                    &chain.normed_dev,
-                    &mw.fc_hidden,
-                    &mut chain.hidden_a_dev,
-                    t * hc,
-                    h,
-                    h,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                true
-            }
-        };
-
-        {
-            let h_cur = if cur_is_a {
-                &mut chain.hidden_a_dev
-            } else {
-                &mut chain.hidden_b_dev
-            };
-            phonon_kernels::hc_add_broadcast_dev(h_cur, &mtp.emb_proj_dev, t, hc, h, &chain.stream)
-                .map_err(map_err)?;
-        }
-
-        {
-            let h_cur = if cur_is_a {
-                &chain.hidden_a_dev
-            } else {
-                &chain.hidden_b_dev
-            };
-            hc_ws.hc_mix_dev(
-                h_cur,
-                &mw.attn_hc_norm,
-                &mw.attn_hc_down,
-                &mw.attn_hc_up,
-                &mut chain.normed_dev,
-                &mut chain.block_in_dev,
-                t,
-                eps,
-                &chain.stream,
-            )?;
-        }
-
-        phonon_kernels::linear_bf16_w_dev_async(
-            &chain.block_in_dev,
-            &mw.q_proj,
-            &mut chain.attn_qkv_dev,
-            t,
-            8192,
-            h,
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-        phonon_kernels::linear_bf16_w_dev_async(
-            &chain.block_in_dev,
-            &mw.k_proj,
-            &mut chain.attn_a_dev,
-            t,
-            512,
-            h,
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-        phonon_kernels::linear_bf16_w_dev_async(
-            &chain.block_in_dev,
-            &mw.v_proj,
-            &mut chain.attn_b_dev,
-            t,
-            512,
-            h,
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-        qsa_ws.forward_chunk_dev(
-            &qsa_cfg,
-            &mut mtp.kv,
-            &mw.qsa_norms,
-            &chain.attn_qkv_dev,
-            &chain.attn_a_dev,
-            &chain.attn_b_dev,
-            &mut chain.attn_core_dev,
-            start_pos,
-            t,
-            &chain.stream,
-        )?;
-        phonon_kernels::linear_bf16_w_dev_async(
-            &chain.attn_core_dev,
-            &mw.o_proj,
-            &mut chain.block_out_dev,
-            t,
-            h,
-            4096,
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-
-        {
-            let (h_cur, h_nxt) = if cur_is_a {
-                (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
-            } else {
-                (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
-            };
-            hc_ws.hc_combine_dev(
-                h_cur,
-                &chain.normed_dev,
-                &chain.block_out_dev,
-                &mw.attn_hc_inject,
-                h_nxt,
-                t,
-                &chain.stream,
-            )?;
-            cur_is_a = !cur_is_a;
-        }
-
-        {
-            let h_cur = if cur_is_a {
-                &chain.hidden_a_dev
-            } else {
-                &chain.hidden_b_dev
-            };
-            hc_ws.hc_mix_dev(
-                h_cur,
-                &mw.mlp_hc_norm,
-                &mw.mlp_hc_down,
-                &mw.mlp_hc_up,
-                &mut chain.normed_dev,
-                &mut chain.block_in_dev,
-                t,
-                eps,
-                &chain.stream,
-            )?;
-        }
-
-        phonon_kernels::linear_bf16_w_dev_async(
-            &chain.block_in_dev,
-            &mw.router_gate,
-            &mut chain.router_logits_dev,
-            t,
-            num_experts,
-            h,
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-        phonon_kernels::router_topk_softmax_dev(
-            &chain.router_logits_dev,
-            &mut chain.routed_ids_dev,
-            &mut chain.routed_weights_dev,
-            t,
-            num_experts,
-            top_k,
-            true,
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-        let r_bytes = t * top_k * 4;
-        phonon_kernels::copy_d2h_async(
-            &chain.routed_ids_dev,
-            0,
-            &mut chain.pinned_router_ids.as_mut_slice()[..r_bytes],
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-        phonon_kernels::copy_d2h_async(
-            &chain.routed_weights_dev,
-            0,
-            &mut chain.pinned_router_weights.as_mut_slice()[..r_bytes],
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-        phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
-
-        let routed_ids_slice = unsafe {
-            std::slice::from_raw_parts(chain.pinned_router_ids.as_ptr() as *const u32, t * top_k)
-        };
-        let routed_weights_slice = unsafe {
-            std::slice::from_raw_parts(
-                chain.pinned_router_weights.as_ptr() as *const f32,
-                t * top_k,
-            )
-        };
-
-        if t <= 16 && (h & 7) == 0 {
-            phonon_kernels::shared_expert_gate_up_silu_sgate_dev(
-                &chain.block_in_dev,
-                &mw.shared_gate,
-                &mw.shared_up,
-                &mw.shared_expert_gate,
-                &mut chain.shared_mid_dev,
-                &mut chain.shared_sgate_dev,
-                t,
-                sh_inter,
-                h,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-            phonon_kernels::linear_bf16_w_dev_async(
-                &chain.shared_mid_dev,
-                &mw.shared_down,
-                &mut chain.shared_down_dev,
-                t,
-                h,
-                sh_inter,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-        } else {
-            phonon_kernels::linear_bf16_w_dev_async(
-                &chain.block_in_dev,
-                &mw.shared_gate,
-                &mut chain.shared_gate_dev,
-                t,
-                sh_inter,
-                h,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-            phonon_kernels::linear_bf16_w_dev_async(
-                &chain.block_in_dev,
-                &mw.shared_up,
-                &mut chain.shared_up_dev,
-                t,
-                sh_inter,
-                h,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-            phonon_kernels::silu_mul_dev(
-                &chain.shared_gate_dev,
-                &chain.shared_up_dev,
-                &mut chain.shared_mid_dev,
-                t * sh_inter,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-            phonon_kernels::linear_bf16_w_dev_async(
-                &chain.shared_mid_dev,
-                &mw.shared_down,
-                &mut chain.shared_down_dev,
-                t,
-                h,
-                sh_inter,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-            phonon_kernels::linear_bf16_w_dev_async(
-                &chain.block_in_dev,
-                &mw.shared_expert_gate,
-                &mut chain.shared_sgate_dev,
-                t,
-                1,
-                h,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-        }
-
-        moe_ws.forward_vram_experts_dev(
-            &mw.experts_vram,
-            &mw.gate_up_scale2,
-            &mw.down_scale2,
-            &mw.gate_up_in_scale,
-            &mw.down_in_scale,
-            &chain.block_in_dev,
-            routed_ids_slice,
-            routed_weights_slice,
-            &mut chain.block_out_dev,
-            t,
-            &chain.stream,
-        )?;
-
-        {
-            let (h_cur, h_nxt) = if cur_is_a {
-                (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
-            } else {
-                (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
-            };
-            hc_ws.shared_add_hc_combine_dev(
-                h_cur,
-                &chain.normed_dev,
-                &mut chain.block_out_dev,
-                &chain.shared_down_dev,
-                &chain.shared_sgate_dev,
-                &mw.mlp_hc_inject,
-                h_nxt,
-                t,
-                &chain.stream,
-            )?;
-            cur_is_a = !cur_is_a;
-        }
-
-        if !compute_draft {
-            return Ok(MtpDraftOut::None);
-        }
-
-        let h_final = if cur_is_a {
-            &chain.hidden_a_dev
-        } else {
-            &chain.hidden_b_dev
-        };
-        phonon_kernels::copy_d2d_async(
-            &mut mtp.chain_h_dev,
-            0,
-            h_final,
-            (t - 1) * hdim * 4,
-            hdim * 4,
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-
-        hc_ws.hc_mix_offset_dev(
-            h_final,
-            (t - 1) * hdim,
-            &mw.final_hc_norm,
-            &mw.final_hc_down,
-            &mw.final_hc_up,
-            &mut chain.normed_dev,
-            &mut chain.block_in_dev,
-            1,
-            eps,
-            &chain.stream,
-        )?;
-        phonon_kernels::linear_bf16_w_dev_async(
-            &chain.block_in_dev,
-            lm_head_buf,
-            &mut chain.logits_dev,
-            1,
-            vocab_size,
-            h,
-            &chain.stream,
-        )
-        .map_err(map_err)?;
-
-        if fast_greedy {
-            phonon_kernels::argmax_top5_dev(
-                &chain.logits_dev,
-                &mut chain.argmax_scratch_dev,
-                &mut chain.argmax_ids_dev,
-                &mut chain.argmax_lps_dev,
-                vocab_size,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-            phonon_kernels::copy_d2h_async(
-                &chain.argmax_ids_dev,
-                0,
-                &mut chain.pinned_top5.as_mut_slice()[0..20],
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-            phonon_kernels::copy_d2h_async(
-                &chain.argmax_lps_dev,
-                0,
-                &mut chain.pinned_top5.as_mut_slice()[20..40],
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-            phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
-            let id = unsafe { *(chain.pinned_top5.as_ptr() as *const u32) };
-            Ok(MtpDraftOut::Greedy(id))
-        } else {
-            let lbytes = vocab_size * 4;
-            phonon_kernels::copy_d2h_async(
-                &chain.logits_dev,
-                0,
-                &mut chain.pinned_io.as_mut_slice()[..lbytes],
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-            phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
-            let lslice = unsafe {
-                std::slice::from_raw_parts(chain.pinned_io.as_ptr() as *const f32, vocab_size)
-            };
-            Ok(MtpDraftOut::Logits(lslice.to_vec()))
-        }
     }
 
     fn forward_chunk(
@@ -3639,20 +2772,6 @@ impl Engine {
             && std::env::var("PHONON_NO_FAST_GREEDY").is_err()
             && gen_opts.sampling.is_none();
 
-        let use_mtp_spec = self.mtp.is_some()
-            && gen_opts.max_tokens > 1
-            && !hooks.is_enabled()
-            && !gen_opts.record_routed_experts
-            && std::env::var("PHONON_NO_CHAIN").is_err()
-            && self.chain_ws.is_some()
-            && self.expert_pool.is_some()
-            && self.slots[0].ple_state_gpu.is_some()
-            && self.ple_weights_gpu.is_some()
-            && self.gdn_ws.is_some()
-            && self.qsa_ws.is_some()
-            && self.moe_ws.is_some()
-            && self.hc_ws.is_some();
-
         let use_dflash_spec = self.dflash.is_some()
             && gen_opts.max_tokens > 1
             && !hooks.is_enabled()
@@ -3671,10 +2790,6 @@ impl Engine {
             return self.generate_streaming_dflash(prompt_ids, gen_opts, hooks, on_token);
         }
 
-        if use_mtp_spec {
-            return self.generate_streaming_mtp(prompt_ids, gen_opts, hooks, on_token);
-        }
-
         // Chunked prefill sized to GPU workspace capacity (2048 on >=14 GiB VRAM, 1024 on 12 GiB floor).
         let t0 = Instant::now();
         let mut last_out = ForwardOut::Logits(Vec::new());
@@ -3689,8 +2804,7 @@ impl Engine {
                         routed_experts: Vec::new(),
                         prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
                         decode_ms: 0.0,
-                        mtp_stats: None,
-            dflash_stats: None,
+                        dflash_stats: None,
                     });
                 }
             }
@@ -3784,352 +2898,6 @@ impl Engine {
             routed_experts,
             prefill_ms,
             decode_ms,
-            mtp_stats: None,
-            dflash_stats: None,
-        })
-    }
-
-    fn generate_streaming_mtp<F>(
-        &mut self,
-        prompt_ids: &[u32],
-        gen_opts: GenerateOpts,
-        hooks: &mut HookBus,
-        mut on_token: F,
-    ) -> EngineResult<Generation>
-    where
-        F: FnMut(u32, f32) -> bool,
-    {
-        let mut token_ids = Vec::with_capacity(gen_opts.max_tokens);
-        let mut logprobs = Vec::with_capacity(gen_opts.max_tokens);
-        let mut top5 = Vec::with_capacity(gen_opts.max_tokens);
-        let mut stats = MtpStats::default();
-        let is_greedy = gen_opts.sampling.is_none();
-        let mut rng_state = gen_opts.sampling.map(|s| s.seed.max(1)).unwrap_or(1);
-
-        let t0 = Instant::now();
-        let mut first_tok: u32 = 0;
-        let mut first_lp: f32 = 0.0;
-        let mut first_t5: Vec<(u32, f32)> = Vec::new();
-        let mut cur_draft_tok: u32 = 0;
-        let mut cur_draft_q: Vec<f32> = Vec::new();
-
-        let chunks: Vec<&[u32]> = prompt_ids.chunks(self.prefill_chunk).collect();
-        let mut chunk_start = 0usize;
-        for (ci, chunk) in chunks.iter().enumerate() {
-            if let Some(ref cf) = self.cancel_flag {
-                if cf.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Ok(Generation {
-                        token_ids: Vec::new(),
-                        logprobs: Vec::new(),
-                        top5: Vec::new(),
-                        routed_experts: Vec::new(),
-                        prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                        decode_ms: 0.0,
-                        mtp_stats: None,
-            dflash_stats: None,
-                    });
-                }
-            }
-            let is_last = ci + 1 == chunks.len();
-            let (out, _) =
-                self.forward_chunk_chained(0, chunk, hooks, false, is_last && is_greedy)?;
-            let hidden_src = if self.last_chain_cur_is_a {
-                MtpHiddenSrc::ChainA
-            } else {
-                MtpHiddenSrc::ChainB
-            };
-
-            if is_last {
-                match out {
-                    ForwardOut::GreedyTop5(id, lp, gt5) => {
-                        first_tok = id;
-                        first_lp = lp;
-                        first_t5 = gt5;
-                    }
-                    ForwardOut::Logits(logits) => {
-                        if let Some(samp) = gen_opts.sampling {
-                            let (sid, slp) =
-                                sample_top_p(&logits, samp.temperature, samp.top_p, &mut rng_state);
-                            let (_, _, gt5) = sample_greedy_top5(&logits);
-                            first_tok = sid;
-                            first_lp = slp;
-                            first_t5 = gt5;
-                        } else {
-                            let (id, lp, gt5) = sample_greedy_top5(&logits);
-                            first_tok = id;
-                            first_lp = lp;
-                            first_t5 = gt5;
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-                let mut shifted = Vec::with_capacity(chunk.len());
-                if chunk.len() > 1 {
-                    shifted.extend_from_slice(&chunk[1..]);
-                }
-                shifted.push(first_tok);
-                let td = Instant::now();
-                let dout =
-                    self.forward_mtp_dev(&shifted, hidden_src, chunk_start, true, is_greedy)?;
-                stats.draft_ms += td.elapsed().as_secs_f64() * 1000.0;
-                match dout {
-                    MtpDraftOut::Greedy(did) => cur_draft_tok = did,
-                    MtpDraftOut::Logits(dlogits) => {
-                        let samp = gen_opts.sampling.unwrap();
-                        cur_draft_q = logits_to_top_p_probs(&dlogits, samp.temperature, samp.top_p);
-                        let (did, _) = sample_from_probs(&cur_draft_q, &mut rng_state);
-                        cur_draft_tok = did;
-                    }
-                    MtpDraftOut::None => unreachable!(),
-                }
-            } else {
-                let next_first = chunks[ci + 1][0];
-                let mut shifted = Vec::with_capacity(chunk.len());
-                if chunk.len() > 1 {
-                    shifted.extend_from_slice(&chunk[1..]);
-                }
-                shifted.push(next_first);
-                let td = Instant::now();
-                self.forward_mtp_dev(&shifted, hidden_src, chunk_start, false, is_greedy)?;
-                stats.draft_ms += td.elapsed().as_secs_f64() * 1000.0;
-            }
-            chunk_start += chunk.len();
-        }
-        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        token_ids.push(first_tok);
-        logprobs.push(first_lp);
-        top5.push(first_t5);
-        if !on_token(first_tok, first_lp)
-            || (gen_opts.stop_on_eos && first_tok == self.reg.dims.eos_token_id)
-        {
-            return Ok(Generation {
-                token_ids,
-                logprobs,
-                top5,
-                routed_experts: Vec::new(),
-                prefill_ms,
-                decode_ms: 0.0,
-                mtp_stats: Some(stats),
-            dflash_stats: None,
-            });
-        }
-
-        let draft_k_cfg = self.mtp.as_ref().unwrap().draft_len;
-        let mut last_emitted = first_tok;
-        let t_dec = Instant::now();
-
-        while token_ids.len() < gen_opts.max_tokens {
-            if self.slots[0].pos_cursor >= self.opts.max_seq_len {
-                break;
-            }
-            let remaining = gen_opts.max_tokens - token_ids.len();
-            let seq_room = self.opts.max_seq_len - self.slots[0].pos_cursor;
-            let k = draft_k_cfg
-                .min(remaining.saturating_sub(1))
-                .min(seq_room.saturating_sub(1));
-
-            if k == 0 {
-                let (out, _) =
-                    self.forward_chunk_chained(0, &[last_emitted], hooks, false, is_greedy)?;
-                let (nid, nlp, nt5) = match out {
-                    ForwardOut::GreedyTop5(id, lp, gt5) => (id, lp, gt5),
-                    ForwardOut::Logits(logits) => {
-                        if let Some(samp) = gen_opts.sampling {
-                            let (sid, slp) =
-                                sample_top_p(&logits, samp.temperature, samp.top_p, &mut rng_state);
-                            let (_, _, gt5) = sample_greedy_top5(&logits);
-                            (sid, slp, gt5)
-                        } else {
-                            sample_greedy_top5(&logits)
-                        }
-                    }
-                    _ => unreachable!(),
-                };
-                token_ids.push(nid);
-                logprobs.push(nlp);
-                top5.push(nt5);
-                let _ = on_token(nid, nlp);
-                break;
-            }
-
-            let mut drafts: Vec<u32> = Vec::with_capacity(k);
-            let mut draft_qs: Vec<Vec<f32>> = Vec::with_capacity(if is_greedy { 0 } else { k });
-            drafts.push(cur_draft_tok);
-            if !is_greedy {
-                draft_qs.push(std::mem::take(&mut cur_draft_q));
-            }
-            let verify_start_pos = self.slots[0].pos_cursor;
-            if k > 1 {
-                let td = Instant::now();
-                for j in 1..k {
-                    let prev_d = drafts[j - 1];
-                    let dout = self.forward_mtp_dev(
-                        &[prev_d],
-                        MtpHiddenSrc::ChainH,
-                        verify_start_pos + j - 1,
-                        true,
-                        is_greedy,
-                    )?;
-                    match dout {
-                        MtpDraftOut::Greedy(did) => drafts.push(did),
-                        MtpDraftOut::Logits(dlogits) => {
-                            let samp = gen_opts.sampling.unwrap();
-                            let q = logits_to_top_p_probs(&dlogits, samp.temperature, samp.top_p);
-                            let (did, _) = sample_from_probs(&q, &mut rng_state);
-                            drafts.push(did);
-                            draft_qs.push(q);
-                        }
-                        MtpDraftOut::None => unreachable!(),
-                    }
-                }
-                stats.draft_ms += td.elapsed().as_secs_f64() * 1000.0;
-            }
-
-            let mut verify_toks = Vec::with_capacity(k + 1);
-            verify_toks.push(last_emitted);
-            verify_toks.extend_from_slice(&drafts);
-
-            let mut ngram_snaps: Vec<Vec<u32>> = Vec::with_capacity(k + 1);
-            {
-                let mut ctx = self.slots[0].ple_state.ngram_context.clone();
-                for &vt in &verify_toks {
-                    if !ctx.is_empty() {
-                        ctx.rotate_left(1);
-                        *ctx.last_mut().unwrap() = vt;
-                    }
-                    ngram_snaps.push(ctx.clone());
-                }
-            }
-
-            let tv = Instant::now();
-            let (vout, _) = self.forward_chunk_chained_ex(
-                0,
-                &verify_toks,
-                hooks,
-                false,
-                ChainOutMode::MtpVerify {
-                    fast_greedy: is_greedy,
-                },
-            )?;
-            stats.verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
-
-            let mut accepted = 0usize;
-            let mut emitted_step: Vec<(u32, f32, Vec<(u32, f32)>)> = Vec::with_capacity(k + 1);
-            match vout {
-                ForwardOut::VerifyGreedy(rows) => {
-                    for j in 0..k {
-                        let (tid, tlp, ref tt5) = rows[j];
-                        emitted_step.push((tid, tlp, tt5.clone()));
-                        if tid == drafts[j] {
-                            accepted += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if accepted == k {
-                        let (bid, blp, ref bt5) = rows[k];
-                        emitted_step.push((bid, blp, bt5.clone()));
-                    }
-                }
-                ForwardOut::VerifyLogits(rows) => {
-                    let samp = gen_opts.sampling.unwrap();
-                    for j in 0..k {
-                        let p = logits_to_top_p_probs(&rows[j], samp.temperature, samp.top_p);
-                        let (_, _, gt5) = sample_greedy_top5(&rows[j]);
-                        let (acc, tok, lp) =
-                            speculative_reject_step(&p, &draft_qs[j], drafts[j], &mut rng_state);
-                        emitted_step.push((tok, lp, gt5));
-                        if acc {
-                            accepted += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if accepted == k {
-                        let p = logits_to_top_p_probs(&rows[k], samp.temperature, samp.top_p);
-                        let (_, _, gt5) = sample_greedy_top5(&rows[k]);
-                        let (btok, blp) = sample_from_probs(&p, &mut rng_state);
-                        emitted_step.push((btok, blp, gt5));
-                    }
-                }
-                _ => unreachable!(),
-            }
-
-            stats.verify_steps += 1;
-            stats.draft_tokens_total += k as u64;
-            stats.accepted_tokens_total += accepted as u64;
-            for j in 0..k {
-                stats.drafted_per_pos[j] += 1;
-                if j < accepted {
-                    stats.accepted_per_pos[j] += 1;
-                }
-            }
-
-            let mut stopped = false;
-            let mut actually_emitted = 0usize;
-            for (eid, elp, et5) in emitted_step {
-                if token_ids.len() >= gen_opts.max_tokens {
-                    stopped = true;
-                    break;
-                }
-                token_ids.push(eid);
-                logprobs.push(elp);
-                top5.push(et5);
-                actually_emitted += 1;
-                last_emitted = eid;
-                if !on_token(eid, elp) {
-                    stopped = true;
-                    break;
-                }
-                if gen_opts.stop_on_eos && eid == self.reg.dims.eos_token_id {
-                    stopped = true;
-                    break;
-                }
-            }
-
-            let commit_idx = actually_emitted.saturating_sub(1).min(accepted);
-            self.commit_verify_mtp(0, verify_start_pos, commit_idx, &ngram_snaps[commit_idx]);
-
-            if stopped
-                || token_ids.len() >= gen_opts.max_tokens
-                || self.slots[0].pos_cursor >= self.opts.max_seq_len
-            {
-                break;
-            }
-
-            self.mtp.as_mut().unwrap().kv.seq_len = verify_start_pos;
-            let mtp_toks: Vec<u32> = token_ids[token_ids.len() - (commit_idx + 1)..].to_vec();
-            let td = Instant::now();
-            let dout = self.forward_mtp_dev(
-                &mtp_toks,
-                MtpHiddenSrc::VerifyH,
-                verify_start_pos,
-                true,
-                is_greedy,
-            )?;
-            stats.draft_ms += td.elapsed().as_secs_f64() * 1000.0;
-            match dout {
-                MtpDraftOut::Greedy(did) => cur_draft_tok = did,
-                MtpDraftOut::Logits(dlogits) => {
-                    let samp = gen_opts.sampling.unwrap();
-                    cur_draft_q = logits_to_top_p_probs(&dlogits, samp.temperature, samp.top_p);
-                    let (did, _) = sample_from_probs(&cur_draft_q, &mut rng_state);
-                    cur_draft_tok = did;
-                }
-                MtpDraftOut::None => unreachable!(),
-            }
-        }
-        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-
-        Ok(Generation {
-            token_ids,
-            logprobs,
-            top5,
-            routed_experts: Vec::new(),
-            prefill_ms,
-            decode_ms,
-            mtp_stats: Some(stats),
             dflash_stats: None,
         })
     }
@@ -4144,25 +2912,10 @@ pub enum StepOut {
     Logits(Vec<f32>),
 }
 
-/// Per-solo-slot dynamic MTP state maintained by the continuous-batching scheduler.
-/// Active only while exactly 1 slot is running; paused (dropped) whenever 2+ slots are active.
-#[derive(Debug, Clone)]
-pub struct SoloMtpState {
-    pub slot_id: usize,
-    pub mtp_kv_pos: usize,
-    pub cur_draft_tok: u32,
-    pub cur_draft_q: Vec<f32>,
-}
-
 impl Engine {
     /// Number of VRAM-resident experts in the active tier plan.
     pub fn vram_experts(&self) -> usize {
         self.tier_plan.n_vram_experts
-    }
-
-    /// Whether MTP speculative decoding is loaded and enabled on this engine.
-    pub fn mtp_enabled(&self) -> bool {
-        self.mtp_active()
     }
 
     /// Resolve a StepOut into (token_id, logprob) using greedy or top-p sampling.
@@ -4899,216 +3652,6 @@ impl Engine {
                 .collect())
         }
     }
-
-    /// Prime dynamic MTP for a solo active slot immediately after a t=1 decode step
-    /// (when chain.hidden_a/b_dev holds row 0 = that slot's hidden state).
-    pub fn mtp_prime_from_last_t1(
-        &mut self,
-        slot_id: usize,
-        emitted_tok: u32,
-        sampling: Option<SamplingOpts>,
-        rng_state: &mut u64,
-    ) -> EngineResult<SoloMtpState> {
-        let is_greedy = sampling.is_none();
-        if let Some(mtp) = self.mtp.as_mut() {
-            mtp.reset();
-        }
-        let hidden_src = if self.last_chain_cur_is_a {
-            MtpHiddenSrc::ChainA
-        } else {
-            MtpHiddenSrc::ChainB
-        };
-        let dout = self.forward_mtp_dev(&[emitted_tok], hidden_src, 0, true, is_greedy)?;
-        let (cur_draft_tok, cur_draft_q) = match dout {
-            MtpDraftOut::Greedy(did) => (did, Vec::new()),
-            MtpDraftOut::Logits(dlogits) => {
-                let samp = sampling.unwrap();
-                let q = logits_to_top_p_probs(&dlogits, samp.temperature, samp.top_p);
-                let (did, _) = sample_from_probs(&q, rng_state);
-                (did, q)
-            }
-            MtpDraftOut::None => unreachable!(),
-        };
-        Ok(SoloMtpState {
-            slot_id,
-            mtp_kv_pos: 1,
-            cur_draft_tok,
-            cur_draft_q,
-        })
-    }
-
-    /// Execute one dynamic MTP speculative decode step for a solo active slot.
-    /// Returns 1..=(draft_len+1) emitted (token_id, logprob) pairs and advances slot + MTP state.
-    pub fn mtp_solo_decode_step(
-        &mut self,
-        state: &mut SoloMtpState,
-        last_emitted: u32,
-        max_emit: usize,
-        sampling: Option<SamplingOpts>,
-        rng_state: &mut u64,
-    ) -> EngineResult<Vec<(u32, f32)>> {
-        let slot_id = state.slot_id;
-        let is_greedy = sampling.is_none();
-        let draft_k_cfg = self.mtp.as_ref().unwrap().draft_len;
-        let seq_room = self
-            .opts
-            .max_seq_len
-            .saturating_sub(self.slots[slot_id].pos_cursor);
-        let mtp_room = self.opts.max_seq_len.saturating_sub(state.mtp_kv_pos + 1);
-        let k = draft_k_cfg
-            .min(max_emit.saturating_sub(1))
-            .min(seq_room.saturating_sub(1))
-            .min(mtp_room);
-
-        if k == 0 {
-            let outs = self.decode_batch_step(&[(slot_id, last_emitted)], is_greedy)?;
-            let pair = Self::sample_step_out(outs.into_iter().next().unwrap(), sampling, rng_state);
-            return Ok(vec![pair]);
-        }
-
-        let mut drafts: Vec<u32> = Vec::with_capacity(k);
-        let mut draft_qs: Vec<Vec<f32>> = Vec::with_capacity(if is_greedy { 0 } else { k });
-        drafts.push(state.cur_draft_tok);
-        if !is_greedy {
-            draft_qs.push(std::mem::take(&mut state.cur_draft_q));
-        }
-
-        let mtp_verify_start = state.mtp_kv_pos;
-        if k > 1 {
-            for j in 1..k {
-                let prev_d = drafts[j - 1];
-                let dout = self.forward_mtp_dev(
-                    &[prev_d],
-                    MtpHiddenSrc::ChainH,
-                    mtp_verify_start + j - 1,
-                    true,
-                    is_greedy,
-                )?;
-                match dout {
-                    MtpDraftOut::Greedy(did) => drafts.push(did),
-                    MtpDraftOut::Logits(dlogits) => {
-                        let samp = sampling.unwrap();
-                        let q = logits_to_top_p_probs(&dlogits, samp.temperature, samp.top_p);
-                        let (did, _) = sample_from_probs(&q, rng_state);
-                        drafts.push(did);
-                        draft_qs.push(q);
-                    }
-                    MtpDraftOut::None => unreachable!(),
-                }
-            }
-        }
-
-        let mut verify_toks = Vec::with_capacity(k + 1);
-        verify_toks.push(last_emitted);
-        verify_toks.extend_from_slice(&drafts);
-
-        let mut ngram_snaps: Vec<Vec<u32>> = Vec::with_capacity(k + 1);
-        {
-            let mut ctx = self.slots[slot_id].ple_state.ngram_context.clone();
-            for &vt in &verify_toks {
-                if !ctx.is_empty() {
-                    ctx.rotate_left(1);
-                    *ctx.last_mut().unwrap() = vt;
-                }
-                ngram_snaps.push(ctx.clone());
-            }
-        }
-
-        let verify_start_pos = self.slots[slot_id].pos_cursor;
-        let mut hooks = HookBus::disabled();
-        let (vout, _) = self.forward_chunk_chained_ex(
-            slot_id,
-            &verify_toks,
-            &mut hooks,
-            false,
-            ChainOutMode::MtpVerify {
-                fast_greedy: is_greedy,
-            },
-        )?;
-
-        let mut accepted = 0usize;
-        let mut emitted: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
-        match vout {
-            ForwardOut::VerifyGreedy(rows) => {
-                for j in 0..k {
-                    let (tid, tlp, _) = rows[j];
-                    emitted.push((tid, tlp));
-                    if tid == drafts[j] {
-                        accepted += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if accepted == k {
-                    let (bid, blp, _) = rows[k];
-                    emitted.push((bid, blp));
-                }
-            }
-            ForwardOut::VerifyLogits(rows) => {
-                let samp = sampling.unwrap();
-                for j in 0..k {
-                    let p = logits_to_top_p_probs(&rows[j], samp.temperature, samp.top_p);
-                    let (acc, tok, lp) =
-                        speculative_reject_step(&p, &draft_qs[j], drafts[j], rng_state);
-                    emitted.push((tok, lp));
-                    if acc {
-                        accepted += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if accepted == k {
-                    let p = logits_to_top_p_probs(&rows[k], samp.temperature, samp.top_p);
-                    let (btok, blp) = sample_from_probs(&p, rng_state);
-                    emitted.push((btok, blp));
-                }
-            }
-            _ => unreachable!(),
-        }
-
-        if emitted.len() > max_emit {
-            emitted.truncate(max_emit);
-        }
-        let commit_idx = emitted.len().saturating_sub(1).min(accepted);
-        self.commit_verify_mtp(
-            slot_id,
-            verify_start_pos,
-            commit_idx,
-            &ngram_snaps[commit_idx],
-        );
-
-        // Prime next draft token using VerifyH at mtp_verify_start.
-        if self.slots[slot_id].pos_cursor < self.opts.max_seq_len
-            && mtp_verify_start + commit_idx + 1 < self.opts.max_seq_len
-        {
-            self.mtp.as_mut().unwrap().kv.seq_len = mtp_verify_start;
-            let mtp_toks: Vec<u32> = emitted[..=commit_idx].iter().map(|&(id, _)| id).collect();
-            let dout = self.forward_mtp_dev(
-                &mtp_toks,
-                MtpHiddenSrc::VerifyH,
-                mtp_verify_start,
-                true,
-                is_greedy,
-            )?;
-            state.mtp_kv_pos = mtp_verify_start + commit_idx + 1;
-            match dout {
-                MtpDraftOut::Greedy(did) => {
-                    state.cur_draft_tok = did;
-                    state.cur_draft_q.clear();
-                }
-                MtpDraftOut::Logits(dlogits) => {
-                    let samp = sampling.unwrap();
-                    let q = logits_to_top_p_probs(&dlogits, samp.temperature, samp.top_p);
-                    let (did, _) = sample_from_probs(&q, rng_state);
-                    state.cur_draft_tok = did;
-                    state.cur_draft_q = q;
-                }
-                MtpDraftOut::None => unreachable!(),
-            }
-        }
-
-        Ok(emitted)
-    }
 }
 
 /// Outputs of isolated single-op / single-layer probes fed with golden reference inputs
@@ -5158,19 +3701,13 @@ impl Engine {
                         routed_experts: Vec::new(),
                         prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
                         decode_ms: 0.0,
-                        mtp_stats: None,
                         dflash_stats: Some(stats),
                     });
                 }
             }
             let is_last = ci + 1 == chunks.len();
-            let (out, _) = self.forward_chunk_chained(
-                0,
-                chunk,
-                hooks,
-                false,
-                is_last && is_greedy,
-            )?;
+            let (out, _) =
+                self.forward_chunk_chained(0, chunk, hooks, false, is_last && is_greedy)?;
             last_out = out;
             if let Some(p) = &self.prefill_progress {
                 p.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
@@ -5183,7 +3720,8 @@ impl Engine {
             ForwardOut::Logits(logits) => {
                 let (gid, glp, gt5) = sample_greedy_top5(&logits);
                 if let Some(samp) = gen_opts.sampling {
-                    let (sid, slp) = sample_top_p(&logits, samp.temperature, samp.top_p, &mut rng_state);
+                    let (sid, slp) =
+                        sample_top_p(&logits, samp.temperature, samp.top_p, &mut rng_state);
                     (sid, slp, gt5)
                 } else {
                     (gid, glp, gt5)
@@ -5207,7 +3745,6 @@ impl Engine {
                 routed_experts: Vec::new(),
                 prefill_ms,
                 decode_ms: 0.0,
-                mtp_stats: None,
                 dflash_stats: Some(stats),
             });
         }
@@ -5266,7 +3803,6 @@ impl Engine {
             routed_experts: Vec::new(),
             prefill_ms,
             decode_ms,
-            mtp_stats: None,
             dflash_stats: Some(stats),
         })
     }
@@ -5454,8 +3990,7 @@ impl Engine {
                 for j in 0..k {
                     let p = logits_to_top_p_probs(&rows[j], samp.temperature, samp.top_p);
                     let (_, _, gt5) = sample_greedy_top5(&rows[j]);
-                    let (acc, tok, lp) =
-                        speculative_accept_deterministic(&p, drafts[j], rng_state);
+                    let (acc, tok, lp) = speculative_accept_deterministic(&p, drafts[j], rng_state);
                     emitted.push((tok, lp, gt5));
                     if acc {
                         accepted += 1;

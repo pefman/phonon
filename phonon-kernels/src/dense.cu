@@ -611,7 +611,6 @@ __global__ void hc_mix_down_t1_kernel(
     float* __restrict__ gate_down,
     int t, int lowrank, int hdim, float inv_hc
 ) {
-    const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int col = blockIdx.x;
     const int tok = blockIdx.y;
