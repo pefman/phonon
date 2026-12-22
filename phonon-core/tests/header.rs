@@ -47,6 +47,7 @@ fn sample_header() -> Header {
         sections: vec![section("dense", "hot"), section("ngram", "cold")],
         experts_layout: vec![],
         ngram: None,
+        drafter: None,
     }
 }
 

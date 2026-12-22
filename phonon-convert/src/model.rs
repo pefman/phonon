@@ -14,14 +14,15 @@
 //!   fixed-point pass mirroring the writer; the writer stays dumb.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use phonon_codecs::{
     fp8_row_byte_len, int8_row_byte_len, iq4_nl_row_bytes, quantize_fp8_row_bf16,
     quantize_int8_row_bf16, quantize_iq4_nl_row_from_e4m3, quantize_nvfp4_bf16, tile_scales,
 };
 use phonon_core::header::{
-    ExpertRecord, Header, ModelInfo, NgramInfo, ProjectionRecord, SectionRecord, TensorRecord,
+    DrafterInfo, ExpertRecord, Header, ModelInfo, NgramInfo, ProjectionRecord, SectionRecord,
+    TensorRecord,
 };
 use phonon_core::{
     FORMAT_VERSION, FORMAT_VERSION_V1, HEADER_ALIGN, PackWriter, PhError, Result, SECTION_ALIGN,
@@ -326,6 +327,12 @@ pub struct Plan {
     pub ngram_order: Vec<String>,
     /// Pre-quantized NVFP4_PLANES buffers for MTP routed expert tensor records.
     pub mtp_quantized: BTreeMap<String, Vec<u8>>,
+    /// Optional DFlash 2 drafter metadata (Format v2 drafter section).
+    pub drafter: Option<DrafterInfo>,
+    /// Source directory for the optional drafter checkpoint (used by convert_plan).
+    pub drafter_dir: Option<PathBuf>,
+    /// Drafter tensor names in write order (prefixed drafter.).
+    pub drafter_order: Vec<String>,
     /// Per (layer, expert) byte chunks for the experts section.
     pub expert_chunks: BTreeMap<(u32, u32), ExpertChunks>,
 }
@@ -352,6 +359,18 @@ pub fn build_plan_with_profile(
     slice: Option<(u32, u32)>,
     dense_subset: Option<&[String]>,
     profile: PackProfile,
+) -> Result<Plan> {
+    build_plan_with_options(st, qc, slice, dense_subset, profile, None)
+}
+
+/// Build a plan with an explicit pack profile and optional DFlash 2 drafter directory.
+pub fn build_plan_with_options(
+    st: &SafetensorsDir,
+    qc: &QuantConfig,
+    slice: Option<(u32, u32)>,
+    dense_subset: Option<&[String]>,
+    profile: PackProfile,
+    drafter_dir: Option<&Path>,
 ) -> Result<Plan> {
     let model = ModelInfo {
         arch: "Qwen4MoeForConditionalGeneration".to_string(),
@@ -813,6 +832,114 @@ pub fn build_plan_with_profile(
         }
     };
 
+    let mut drafter_info: Option<DrafterInfo> = None;
+    let mut drafter_order: Vec<String> = Vec::new();
+    let drafter_dir_buf = drafter_dir.map(|p| p.to_path_buf());
+    if let Some(ddir) = drafter_dir {
+        if profile != PackProfile::Compact {
+            return Err(PhError::Config(
+                "--drafter requires --profile compact (Format v2)".into(),
+            ));
+        }
+        let dcfg = crate::dflash2::DFlash2Config::from_dir(ddir)?;
+        let dst = crate::dflash2::SingleSafetensors::open(&ddir.join("model.safetensors"))?;
+        let mut vram_names = Vec::new();
+        let mut host_names = Vec::new();
+        for raw_name in dst.entries().keys() {
+            match crate::dflash2::classify_dflash2_tensor(raw_name)? {
+                crate::dflash2::DFlash2TensorRole::Int8VramProj
+                | crate::dflash2::DFlash2TensorRole::Bf16Vram => vram_names.push(raw_name.clone()),
+                crate::dflash2::DFlash2TensorRole::Bf16HostPinned => {
+                    host_names.push(raw_name.clone())
+                }
+            }
+        }
+        let mut drafter_off = 0usize;
+        for raw_name in vram_names.into_iter().chain(host_names.into_iter()) {
+            let meta = &dst.entries()[&raw_name];
+            if meta.dtype != "BF16" {
+                return Err(PhError::Config(format!(
+                    "drafter tensor {raw_name}: expected BF16, got {}",
+                    meta.dtype
+                )));
+            }
+            let role = crate::dflash2::classify_dflash2_tensor(&raw_name)?;
+            let (codec, dtype_s, size) = match role {
+                crate::dflash2::DFlash2TensorRole::Int8VramProj => {
+                    if meta.shape.len() != 2 {
+                        return Err(PhError::Config(format!(
+                            "drafter int8 proj {raw_name} expected 2D, got {:?}",
+                            meta.shape
+                        )));
+                    }
+                    codecs.insert(
+                        phonon_core::CODEC_INT8_ROW,
+                        phonon_core::codec_name(phonon_core::CODEC_INT8_ROW).to_string(),
+                    );
+                    (
+                        phonon_core::CODEC_INT8_ROW,
+                        "I8_ROW".to_string(),
+                        int8_row_byte_len(meta.shape[0], meta.shape[1]),
+                    )
+                }
+                crate::dflash2::DFlash2TensorRole::Bf16Vram
+                | crate::dflash2::DFlash2TensorRole::Bf16HostPinned => {
+                    codecs.insert(
+                        phonon_core::CODEC_BF16,
+                        phonon_core::codec_name(phonon_core::CODEC_BF16).to_string(),
+                    );
+                    (phonon_core::CODEC_BF16, "BF16".to_string(), meta.end - meta.start)
+                }
+            };
+            let full_name = format!("drafter.{raw_name}");
+            tensors.insert(
+                full_name.clone(),
+                TensorRecord {
+                    codec,
+                    dtype: dtype_s,
+                    shape: meta.shape.clone(),
+                    section: "drafter".to_string(),
+                    offset: drafter_off,
+                    size,
+                    alias: None,
+                },
+            );
+            drafter_off += size;
+            drafter_order.push(full_name);
+        }
+        sections.push(SectionRecord {
+            name: "drafter".to_string(),
+            tier: "hot".to_string(),
+            offset: 0,
+            size: drafter_off,
+            blake3: "0".repeat(64),
+            sha256: "0".repeat(64),
+        });
+        drafter_info = Some(DrafterInfo {
+            kind: "dflash2".to_string(),
+            source: "RadixArk/Qwen4-35B-A3B-Dflash2".to_string(),
+            license: "Apache-2.0".to_string(),
+            hidden_size: dcfg.hidden_size,
+            intermediate_size: dcfg.intermediate_size,
+            vocab_size: dcfg.vocab_size,
+            num_hidden_layers: dcfg.num_hidden_layers,
+            num_attention_heads: dcfg.num_attention_heads,
+            num_key_value_heads: dcfg.num_key_value_heads,
+            head_dim: dcfg.head_dim,
+            rms_norm_eps: dcfg.rms_norm_eps,
+            rope_theta: dcfg.rope_theta,
+            sliding_window: dcfg.sliding_window,
+            block_size: dcfg.block_size,
+            mask_token_id: dcfg.mask_token_id,
+            target_layer_ids: dcfg.target_layer_ids,
+            conv_kernel_size: dcfg.conv_kernel_size,
+            conv_group_size: dcfg.conv_group_size,
+            selector_rank: dcfg.selector_rank,
+            selector_top_k: dcfg.selector_top_k,
+            output_multiplier: dcfg.output_multiplier,
+        });
+    }
+
     Ok(Plan {
         format_version,
         profile,
@@ -826,6 +953,9 @@ pub fn build_plan_with_profile(
         mtp_order: mtp_names,
         ngram_order: ngram_names,
         mtp_quantized,
+        drafter: drafter_info,
+        drafter_dir: drafter_dir_buf,
+        drafter_order,
         expert_chunks,
     })
 }
@@ -979,6 +1109,7 @@ pub fn header_from(plan: &Plan) -> Header {
         sections: plan.sections.clone(),
         experts_layout: plan.experts_layout.clone(),
         ngram: plan.ngram.clone(),
+        drafter: plan.drafter.clone(),
     }
 }
 
@@ -1186,6 +1317,32 @@ pub fn convert_plan(st: &SafetensorsDir, plan: &Plan, out: &Path) -> Result<()> 
         }
     }
     writer.end_section(ngram_written)?;
+
+    // Optional drafter section (Format v2 DFlash 2).
+    if let Some(ddir) = &plan.drafter_dir {
+        let dst = crate::dflash2::SingleSafetensors::open(&ddir.join("model.safetensors"))?;
+        writer.begin_section("drafter")?;
+        let mut drafter_written = 0usize;
+        for full_name in &plan.drafter_order {
+            let raw_name = full_name.strip_prefix("drafter.").ok_or_else(|| {
+                PhError::Config(format!("expected drafter. prefix on {full_name}"))
+            })?;
+            let rec = &plan.tensors[full_name];
+            let src = dst.bytes(raw_name)?;
+            match rec.codec {
+                phonon_core::CODEC_INT8_ROW => {
+                    let buf = quantize_int8_row_bf16(src, rec.shape[0], rec.shape[1]);
+                    writer.write_section_chunk(&buf)?;
+                    drafter_written += buf.len();
+                }
+                _ => {
+                    writer.write_section_chunk(src)?;
+                    drafter_written += src.len();
+                }
+            }
+        }
+        writer.end_section(drafter_written)?;
+    }
 
     writer.finish()
 }

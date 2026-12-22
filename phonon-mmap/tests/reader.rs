@@ -62,6 +62,7 @@ fn header_2_sections() -> Header {
         sections: vec![section("dense", "hot", 1000), section("ngram", "cold", 500)],
         experts_layout: vec![],
         ngram: None,
+        drafter: None,
     }
 }
 

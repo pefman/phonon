@@ -12,7 +12,7 @@ use std::path::Path;
 use phonon_codecs::{tile_scales, untile_scales};
 use phonon_convert::model::header_from;
 use phonon_convert::{
-    PackProfile, SafetensorsDir, build_plan_with_profile, convert_plan, parse_quant_config,
+    PackProfile, SafetensorsDir, build_plan_with_options, convert_plan, parse_quant_config,
 };
 use phonon_core::header::Header;
 use phonon_core::{PhError, TensorRecord, codec_name};
@@ -20,7 +20,7 @@ use phonon_mmap::Pack;
 
 mod card;
 
-const USAGE: &str = "usage: phonon convert <source-dir> <out.phonon> [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       phonon inspect <pack.phonon> [--json]\n       phonon verify <pack.phonon> [--sample N]\n       phonon card <pack.phonon> [--verify] [--sample N]\n       phonon --version";
+const USAGE: &str = "usage: phonon convert <source-dir> <out.phonon> [--profile v1|compact] [--drafter <DIR>] [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       phonon inspect <pack.phonon> [--json]\n       phonon verify <pack.phonon> [--sample N]\n       phonon card <pack.phonon> [--verify] [--sample N]\n       phonon --version";
 
 /// Run a pack command; `args[0]` is the command (convert|inspect|verify|card).
 /// Errors go to stderr as one line; the exit code is 1 on error.
@@ -111,6 +111,7 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
     let mut slice = None;
     let mut dense_subset = None;
     let mut profile = PackProfile::V1;
+    let mut drafter_dir: Option<String> = None;
     for (name, value) in &f.flags {
         match name.as_str() {
             "slice" => slice = Some(parse_slice(value.as_deref().unwrap_or(""))?),
@@ -134,6 +135,13 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
                     }
                 };
             }
+            "drafter" => {
+                let v = value.as_deref().unwrap_or("");
+                if v.is_empty() {
+                    return Err(PhError::Config(format!("--drafter requires a directory\n{USAGE}")));
+                }
+                drafter_dir = Some(v.to_string());
+            }
             other => return Err(PhError::Config(format!("unknown flag --{other}\n{USAGE}"))),
         }
     }
@@ -149,7 +157,7 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
         serde_json::from_slice(&std::fs::read(src.join("hf_quant_config.json"))?)?;
     let qc = parse_quant_config(&qc_value)?;
     let st = SafetensorsDir::open(src)?;
-    let plan = build_plan_with_profile(&st, &qc, slice, dense_subset.as_deref(), profile)?;
+    let plan = build_plan_with_options(&st, &qc, slice, dense_subset.as_deref(), profile, drafter_dir.as_deref().map(Path::new))?;
     convert_plan(&st, &plan, out)?;
 
     let header = header_from(&plan);
@@ -222,6 +230,12 @@ fn inspect(args: &[String]) -> phonon_core::Result<()> {
         "model:   {} — {} ({})",
         h.model.name, h.model.arch, h.model.license
     );
+    if let Some(d) = &h.drafter {
+        println!(
+            "drafter: {} — {} ({}, {} layers, block={}, window={})",
+            d.kind, d.source, d.license, d.num_hidden_layers, d.block_size, d.sliding_window
+        );
+    }
     println!("sections:");
     for s in &h.sections {
         println!(

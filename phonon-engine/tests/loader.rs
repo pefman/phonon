@@ -159,6 +159,7 @@ fn loader_placement_synthetic() {
             layer_multipliers: vec![1, 3, 5],
             embedding_weight_scale: 0.5,
         }),
+        drafter: None,
     };
 
     let mut w = PackWriter::create(&pack_path, header).expect("create synthetic pack");

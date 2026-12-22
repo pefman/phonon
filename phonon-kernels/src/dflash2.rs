@@ -461,6 +461,38 @@ impl DFlash2Linear for Bf16LinearPlaceholder {
     }
 }
 
+/// Format v2 INT8_ROW linear projections backed by linear_int8_row_dev_async.
+pub struct Int8PerRowLinear {
+    /// Map from drafter tensor name (e.g. "fc.weight") -> (INT8_ROW blob, scales_byte_offset).
+    weights: HashMap<String, (DeviceBuf, usize)>,
+}
+
+impl Int8PerRowLinear {
+    pub fn new(weights: HashMap<String, (DeviceBuf, usize)>) -> Self {
+        Self { weights }
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        self.weights.values().map(|(b, _)| b.len_bytes()).sum()
+    }
+}
+
+impl DFlash2Linear for Int8PerRowLinear {
+    fn linear(
+        &self,
+        x: &DeviceBuf,
+        weight_name: &str,
+        y: &mut DeviceBuf,
+        rows: usize,
+        out_dim: usize,
+        in_dim: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let (w, scales_off) = self.weights.get(weight_name).ok_or(CudaError(-2))?;
+        crate::linear_int8_row_dev_async(x, w, *scales_off, y, rows, out_dim, in_dim, stream)
+    }
+}
+
 /// 5-layer sliding-window (2048-token) BF16 draft KV ring buffer (10.0 MiB VRAM).
 pub struct DraftKvRing {
     pub num_layers: usize,
@@ -632,24 +664,26 @@ pub fn dflash2_forward_block_dev<L: DFlash2Linear>(
     let eps = params.rms_norm_eps;
     let get_bf16 = |name: &str| bf16_small.get(name).ok_or(CudaError(-3));
 
-    proj.linear(
-        target_hidden,
-        "fc.weight",
-        &mut ws.ctx_proj,
-        ctx_len,
-        h,
-        params.num_tap_layers * h,
-        stream,
-    )?;
-    dflash2_rmsnorm_dev(
-        &ws.ctx_proj,
-        get_bf16("hidden_norm.weight")?,
-        &mut ws.ctx_feat,
-        ctx_len,
-        h,
-        eps,
-        stream,
-    )?;
+    if ctx_len > 0 {
+        proj.linear(
+            target_hidden,
+            "fc.weight",
+            &mut ws.ctx_proj,
+            ctx_len,
+            h,
+            params.num_tap_layers * h,
+            stream,
+        )?;
+        dflash2_rmsnorm_dev(
+            &ws.ctx_proj,
+            get_bf16("hidden_norm.weight")?,
+            &mut ws.ctx_feat,
+            ctx_len,
+            h,
+            eps,
+            stream,
+        )?;
+    }
 
     crate::copy_d2d_async(&mut ws.hidden_a, 0, noise_emb, 0, q_len * h * 4, stream)?;
 
@@ -706,33 +740,35 @@ pub fn dflash2_forward_block_dev<L: DFlash2Linear>(
             stream,
         )?;
 
-        proj.linear(
-            &ws.ctx_feat,
-            &format!("{p}.self_attn.k_proj.weight"),
-            &mut ws.k_ctx,
-            ctx_len,
-            kv_dim,
-            h,
-            stream,
-        )?;
-        dflash2_rmsnorm_dev(
-            &ws.k_ctx,
-            get_bf16(&format!("{p}.self_attn.k_norm.weight"))?,
-            &mut ws.k_ctx_normed,
-            ctx_len * params.num_kv_heads,
-            params.head_dim,
-            eps,
-            stream,
-        )?;
-        proj.linear(
-            &ws.ctx_feat,
-            &format!("{p}.self_attn.v_proj.weight"),
-            &mut ws.v_ctx,
-            ctx_len,
-            kv_dim,
-            h,
-            stream,
-        )?;
+        if ctx_len > 0 {
+            proj.linear(
+                &ws.ctx_feat,
+                &format!("{p}.self_attn.k_proj.weight"),
+                &mut ws.k_ctx,
+                ctx_len,
+                kv_dim,
+                h,
+                stream,
+            )?;
+            dflash2_rmsnorm_dev(
+                &ws.k_ctx,
+                get_bf16(&format!("{p}.self_attn.k_norm.weight"))?,
+                &mut ws.k_ctx_normed,
+                ctx_len * params.num_kv_heads,
+                params.head_dim,
+                eps,
+                stream,
+            )?;
+            proj.linear(
+                &ws.ctx_feat,
+                &format!("{p}.self_attn.v_proj.weight"),
+                &mut ws.v_ctx,
+                ctx_len,
+                kv_dim,
+                h,
+                stream,
+            )?;
+        }
 
         proj.linear(
             &ws.conv_out,
@@ -921,5 +957,96 @@ pub fn dflash2_forward_block_dev<L: DFlash2Linear>(
         eps,
         stream,
     )?;
+    Ok(())
+}
+
+/// Ingest a chunk of target hidden states [ctx_len, 5*H] into the 5-layer draft KV ring
+/// at positions [start_pos - ctx_len .. start_pos) without running the noise block.
+#[allow(clippy::too_many_arguments)]
+pub fn dflash2_ingest_ctx_dev<L: DFlash2Linear>(
+    params: &DFlash2Params,
+    target_hidden: &DeviceBuf,
+    ctx_len: usize,
+    start_pos: usize,
+    proj: &L,
+    bf16_small: &HashMap<String, DeviceBuf>,
+    kv_ring: &mut DraftKvRing,
+    ws: &mut DFlash2Workspace,
+    stream: &CudaStream,
+) -> Result<(), CudaError> {
+    if ctx_len == 0 {
+        return Ok(());
+    }
+    let h = params.hidden_size;
+    let kv_dim = params.num_kv_heads * params.head_dim;
+    let eps = params.rms_norm_eps;
+    let get_bf16 = |name: &str| bf16_small.get(name).ok_or(CudaError(-3));
+
+    proj.linear(
+        target_hidden,
+        "fc.weight",
+        &mut ws.ctx_proj,
+        ctx_len,
+        h,
+        params.num_tap_layers * h,
+        stream,
+    )?;
+    dflash2_rmsnorm_dev(
+        &ws.ctx_proj,
+        get_bf16("hidden_norm.weight")?,
+        &mut ws.ctx_feat,
+        ctx_len,
+        h,
+        eps,
+        stream,
+    )?;
+
+    for li in 0..params.num_layers {
+        let p = format!("layers.{li}");
+        proj.linear(
+            &ws.ctx_feat,
+            &format!("{p}.self_attn.k_proj.weight"),
+            &mut ws.k_ctx,
+            ctx_len,
+            kv_dim,
+            h,
+            stream,
+        )?;
+        dflash2_rmsnorm_dev(
+            &ws.k_ctx,
+            get_bf16(&format!("{p}.self_attn.k_norm.weight"))?,
+            &mut ws.k_ctx_normed,
+            ctx_len * params.num_kv_heads,
+            params.head_dim,
+            eps,
+            stream,
+        )?;
+        proj.linear(
+            &ws.ctx_feat,
+            &format!("{p}.self_attn.v_proj.weight"),
+            &mut ws.v_ctx,
+            ctx_len,
+            kv_dim,
+            h,
+            stream,
+        )?;
+        dflash2_rope_kv_ring_write_dev(
+            &mut ws.q_normed,
+            &ws.k_ctx_normed,
+            &ws.v_ctx,
+            &mut ws.k_noise_normed,
+            &mut kv_ring.k_rings[li],
+            &mut kv_ring.v_rings[li],
+            ctx_len,
+            0,
+            params.num_q_heads,
+            params.num_kv_heads,
+            params.head_dim,
+            start_pos,
+            kv_ring.ring_cap,
+            params.rope_theta,
+            stream,
+        )?;
+    }
     Ok(())
 }

@@ -63,6 +63,7 @@ fn header_3_sections() -> Header {
         sections,
         experts_layout: vec![],
         ngram: None,
+        drafter: None,
     }
 }
 

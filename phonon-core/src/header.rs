@@ -73,6 +73,36 @@ pub struct NgramInfo {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DrafterInfo {
+    /// Drafter architecture kind (e.g. "dflash2").
+    pub kind: String,
+    /// Upstream checkpoint provenance (e.g. "RadixArk/Qwen4-35B-A3B-Dflash2").
+    pub source: String,
+    /// Upstream license (e.g. "Apache-2.0").
+    pub license: String,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub vocab_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f64,
+    pub sliding_window: usize,
+    pub block_size: usize,
+    pub mask_token_id: u32,
+    /// Target layer IDs from drafter config (e.g. [19,23,27,31,35]; in Phonon's
+    /// 0-indexed layer loop, tap tid is captured as layer (tid+1)'s attn_in).
+    pub target_layer_ids: Vec<usize>,
+    pub conv_kernel_size: usize,
+    pub conv_group_size: usize,
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+    pub output_multiplier: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Header {
     pub version: u32,
     /// BLAKE3-128 over the canonical JSON of this header with `pack_id`
@@ -86,6 +116,9 @@ pub struct Header {
     pub experts_layout: Vec<ExpertRecord>,
     /// PLE sidecar; `None` for models without PLE.
     pub ngram: Option<NgramInfo>,
+    /// Optional speculative drafter sidecar (Format v2 `drafter` section).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafter: Option<DrafterInfo>,
 }
 
 impl Header {
