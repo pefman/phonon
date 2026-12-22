@@ -1506,7 +1506,8 @@ impl MoeWorkspace {
         }
 
         let mut lru_waited = false;
-        let mut vram_entries: Vec<(u32, *const u8, Vec<(usize, usize)>)> = Vec::new();
+        let mut ready_vram_entries: Vec<(u32, *const u8, Vec<(usize, usize)>)> = Vec::new();
+        let mut promoted_lru_entries: Vec<(u32, *const u8, Vec<(usize, usize)>)> = Vec::new();
         let mut stream_entries: Vec<(u32, ExpertLoc, Vec<(usize, usize)>)> = Vec::new();
         if t <= 16 && pool.lru_active() {
             let entries: Vec<(u32, Vec<(usize, usize)>)> = by_exp.into_iter().collect();
@@ -1520,9 +1521,22 @@ impl MoeWorkspace {
                 event_record(&self.lru_h2d_done, &self.copy_stream).map_err(map_err)?;
                 lru_waited = true;
             }
+            // Only split into two batches (ready vs promoted) when t > 1 and >= 2 experts are
+            // being copied over PCIe; at t == 1 a single unified batch avoids extra launch overhead.
+            let split_overlap = t > 1 && transfers.len() >= 2;
             for ((eid, pairs), loc) in entries.into_iter().zip(locs) {
                 match loc {
-                    ExpertLoc::Vram { ptr, .. } => vram_entries.push((eid, ptr, pairs)),
+                    ExpertLoc::Vram { ptr, .. } => {
+                        if split_overlap && !transfers.iter().any(|tr| tr.expert == eid as usize) {
+                            ready_vram_entries.push((eid, ptr, pairs));
+                        } else if split_overlap {
+                            promoted_lru_entries.push((eid, ptr, pairs));
+                        } else if lru_waited {
+                            promoted_lru_entries.push((eid, ptr, pairs));
+                        } else {
+                            ready_vram_entries.push((eid, ptr, pairs));
+                        }
+                    }
                     ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => {
                         stream_entries.push((eid, loc, pairs))
                     }
@@ -1534,7 +1548,7 @@ impl MoeWorkspace {
             let locs = pool.locs_for_experts(layer_idx, &active_ids);
             for ((eid, pairs), loc) in entries.into_iter().zip(locs) {
                 match loc {
-                    ExpertLoc::Vram { ptr, .. } => vram_entries.push((eid, ptr, pairs)),
+                    ExpertLoc::Vram { ptr, .. } => ready_vram_entries.push((eid, ptr, pairs)),
                     ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => {
                         stream_entries.push((eid, loc, pairs))
                     }
@@ -1542,8 +1556,10 @@ impl MoeWorkspace {
             }
         }
 
-        let mut vram_buckets: Vec<ExpertBucket> = Vec::with_capacity(vram_entries.len());
-        let mut vram_ptrs: Vec<*const u8> = Vec::with_capacity(vram_entries.len());
+        let mut ready_vram_buckets: Vec<ExpertBucket> = Vec::with_capacity(ready_vram_entries.len());
+        let mut ready_vram_ptrs: Vec<*const u8> = Vec::with_capacity(ready_vram_entries.len());
+        let mut promoted_lru_buckets: Vec<ExpertBucket> = Vec::with_capacity(promoted_lru_entries.len());
+        let mut promoted_lru_ptrs: Vec<*const u8> = Vec::with_capacity(promoted_lru_entries.len());
         let mut stream_buckets: Vec<(ExpertBucket, ExpertLoc)> =
             Vec::with_capacity(stream_entries.len());
 
@@ -1555,7 +1571,7 @@ impl MoeWorkspace {
         let mut all_gate_up_same = true;
         let mut x_offset = 0u32;
 
-        for (eid, ptr, pairs) in vram_entries {
+        for (eid, ptr, pairs) in ready_vram_entries {
             let m_e = pairs.len() as u32;
             let erec = weights
                 .expert_record(layer_idx, eid as usize)
@@ -1573,15 +1589,43 @@ impl MoeWorkspace {
                 up_in_scales[p] = erec.up.input_scale;
                 down_in_scales[p] = erec.down.input_scale;
             }
-            vram_buckets.push(ExpertBucket {
+            ready_vram_buckets.push(ExpertBucket {
                 expert_id: eid,
                 x_offset,
                 m_e,
             });
-            vram_ptrs.push(ptr);
+            ready_vram_ptrs.push(ptr);
             x_offset += m_e;
         }
-        let vram_pairs = x_offset as usize;
+        let ready_vram_pairs = x_offset as usize;
+
+        for (eid, ptr, pairs) in promoted_lru_entries {
+            let m_e = pairs.len() as u32;
+            let erec = weights
+                .expert_record(layer_idx, eid as usize)
+                .ok_or_else(|| {
+                    EngineError::Invalid(format!("missing expert ({layer_idx}, {eid})"))
+                })?;
+            if (erec.gate.input_scale - erec.up.input_scale).abs() != 0.0 {
+                all_gate_up_same = false;
+            }
+            for &(tok, slot) in &pairs {
+                let p = pair_tok_idx.len();
+                tok_pair_slots[tok * self.top_k + slot] = p as u32;
+                pair_tok_idx.push(tok as u32);
+                gate_in_scales[p] = erec.gate.input_scale;
+                up_in_scales[p] = erec.up.input_scale;
+                down_in_scales[p] = erec.down.input_scale;
+            }
+            promoted_lru_buckets.push(ExpertBucket {
+                expert_id: eid,
+                x_offset,
+                m_e,
+            });
+            promoted_lru_ptrs.push(ptr);
+            x_offset += m_e;
+        }
+        let promoted_lru_pairs = (x_offset as usize) - ready_vram_pairs;
 
         for (eid, loc, pairs) in stream_entries {
             let m_e = pairs.len() as u32;
@@ -1736,21 +1780,47 @@ impl MoeWorkspace {
             }
         }
 
-        // Launch ALL VRAM-resident experts in ONE single grouped GEMM batch!
-        if lru_waited {
-            stream_wait_event(compute_stream, &self.lru_h2d_done).map_err(map_err)?;
-        }
-        if !vram_buckets.is_empty() {
-            let (gd, ud, dd) =
-                self.build_descs_for_ptrs(weights, layer_idx, &vram_buckets, &vram_ptrs)?;
+        // Launch already-resident VRAM experts immediately without waiting on LRU PCIe H2D,
+        // overlapping VRAM-expert compute with copy_stream transfers at t > 1.
+        if !ready_vram_buckets.is_empty() {
+            let (gd, ud, dd) = self.build_descs_for_ptrs(
+                weights,
+                layer_idx,
+                &ready_vram_buckets,
+                &ready_vram_ptrs,
+            )?;
             self.launch_grouped_gemm_batch_on(
-                &vram_buckets,
+                &ready_vram_buckets,
                 &gd,
                 &ud,
                 &dd,
                 pair_down_scale_ptr,
                 0,
-                vram_pairs,
+                ready_vram_pairs,
+                all_gate_up_same,
+                &mut meta_off,
+                compute_stream,
+            )?;
+        }
+
+        if lru_waited {
+            stream_wait_event(compute_stream, &self.lru_h2d_done).map_err(map_err)?;
+        }
+        if !promoted_lru_buckets.is_empty() {
+            let (gd, ud, dd) = self.build_descs_for_ptrs(
+                weights,
+                layer_idx,
+                &promoted_lru_buckets,
+                &promoted_lru_ptrs,
+            )?;
+            self.launch_grouped_gemm_batch_on(
+                &promoted_lru_buckets,
+                &gd,
+                &ud,
+                &dd,
+                pair_down_scale_ptr,
+                ready_vram_pairs,
+                promoted_lru_pairs,
                 all_gate_up_same,
                 &mut meta_off,
                 compute_stream,
