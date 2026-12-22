@@ -2185,28 +2185,47 @@ impl Engine {
                 eps,
                 &chain.stream,
             )?;
-            get_mat(&self.reg.lm_head)?.linear_dev_async(
-                &chain.block_in_dev,
-                &mut df.verify_logits_dev,
-                t,
-                vocab_size,
-                h,
-                &chain.stream,
-            )?;
-
             if fast_greedy {
-                for tok in 0..t {
-                    phonon_kernels::argmax_top5_row_dev(
-                        &df.verify_logits_dev,
-                        tok * vocab_size,
+                let lm_mat = get_mat(&self.reg.lm_head)?;
+                if let DenseMat::VramInt8Row { buf, scales_off } = lm_mat
+                    && t <= 4
+                    && (h & 15) == 0
+                {
+                    phonon_kernels::lm_head_int8_row_argmax_top5_dev(
+                        &chain.block_in_dev,
+                        buf,
+                        *scales_off,
                         &mut chain.argmax_scratch_dev,
                         &mut df.verify_ids_dev,
-                        tok * 5,
                         &mut df.verify_lps_dev,
+                        t,
                         vocab_size,
+                        h,
                         &chain.stream,
                     )
                     .map_err(map_err)?;
+                } else {
+                    lm_mat.linear_dev_async(
+                        &chain.block_in_dev,
+                        &mut df.verify_logits_dev,
+                        t,
+                        vocab_size,
+                        h,
+                        &chain.stream,
+                    )?;
+                    for tok in 0..t {
+                        phonon_kernels::argmax_top5_row_dev(
+                            &df.verify_logits_dev,
+                            tok * vocab_size,
+                            &mut chain.argmax_scratch_dev,
+                            &mut df.verify_ids_dev,
+                            tok * 5,
+                            &mut df.verify_lps_dev,
+                            vocab_size,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                    }
                 }
                 let ids_bytes = t * 5 * 4;
                 let lps_bytes = t * 5 * 4;
@@ -2255,6 +2274,14 @@ impl Engine {
                 }
                 return Ok((ForwardOut::VerifyGreedy(out_rows), routed_chunk));
             } else {
+                get_mat(&self.reg.lm_head)?.linear_dev_async(
+                    &chain.block_in_dev,
+                    &mut df.verify_logits_dev,
+                    t,
+                    vocab_size,
+                    h,
+                    &chain.stream,
+                )?;
                 let mut all_logits = vec![0.0f32; t * vocab_size];
                 let dst_u8 = unsafe {
                     std::slice::from_raw_parts_mut(
@@ -2319,26 +2346,44 @@ impl Engine {
             )?;
         }
 
-        // 4. LM head -> vocab logits [248320]
-        get_mat(&self.reg.lm_head)?.linear_dev_async(
-            &chain.block_in_dev,
-            &mut chain.logits_dev,
-            1,
-            vocab_size,
-            h,
-            &chain.stream,
-        )?;
-
+        // 4. LM head -> vocab logits [248320] (fused with argmax_top5 for INT8_ROW fast_greedy)
         if fast_greedy {
-            phonon_kernels::argmax_top5_dev(
-                &chain.logits_dev,
-                &mut chain.argmax_scratch_dev,
-                &mut chain.argmax_ids_dev,
-                &mut chain.argmax_lps_dev,
-                vocab_size,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
+            let lm_mat = get_mat(&self.reg.lm_head)?;
+            if let DenseMat::VramInt8Row { buf, scales_off } = lm_mat
+                && (h & 15) == 0
+            {
+                phonon_kernels::lm_head_int8_row_argmax_top5_dev(
+                    &chain.block_in_dev,
+                    buf,
+                    *scales_off,
+                    &mut chain.argmax_scratch_dev,
+                    &mut chain.argmax_ids_dev,
+                    &mut chain.argmax_lps_dev,
+                    1,
+                    vocab_size,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+            } else {
+                lm_mat.linear_dev_async(
+                    &chain.block_in_dev,
+                    &mut chain.logits_dev,
+                    1,
+                    vocab_size,
+                    h,
+                    &chain.stream,
+                )?;
+                phonon_kernels::argmax_top5_dev(
+                    &chain.logits_dev,
+                    &mut chain.argmax_scratch_dev,
+                    &mut chain.argmax_ids_dev,
+                    &mut chain.argmax_lps_dev,
+                    vocab_size,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+            }
             phonon_kernels::copy_d2h_async(
                 &chain.argmax_ids_dev,
                 0,
@@ -2370,6 +2415,14 @@ impl Engine {
             let top5: Vec<(u32, f32)> = (0..5).map(|i| (ids[i], lps[i])).collect();
             Ok((ForwardOut::GreedyTop5(ids[0], lps[0], top5), routed_chunk))
         } else {
+            get_mat(&self.reg.lm_head)?.linear_dev_async(
+                &chain.block_in_dev,
+                &mut chain.logits_dev,
+                1,
+                vocab_size,
+                h,
+                &chain.stream,
+            )?;
             let lbytes = vocab_size * 4;
             phonon_kernels::copy_d2h_async(
                 &chain.logits_dev,

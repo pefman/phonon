@@ -1583,6 +1583,205 @@ __global__ void __launch_bounds__(128) shared_expert_gate_up_silu_sgate_int8_row
     pdl_trigger();
 }
 
+
+// ---- W7: Fused INT8_ROW lm_head + argmax_top5 (T=1..4) --------------------
+
+struct LmHeadTop5Partial {
+    float max_val;
+    float sum_exp;
+    uint32_t ids[5];
+    float vals[5];
+};
+
+__device__ __forceinline__ void lm_insert_top5(
+    uint32_t ids[5], float vals[5], uint32_t id, float v
+) {
+    if (v < vals[4] || (v == vals[4] && id > ids[4])) return;
+    int pos = 4;
+    while (pos > 0 && (v > vals[pos - 1] || (v == vals[pos - 1] && id < ids[pos - 1]))) {
+        vals[pos] = vals[pos - 1];
+        ids[pos] = ids[pos - 1];
+        --pos;
+    }
+    vals[pos] = v;
+    ids[pos] = id;
+}
+
+template <int M_ROWS>
+__global__ void __launch_bounds__(256) linear_int8_row_lm_head_argmax_stage1_kernel(
+    const float* __restrict__ a,
+    const int8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    LmHeadTop5Partial* __restrict__ partials,
+    int vocab_size,
+    int k
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int bid = blockIdx.x;
+    const int nblocks = gridDim.x;
+    const int k16 = k >> 4;
+
+    pdl_wait();
+
+    float w_max[M_ROWS];
+    float w_sum[M_ROWS];
+    uint32_t w_ids[M_ROWS][5];
+    float w_vals[M_ROWS][5];
+    #pragma unroll
+    for (int r = 0; r < M_ROWS; ++r) {
+        w_max[r] = -INFINITY;
+        w_sum[r] = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            w_ids[r][j] = 0;
+            w_vals[r][j] = -INFINITY;
+        }
+    }
+
+    const int stride = nblocks * 8;
+    for (int col = bid * 8 + warp_id; col < vocab_size; col += stride) {
+        const uint4* b16 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(col) * k);
+        float acc[M_ROWS];
+        #pragma unroll
+        for (int r = 0; r < M_ROWS; ++r) acc[r] = 0.0f;
+
+        for (int i = lane; i < k16; i += 32) {
+            uint4 bv = b16[i];
+            float4 w0 = unpack_i8x4_f32(bv.x);
+            float4 w1 = unpack_i8x4_f32(bv.y);
+            float4 w2 = unpack_i8x4_f32(bv.z);
+            float4 w3 = unpack_i8x4_f32(bv.w);
+
+            #pragma unroll
+            for (int r = 0; r < M_ROWS; ++r) {
+                const float4* a4 = reinterpret_cast<const float4*>(a + static_cast<size_t>(r) * k);
+                float4 av0 = a4[4 * i + 0];
+                float4 av1 = a4[4 * i + 1];
+                float4 av2 = a4[4 * i + 2];
+                float4 av3 = a4[4 * i + 3];
+
+                acc[r] = fmaf(av0.x, w0.x, acc[r]);
+                acc[r] = fmaf(av0.y, w0.y, acc[r]);
+                acc[r] = fmaf(av0.z, w0.z, acc[r]);
+                acc[r] = fmaf(av0.w, w0.w, acc[r]);
+                acc[r] = fmaf(av1.x, w1.x, acc[r]);
+                acc[r] = fmaf(av1.y, w1.y, acc[r]);
+                acc[r] = fmaf(av1.z, w1.z, acc[r]);
+                acc[r] = fmaf(av1.w, w1.w, acc[r]);
+                acc[r] = fmaf(av2.x, w2.x, acc[r]);
+                acc[r] = fmaf(av2.y, w2.y, acc[r]);
+                acc[r] = fmaf(av2.z, w2.z, acc[r]);
+                acc[r] = fmaf(av2.w, w2.w, acc[r]);
+                acc[r] = fmaf(av3.x, w3.x, acc[r]);
+                acc[r] = fmaf(av3.y, w3.y, acc[r]);
+                acc[r] = fmaf(av3.z, w3.z, acc[r]);
+                acc[r] = fmaf(av3.w, w3.w, acc[r]);
+            }
+        }
+
+        const float sc = scales[col];
+        #pragma unroll
+        for (int r = 0; r < M_ROWS; ++r) {
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                acc[r] += __shfl_down_sync(0xffffffffu, acc[r], offset);
+            }
+            if (lane == 0) {
+                const float v = acc[r] * sc;
+                if (v > w_max[r]) {
+                    w_sum[r] = (w_max[r] == -INFINITY) ? 1.0f : (w_sum[r] * expf(w_max[r] - v) + 1.0f);
+                    w_max[r] = v;
+                } else {
+                    w_sum[r] += expf(v - w_max[r]);
+                }
+                lm_insert_top5(w_ids[r], w_vals[r], static_cast<uint32_t>(col), v);
+            }
+        }
+    }
+
+    __shared__ float s_max[M_ROWS][8];
+    __shared__ float s_sum[M_ROWS][8];
+    __shared__ uint32_t s_ids[M_ROWS][8][5];
+    __shared__ float s_vals[M_ROWS][8][5];
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < M_ROWS; ++r) {
+            s_max[r][warp_id] = w_max[r];
+            s_sum[r][warp_id] = w_sum[r];
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                s_ids[r][warp_id][j] = w_ids[r][j];
+                s_vals[r][warp_id][j] = w_vals[r][j];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < M_ROWS) {
+        const int r = threadIdx.x;
+        float bmax = -INFINITY;
+        for (int w = 0; w < 8; ++w) bmax = fmaxf(bmax, s_max[r][w]);
+        float bsum = 0.0f;
+        uint32_t bids[5] = {0, 0, 0, 0, 0};
+        float bvals[5] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+        for (int w = 0; w < 8; ++w) {
+            if (s_max[r][w] > -INFINITY) {
+                bsum += s_sum[r][w] * expf(s_max[r][w] - bmax);
+            }
+            for (int j = 0; j < 5; ++j) {
+                if (s_vals[r][w][j] > -INFINITY) {
+                    lm_insert_top5(bids, bvals, s_ids[r][w][j], s_vals[r][w][j]);
+                }
+            }
+        }
+        LmHeadTop5Partial& dst = partials[r * nblocks + bid];
+        dst.max_val = bmax;
+        dst.sum_exp = bsum;
+        for (int j = 0; j < 5; ++j) {
+            dst.ids[j] = bids[j];
+            dst.vals[j] = bvals[j];
+        }
+    }
+    pdl_trigger();
+}
+
+__global__ void linear_int8_row_lm_head_argmax_stage2_kernel(
+    const LmHeadTop5Partial* __restrict__ partials,
+    int nblocks,
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_lps
+) {
+    if (threadIdx.x != 0) return;
+    pdl_wait();
+    const int r = blockIdx.x;
+    const LmHeadTop5Partial* row_p = partials + r * nblocks;
+    float gmax = -INFINITY;
+    for (int b = 0; b < nblocks; ++b) {
+        gmax = fmaxf(gmax, row_p[b].max_val);
+    }
+    float gsum = 0.0f;
+    uint32_t gids[5] = {0, 0, 0, 0, 0};
+    float gvals[5] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    for (int b = 0; b < nblocks; ++b) {
+        if (row_p[b].max_val > -INFINITY) {
+            gsum += row_p[b].sum_exp * expf(row_p[b].max_val - gmax);
+        }
+        for (int j = 0; j < 5; ++j) {
+            if (row_p[b].vals[j] > -INFINITY) {
+                lm_insert_top5(gids, gvals, row_p[b].ids[j], row_p[b].vals[j]);
+            }
+        }
+    }
+    const float log_z = gmax + logf(gsum);
+    for (int j = 0; j < 5; ++j) {
+        out_ids[r * 5 + j] = gids[j];
+        out_lps[r * 5 + j] = gvals[j] - log_z;
+    }
+    pdl_trigger();
+}
+
 } // namespace
 
 // ---- extern "C" API -------------------------------------------------------
@@ -1918,4 +2117,45 @@ extern "C" int phonon_linear_int8_row_fused4_dev_async(
         if (err != cudaSuccess) return static_cast<int>(err);
     }
     return 0;
+}
+
+extern "C" int phonon_lm_head_int8_row_argmax_top5_dev(
+    const float* a_dev,
+    const void* weight_blob_dev,
+    size_t scales_byte_offset,
+    void* scratch_dev,
+    uint32_t* out_ids_dev,
+    float* out_lps_dev,
+    int m, int vocab_size, int k,
+    void* stream
+) {
+    if (!a_dev || !weight_blob_dev || !scratch_dev || !out_ids_dev || !out_lps_dev ||
+        m <= 0 || m > 4 || vocab_size <= 0 || k <= 0 || (k & 15) != 0) {
+        return 1;
+    }
+    const int8_t* codes = static_cast<const int8_t*>(weight_blob_dev);
+    const float* scales = reinterpret_cast<const float*>(
+        static_cast<const uint8_t*>(weight_blob_dev) + scales_byte_offset
+    );
+    LmHeadTop5Partial* partials = static_cast<LmHeadTop5Partial*>(scratch_dev);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int nblocks = 256;
+    cudaError_t err = cudaSuccess;
+    if (m == 4) {
+        err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<4>, dim3(nblocks), dim3(256), 0, st,
+            a_dev, codes, scales, partials, vocab_size, k);
+    } else if (m == 3) {
+        err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<3>, dim3(nblocks), dim3(256), 0, st,
+            a_dev, codes, scales, partials, vocab_size, k);
+    } else if (m == 2) {
+        err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<2>, dim3(nblocks), dim3(256), 0, st,
+            a_dev, codes, scales, partials, vocab_size, k);
+    } else {
+        err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<1>, dim3(nblocks), dim3(256), 0, st,
+            a_dev, codes, scales, partials, vocab_size, k);
+    }
+    if (err != cudaSuccess) return static_cast<int>(err);
+    err = launch_pdl(linear_int8_row_lm_head_argmax_stage2_kernel, dim3(m), dim3(1), 0, st,
+        partials, nblocks, out_ids_dev, out_lps_dev);
+    return static_cast<int>(err);
 }
