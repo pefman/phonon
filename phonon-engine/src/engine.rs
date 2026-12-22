@@ -58,7 +58,7 @@ pub struct EngineOpts {
     pub max_running: usize,
     /// DFlash 2 speculative decoding: None = auto (on when pack has drafter), Some(true) = force on, Some(false) = off.
     pub dflash: Option<bool>,
-    /// DFlash 2 block size (4..=8, default 8).
+    /// DFlash 2 block size (4..=8, default 4).
     pub dflash_block: usize,
 }
 

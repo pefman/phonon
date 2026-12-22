@@ -29,7 +29,7 @@ Options:
   --thinking <on|off>            Default thinking mode when request does not specify (env PHONON_THINKING; default: on)
   --progress <on|off>            Live per-request progress line on stderr (env PHONON_PROGRESS; default: on when stderr is a terminal)
   --dflash <on|off>              DFlash 2 block speculative decoding (default: on when pack has drafter)
-  --dflash-block <4..8>          DFlash 2 block size in tokens (default: 8)
+  --dflash-block <4..8>          DFlash 2 block size in tokens (default: 4)
   --mtp <on|off>                 MTP speculative decoding (default: off)
   --mtp-draft <1|2|3>            MTP draft tokens per step (default: 1)
   --max-running <N>              Max concurrent requests for continuous batching (env PHONON_MAX_RUNNING; 1..=16, default: 1)
@@ -96,7 +96,7 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
     let mut mtp = false;
     let mut mtp_draft = 1usize;
     let mut dflash: Option<bool> = None;
-    let mut dflash_block = 8usize;
+    let mut dflash_block = 4usize;
     let mut max_running: usize = match std::env::var("PHONON_MAX_RUNNING") {
         Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
             Ok(n) if (1..=16).contains(&n) => n,

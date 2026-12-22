@@ -53,7 +53,7 @@ pub fn parse_args_with_base_tier(args: &[String], mut tier: TierOpts) -> Result<
     let mut mtp = false;
     let mut mtp_draft = 1usize;
     let mut dflash: Option<bool> = None;
-    let mut dflash_block = 8usize;
+    let mut dflash_block = 4usize;
     let mut mode: Option<Mode> = None;
 
     let mut i = 0usize;
@@ -226,7 +226,7 @@ Flags:
   --context <TOKENS>             Context / KV cache length in tokens (default: 8192; 131072 for 128K)
   --kv-cache <nvfp4|bf16>        QSA KV-cache representation (default: nvfp4)
   --dflash <on|off>              DFlash 2 block speculative decoding (default: on when pack has drafter)
-  --dflash-block <4..8>          DFlash 2 block size in tokens (default: 8)
+  --dflash-block <4..8>          DFlash 2 block size in tokens (default: 4)
   --mtp <on|off>                 MTP speculative decoding (default: off)
   --mtp-draft <1|2|3>            MTP draft tokens per step (default: 1)
 {TIER_FLAGS_HELP}
