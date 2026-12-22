@@ -1,0 +1,261 @@
+{
+  "schema": "phonon-community-bench/1",
+  "submission_id": "528553fe",
+  "date_utc": "2026-12-22",
+  "phonon": {
+    "version": "2.0.0",
+    "git_sha": "7f2a541f49ff98c3fe1f7fe6d4a0ec9e64d20343",
+    "build": "release"
+  },
+  "pack": {
+    "name": "qwen4-35b-a3b-nvfp4-v2",
+    "format_version": 2,
+    "file_sha256": "9f6780266b5b418bf4feb8e601216a574b8bcfa93b18bf13563aaeb5b9cc5590"
+  },
+  "gpu": {
+    "model": "NVIDIA GeForce RTX 5090",
+    "vram_mib": 32607,
+    "driver": "610.57.04",
+    "cuda_runtime": "13.3",
+    "compute_cap": "12.0",
+    "pcie_gen": 4,
+    "pcie_width": 16,
+    "power_limit_w": 600.0
+  },
+  "cpu": {
+    "model": "AMD EPYC 7542 32-Core Processor",
+    "cores": 64,
+    "threads": 128
+  },
+  "ram": {
+    "total_gib": 220.2,
+    "type": null,
+    "speed_mt_s": null,
+    "channels": null,
+    "channels_source": "unknown"
+  },
+  "os": {
+    "family": "linux",
+    "distro": "Ubuntu 24.04.5 LTS",
+    "kernel": "5.15"
+  },
+  "profile": "community-1",
+  "flags": {
+    "context": 16384,
+    "kv_cache": "nvfp4",
+    "dflash": "on",
+    "dflash_block": 4,
+    "max_running": 4,
+    "vram_budget": "auto"
+  },
+  "results": {
+    "pp512": {
+      "runs": 5,
+      "warmups": 2,
+      "unit": "tok/s",
+      "median": 5091.68,
+      "mean": 5083.066,
+      "stddev": 34.019,
+      "cv_pct": 0.67,
+      "min": 5024.613,
+      "max": 5113.45,
+      "samples": [
+        5091.68,
+        5024.613,
+        5096.383,
+        5089.202,
+        5113.45
+      ],
+      "ttft_ms_p50": 100.556,
+      "itl_ms_p50": null,
+      "itl_ms_p99": null
+    },
+    "tg128": {
+      "runs": 5,
+      "warmups": 2,
+      "unit": "tok/s",
+      "median": 115.105,
+      "mean": 115.293,
+      "stddev": 0.432,
+      "cv_pct": 0.37,
+      "min": 114.869,
+      "max": 115.769,
+      "samples": [
+        114.869,
+        115.769,
+        114.978,
+        115.745,
+        115.105
+      ],
+      "ttft_ms_p50": 40.297,
+      "itl_ms_p50": 8.342,
+      "itl_ms_p99": 21.228
+    },
+    "pp2048": {
+      "runs": 5,
+      "warmups": 1,
+      "unit": "tok/s",
+      "median": 5947.571,
+      "mean": 5944.06,
+      "stddev": 141.178,
+      "cv_pct": 2.38,
+      "min": 5721.707,
+      "max": 6066.054,
+      "samples": [
+        6066.054,
+        5947.571,
+        5919.341,
+        5721.707,
+        6065.627
+      ],
+      "ttft_ms_p50": 344.342,
+      "itl_ms_p50": null,
+      "itl_ms_p99": null
+    },
+    "pp8192": {
+      "runs": 3,
+      "warmups": 1,
+      "unit": "tok/s",
+      "median": 5625.856,
+      "mean": 5657.421,
+      "stddev": 58.457,
+      "cv_pct": 1.03,
+      "min": 5621.533,
+      "max": 5724.875,
+      "samples": [
+        5621.533,
+        5625.856,
+        5724.875
+      ],
+      "ttft_ms_p50": 1456.134,
+      "itl_ms_p50": null,
+      "itl_ms_p99": null
+    },
+    "tg128@d8192": {
+      "runs": 3,
+      "warmups": 1,
+      "unit": "tok/s",
+      "median": 115.22,
+      "mean": 115.803,
+      "stddev": 1.397,
+      "cv_pct": 1.21,
+      "min": 114.793,
+      "max": 117.397,
+      "samples": [
+        114.793,
+        117.397,
+        115.22
+      ],
+      "ttft_ms_p50": 1501.121,
+      "itl_ms_p50": 8.225,
+      "itl_ms_p99": 22.016
+    },
+    "chat-1k/256": {
+      "runs": 10,
+      "warmups": 1,
+      "unit": "tok/s",
+      "median": 129.468,
+      "mean": 129.797,
+      "stddev": 4.12,
+      "cv_pct": 3.17,
+      "min": 124.876,
+      "max": 135.48,
+      "samples": [
+        125.174,
+        125.799,
+        128.496,
+        127.377,
+        124.876,
+        130.863,
+        130.441,
+        135.48,
+        135.477,
+        133.983
+      ],
+      "ttft_ms_p50": 193.374,
+      "itl_ms_p50": 7.902,
+      "itl_ms_p99": 19.822
+    },
+    "batch-c1": {
+      "runs": 5,
+      "warmups": 0,
+      "unit": "tok/s",
+      "median": 110.278,
+      "mean": 110.278,
+      "stddev": 0.0,
+      "cv_pct": 1.73,
+      "min": 110.278,
+      "max": 110.278,
+      "samples": [
+        110.278
+      ],
+      "ttft_ms_p50": 189.613,
+      "itl_ms_p50": 8.019,
+      "itl_ms_p99": 20.153
+    },
+    "batch-c2": {
+      "runs": 10,
+      "warmups": 0,
+      "unit": "tok/s",
+      "median": 162.385,
+      "mean": 162.385,
+      "stddev": 0.0,
+      "cv_pct": 3.09,
+      "min": 162.385,
+      "max": 162.385,
+      "samples": [
+        162.385
+      ],
+      "ttft_ms_p50": 277.743,
+      "itl_ms_p50": 10.44,
+      "itl_ms_p99": 14.344
+    },
+    "batch-c4": {
+      "runs": 20,
+      "warmups": 0,
+      "unit": "tok/s",
+      "median": 218.261,
+      "mean": 218.261,
+      "stddev": 0.0,
+      "cv_pct": 4.04,
+      "min": 218.261,
+      "max": 218.261,
+      "samples": [
+        218.261
+      ],
+      "ttft_ms_p50": 324.013,
+      "itl_ms_p50": 14.962,
+      "itl_ms_p99": 114.009
+    }
+  },
+  "system": {
+    "load_to_first_token_s": 20.532,
+    "peak_vram_mib": 24318,
+    "vram_experts": 10240,
+    "total_experts": 10240,
+    "peak_host_ram_gib": 37.48
+  },
+  "correctness": {
+    "q2_tasks": {
+      "correct": 29,
+      "total": 30,
+      "pass": true
+    },
+    "dflash_identity": {
+      "prompts": 3,
+      "identical": 3,
+      "pass": true
+    },
+    "reference_prefix": {
+      "prompts": 6,
+      "matched": 2,
+      "min_prefix_tokens": 32,
+      "config": "all-vram",
+      "reference_config": "offloaded",
+      "status": "config_mismatch",
+      "pass": null
+    },
+    "overall": "pass"
+  },
+  "notes": ""
+}
