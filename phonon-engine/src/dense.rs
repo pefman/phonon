@@ -1025,9 +1025,9 @@ pub struct ChainWorkspace {
     pub decode_shared: Vec<Option<phonon_kernels::CudaGraphExec>>,
     pub decode_post_moe: Vec<Option<phonon_kernels::CudaGraphExec>>,
     pub decode_final_fast: Option<phonon_kernels::CudaGraphExec>,
-    pub verify_shared_t4: Vec<Option<phonon_kernels::CudaGraphExec>>,
-    pub verify_post_moe_t4: Vec<Option<phonon_kernels::CudaGraphExec>>,
-    pub verify_final_fast_t4: Option<phonon_kernels::CudaGraphExec>,
+    pub verify_shared: std::collections::HashMap<usize, Vec<Option<phonon_kernels::CudaGraphExec>>>,
+    pub verify_post_moe: std::collections::HashMap<usize, Vec<Option<phonon_kernels::CudaGraphExec>>>,
+    pub verify_final_fast: std::collections::HashMap<usize, phonon_kernels::CudaGraphExec>,
 }
 
 impl ChainWorkspace {
@@ -1094,9 +1094,9 @@ impl ChainWorkspace {
             decode_shared: Vec::new(),
             decode_post_moe: Vec::new(),
             decode_final_fast: None,
-            verify_shared_t4: Vec::new(),
-            verify_post_moe_t4: Vec::new(),
-            verify_final_fast_t4: None,
+            verify_shared: std::collections::HashMap::new(),
+            verify_post_moe: std::collections::HashMap::new(),
+            verify_final_fast: std::collections::HashMap::new(),
         })
     }
 

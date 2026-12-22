@@ -2130,7 +2130,7 @@ extern "C" int phonon_lm_head_int8_row_argmax_top5_dev(
     void* stream
 ) {
     if (!a_dev || !weight_blob_dev || !scratch_dev || !out_ids_dev || !out_lps_dev ||
-        m <= 0 || m > 4 || vocab_size <= 0 || k <= 0 || (k & 15) != 0) {
+        m <= 0 || m > 8 || vocab_size <= 0 || k <= 0 || (k & 15) != 0) {
         return 1;
     }
     const int8_t* codes = static_cast<const int8_t*>(weight_blob_dev);
@@ -2140,22 +2140,29 @@ extern "C" int phonon_lm_head_int8_row_argmax_top5_dev(
     LmHeadTop5Partial* partials = static_cast<LmHeadTop5Partial*>(scratch_dev);
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int nblocks = 256;
-    cudaError_t err = cudaSuccess;
-    if (m == 4) {
-        err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<4>, dim3(nblocks), dim3(256), 0, st,
-            a_dev, codes, scales, partials, vocab_size, k);
-    } else if (m == 3) {
-        err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<3>, dim3(nblocks), dim3(256), 0, st,
-            a_dev, codes, scales, partials, vocab_size, k);
-    } else if (m == 2) {
-        err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<2>, dim3(nblocks), dim3(256), 0, st,
-            a_dev, codes, scales, partials, vocab_size, k);
-    } else {
-        err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<1>, dim3(nblocks), dim3(256), 0, st,
-            a_dev, codes, scales, partials, vocab_size, k);
+    int row = 0;
+    while (row < m) {
+        const int chunk = (m - row) >= 4 ? 4 : (m - row);
+        const float* a_row = a_dev + static_cast<size_t>(row) * static_cast<size_t>(k);
+        cudaError_t err = cudaSuccess;
+        if (chunk == 4) {
+            err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<4>, dim3(nblocks), dim3(256), 0, st,
+                a_row, codes, scales, partials, vocab_size, k);
+        } else if (chunk == 3) {
+            err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<3>, dim3(nblocks), dim3(256), 0, st,
+                a_row, codes, scales, partials, vocab_size, k);
+        } else if (chunk == 2) {
+            err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<2>, dim3(nblocks), dim3(256), 0, st,
+                a_row, codes, scales, partials, vocab_size, k);
+        } else {
+            err = launch_pdl(linear_int8_row_lm_head_argmax_stage1_kernel<1>, dim3(nblocks), dim3(256), 0, st,
+                a_row, codes, scales, partials, vocab_size, k);
+        }
+        if (err != cudaSuccess) return static_cast<int>(err);
+        err = launch_pdl(linear_int8_row_lm_head_argmax_stage2_kernel, dim3(chunk), dim3(1), 0, st,
+            partials, nblocks, out_ids_dev + row * 5, out_lps_dev + row * 5);
+        if (err != cudaSuccess) return static_cast<int>(err);
+        row += chunk;
     }
-    if (err != cudaSuccess) return static_cast<int>(err);
-    err = launch_pdl(linear_int8_row_lm_head_argmax_stage2_kernel, dim3(m), dim3(1), 0, st,
-        partials, nblocks, out_ids_dev, out_lps_dev);
-    return static_cast<int>(err);
+    return 0;
 }

@@ -216,6 +216,10 @@ pub struct SoloDFlashState {
     pub ctx_ingested_during_cooldown: usize,
     /// True when the current active window is a post-cooldown re-probe (allows 1-step fast abort).
     pub is_probe: bool,
+    /// Current dynamic draft block length (0 = use runtime default; widens 4 -> 6 -> 8 on high acceptance).
+    pub cur_block: usize,
+    /// Consecutive full-acceptance steps used to widen cur_block.
+    pub wide_streak: usize,
 }
 
 impl SoloDFlashState {
@@ -232,6 +236,8 @@ impl SoloDFlashState {
             ema_al: 0.0,
             ctx_ingested_during_cooldown: 0,
             is_probe: false,
+            cur_block: 0,
+            wide_streak: 0,
         }
     }
 }

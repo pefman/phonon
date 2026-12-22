@@ -1801,14 +1801,30 @@ extern "C" int phonon_qsa_gqa_pos_dev(
     int is_bf16,
     void* stream
 ) {
-    if (T <= 0 || T > 4) return 1;
+    if (T <= 0 || T > 8) return 1;
     if (head_dim != 256 || !start_pos_dev || fixed_splits < 1) return 1;
     const int group = (nkv > 0 && (nh % nkv) == 0) ? (nh / nkv) : 0;
     if (group < 1 || group > 8) return 1;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     dim3 g1(nkv, fixed_splits, 1);
     cudaError_t err = cudaSuccess;
-    if (T == 4) {
+    if (T == 8) {
+        err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<8>, g1, dim3(group * 32), 0, s,
+            q_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+            partial_acc, partial_m, partial_l, 0, start_pos_dev, nh, nkv, fixed_splits, is_bf16);
+    } else if (T == 7) {
+        err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<7>, g1, dim3(group * 32), 0, s,
+            q_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+            partial_acc, partial_m, partial_l, 0, start_pos_dev, nh, nkv, fixed_splits, is_bf16);
+    } else if (T == 6) {
+        err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<6>, g1, dim3(group * 32), 0, s,
+            q_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+            partial_acc, partial_m, partial_l, 0, start_pos_dev, nh, nkv, fixed_splits, is_bf16);
+    } else if (T == 5) {
+        err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<5>, g1, dim3(group * 32), 0, s,
+            q_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+            partial_acc, partial_m, partial_l, 0, start_pos_dev, nh, nkv, fixed_splits, is_bf16);
+    } else if (T == 4) {
         err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<4>, g1, dim3(group * 32), 0, s,
             q_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
             partial_acc, partial_m, partial_l, 0, start_pos_dev, nh, nkv, fixed_splits, is_bf16);

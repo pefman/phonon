@@ -291,10 +291,10 @@ impl QsaGpuWorkspace {
             q_rot_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
             gate_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
             out_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
-            partial_acc_dev: alloc_bytes(4 * cfg.num_heads * max_splits * cfg.head_dim * 4)
+            partial_acc_dev: alloc_bytes(8 * cfg.num_heads * max_splits * cfg.head_dim * 4)
                 .map_err(map_err)?,
-            partial_m_dev: alloc_bytes(4 * cfg.num_heads * max_splits * 4).map_err(map_err)?,
-            partial_l_dev: alloc_bytes(4 * cfg.num_heads * max_splits * 4).map_err(map_err)?,
+            partial_m_dev: alloc_bytes(8 * cfg.num_heads * max_splits * 4).map_err(map_err)?,
+            partial_l_dev: alloc_bytes(8 * cfg.num_heads * max_splits * 4).map_err(map_err)?,
             pinned_out: alloc_pinned_bytes(q_elems * 4).map_err(map_err)?,
         })
     }
@@ -582,7 +582,7 @@ impl QsaGpuWorkspace {
         stream: &CudaStream,
     ) -> EngineResult<()> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        assert!(t >= 1 && t <= 4, "forward_chunk_pos_dev supports T in 1..=4, got {t}");
+        assert!(t >= 1 && t <= 8, "forward_chunk_pos_dev supports T in 1..=8, got {t}");
         if start_pos_host + t > kv.max_seq_len {
             return Err(EngineError::Invalid(format!(
                 "QSA KV cache overflow: pos {} + {} > max_seq_len {}",

@@ -180,7 +180,7 @@ pub struct SeqSlot {
     /// Per-slot CUDA graph execs for T=1 decode (all 40 layers: GDN + QSA).
     pub(crate) decode_gdn_pre_router: Vec<Option<phonon_kernels::CudaGraphExec>>,
     /// Per-slot CUDA graph execs for T=4 DFlash verify (all 40 layers: GDN + QSA).
-    pub(crate) verify_pre_router_t4: Vec<Option<phonon_kernels::CudaGraphExec>>,
+    pub(crate) verify_pre_router: HashMap<usize, Vec<Option<phonon_kernels::CudaGraphExec>>>,
 }
 
 /// Loaded Qwen4-35B-A3B-NVFP4 inference engine.
@@ -631,7 +631,7 @@ impl Engine {
                 ple_state_gpu,
                 pos_cursor: 0,
                 decode_gdn_pre_router: Vec::new(),
-                verify_pre_router_t4: Vec::new(),
+                verify_pre_router: HashMap::new(),
             });
         }
         if let Some(ref ws) = gdn_ws {
@@ -1369,7 +1369,7 @@ impl Engine {
         let mut cur_is_a = true;
 
         let graph_t1 = t == 1 && !is_dflash_verify && !hooks.is_enabled() && chain.cuda_graphs_enabled;
-        let graph_t4 = t == 4 && is_dflash_verify && !hooks.is_enabled() && chain.cuda_graphs_enabled;
+        let graph_t4 = matches!(t, 4 | 6 | 8) && is_dflash_verify && !hooks.is_enabled() && chain.cuda_graphs_enabled;
         let use_graphs = graph_t1 || graph_t4;
         if graph_t1 {
             if slot.decode_gdn_pre_router.len() < num_layers {
@@ -1380,13 +1380,19 @@ impl Engine {
                 chain.decode_post_moe.resize_with(num_layers, || None);
             }
         } else if graph_t4 {
-            if slot.verify_pre_router_t4.len() < num_layers {
-                slot.verify_pre_router_t4.resize_with(num_layers, || None);
+            let v = slot.verify_pre_router.entry(t).or_default();
+            if v.len() < num_layers {
+                v.resize_with(num_layers, || None);
             }
-            if chain.verify_shared_t4.len() < num_layers {
-                chain.verify_shared_t4.resize_with(num_layers, || None);
-                chain.verify_post_moe_t4.resize_with(num_layers, || None);
+            let vs = chain.verify_shared.entry(t).or_default();
+            if vs.len() < num_layers {
+                vs.resize_with(num_layers, || None);
             }
+            let vp = chain.verify_post_moe.entry(t).or_default();
+            if vp.len() < num_layers {
+                vp.resize_with(num_layers, || None);
+            }
+
         }
         if use_graphs {
             let pos_i32 = slot.pos_cursor as i32;
@@ -1629,7 +1635,7 @@ impl Engine {
             let pre_graph_hit = if graph_t1 {
                 slot.decode_gdn_pre_router[li].is_some()
             } else if graph_t4 {
-                slot.verify_pre_router_t4[li].is_some()
+                slot.verify_pre_router.get(&t).is_some_and(|v| v[li].is_some())
             } else {
                 false
             };
@@ -1647,7 +1653,7 @@ impl Engine {
                 let exec = if graph_t1 {
                     slot.decode_gdn_pre_router[li].as_ref().unwrap()
                 } else {
-                    slot.verify_pre_router_t4[li].as_ref().unwrap()
+                    slot.verify_pre_router.get(&t).unwrap()[li].as_ref().unwrap()
                 };
                 phonon_kernels::graph_launch(exec, &chain.stream).map_err(map_err)?;
                 cur_is_a = !cur_is_a;
@@ -1930,13 +1936,13 @@ impl Engine {
                     if graph_t1 {
                         slot.decode_gdn_pre_router[li] = Some(exec);
                     } else {
-                        slot.verify_pre_router_t4[li] = Some(exec);
+                        slot.verify_pre_router.get_mut(&t).unwrap()[li] = Some(exec);
                     }
                 }
             }
             // Fast event-query poll for small decode/verify chunks; blocking sync for prefill (t > 4)
             // so concurrent server/HTTP threads are not starved during multi-millisecond prefill layers.
-            if t <= 4 {
+            if t <= 8 {
                 phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
                     .map_err(map_err)?;
             } else {
@@ -1961,7 +1967,7 @@ impl Engine {
             let sh_graph_hit = if graph_t1 {
                 chain.decode_shared[li].is_some()
             } else if graph_t4 {
-                chain.verify_shared_t4[li].is_some()
+                chain.verify_shared.get(&t).is_some_and(|v| v[li].is_some())
             } else {
                 false
             };
@@ -1969,7 +1975,7 @@ impl Engine {
                 let exec = if graph_t1 {
                     chain.decode_shared[li].as_ref().unwrap()
                 } else {
-                    chain.verify_shared_t4[li].as_ref().unwrap()
+                    chain.verify_shared.get(&t).unwrap()[li].as_ref().unwrap()
                 };
                 phonon_kernels::graph_launch(exec, &chain.stream).map_err(map_err)?;
             } else {
@@ -2046,7 +2052,7 @@ impl Engine {
                     if graph_t1 {
                         chain.decode_shared[li] = Some(exec);
                     } else {
-                        chain.verify_shared_t4[li] = Some(exec);
+                        chain.verify_shared.get_mut(&t).unwrap()[li] = Some(exec);
                     }
                 }
             }
@@ -2077,7 +2083,7 @@ impl Engine {
             let pm_graph_hit = if graph_t1 {
                 chain.decode_post_moe[li].is_some()
             } else if graph_t4 {
-                chain.verify_post_moe_t4[li].is_some()
+                chain.verify_post_moe.get(&t).is_some_and(|v| v[li].is_some())
             } else {
                 false
             };
@@ -2085,7 +2091,7 @@ impl Engine {
                 let exec = if graph_t1 {
                     chain.decode_post_moe[li].as_ref().unwrap()
                 } else {
-                    chain.verify_post_moe_t4[li].as_ref().unwrap()
+                    chain.verify_post_moe.get(&t).unwrap()[li].as_ref().unwrap()
                 };
                 phonon_kernels::graph_launch(exec, &chain.stream).map_err(map_err)?;
                 cur_is_a = !cur_is_a;
@@ -2121,7 +2127,7 @@ impl Engine {
                     if graph_t1 {
                         chain.decode_post_moe[li] = Some(exec);
                     } else {
-                        chain.verify_post_moe_t4[li] = Some(exec);
+                        chain.verify_post_moe.get_mut(&t).unwrap()[li] = Some(exec);
                     }
                 }
             }
@@ -2138,9 +2144,9 @@ impl Engine {
                 .dflash
                 .as_mut()
                 .expect("DFlash runtime must be initialized for DFlashVerify");
-            if fast_greedy && graph_t4 && chain.verify_final_fast_t4.is_some() {
+            if fast_greedy && graph_t4 && chain.verify_final_fast.contains_key(&t) {
                 phonon_kernels::graph_launch(
-                    chain.verify_final_fast_t4.as_ref().unwrap(),
+                    chain.verify_final_fast.get(&t).unwrap(),
                     &chain.stream,
                 )
                 .map_err(map_err)?;
@@ -2193,7 +2199,7 @@ impl Engine {
             if fast_greedy {
                 let lm_mat = get_mat(&self.reg.lm_head)?;
                 if let DenseMat::VramInt8Row { buf, scales_off } = lm_mat
-                    && t <= 4
+                    && t <= 8
                     && (h & 15) == 0
                 {
                     phonon_kernels::lm_head_int8_row_argmax_top5_dev(
@@ -2252,7 +2258,7 @@ impl Engine {
                     let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
                         .map_err(map_err)?;
                     phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
-                    chain.verify_final_fast_t4 = Some(exec);
+                    chain.verify_final_fast.insert(t, exec);
                 }
                 phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
                     .map_err(map_err)?;
@@ -4064,11 +4070,14 @@ impl Engine {
         let slot_id = state.slot_id;
         let is_greedy = sampling.is_none();
         let block_cfg = self.dflash.as_ref().unwrap().block_size;
+        if state.cur_block == 0 {
+            state.cur_block = block_cfg;
+        }
         let seq_room = self
             .opts
             .max_seq_len
             .saturating_sub(self.slots[slot_id].pos_cursor);
-        let q_len = block_cfg.min(max_emit).min(seq_room);
+        let q_len = state.cur_block.min(max_emit).min(seq_room);
 
         if q_len <= 1 || state.cooldown_remaining > 0 {
             let t1_start = Instant::now();
@@ -4226,6 +4235,28 @@ impl Engine {
 
         let n_kept = accepted + 1;
         state.pending_ctx_len = n_kept;
+
+        // Dynamic draft block length (4 -> 6 -> 8): widen on consecutive full-acceptance
+        // streaks (structured code/JSON) when VRAM residency is high (>=85% of experts in VRAM,
+        // avoiding extra PCIe H2D traffic on VRAM-tiered GPUs), and shrink back on low acceptance.
+        let high_vram_residency =
+            self.tier_plan.n_vram_experts * 100 >= self.tier_plan.total_experts().max(1) * 85;
+        if high_vram_residency && block_cfg < DFLASH2_MAX_BLOCK && q_len == state.cur_block {
+            if accepted == k {
+                state.wide_streak += 1;
+                if state.wide_streak >= 2 && state.cur_block < DFLASH2_MAX_BLOCK {
+                    state.cur_block = (state.cur_block + 2).min(DFLASH2_MAX_BLOCK);
+                    state.wide_streak = 0;
+                }
+            } else if accepted + 2 < k {
+                state.wide_streak = 0;
+                if state.cur_block > block_cfg {
+                    state.cur_block = state.cur_block.saturating_sub(2).max(block_cfg);
+                }
+            } else {
+                state.wide_streak = 0;
+            }
+        }
 
         let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
         let n_emit = emitted.len().max(1);
