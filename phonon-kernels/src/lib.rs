@@ -353,6 +353,53 @@ mod cuda {
             is_bf16: i32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_qsa_prep_and_kv_append_pos_dev(
+            q_gate: *const f32,
+            k_raw: *const f32,
+            v_raw: *const f32,
+            q_norm_w: *const f32,
+            k_norm_w: *const f32,
+            q_out: *mut f32,
+            gate_out: *mut f32,
+            kv_k_codes: *mut u8,
+            kv_k_scales: *mut u8,
+            kv_v_codes: *mut u8,
+            kv_v_scales: *mut u8,
+            kv_k_bf16: *mut u16,
+            kv_v_bf16: *mut u16,
+            start_pos_dev: *const i32,
+            t: i32,
+            nh: i32,
+            nkv: i32,
+            head_dim: i32,
+            rotary_dim: i32,
+            rope_theta: f64,
+            eps: f32,
+            is_bf16: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_qsa_gqa_pos_dev(
+            q_in: *const f32,
+            gate_in: *const f32,
+            kv_k_codes: *const u8,
+            kv_k_scales: *const u8,
+            kv_v_codes: *const u8,
+            kv_v_scales: *const u8,
+            kv_k_bf16: *const u16,
+            kv_v_bf16: *const u16,
+            partial_acc: *mut f32,
+            partial_m: *mut f32,
+            partial_l: *mut f32,
+            out: *mut f32,
+            start_pos_dev: *const i32,
+            t: i32,
+            nh: i32,
+            nkv: i32,
+            head_dim: i32,
+            fixed_splits: i32,
+            is_bf16: i32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_gdn_conv1d_silu_dev(
             qkv_in: *const f32,
             conv_state: *mut f32,
@@ -1617,6 +1664,110 @@ mod cuda {
                 nkv as i32,
                 head_dim as i32,
                 max_splits as i32,
+                if is_bf16 { 1 } else { 0 },
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_prep_and_kv_append_pos_dev(
+        q_gate: &DeviceBuf,
+        k_raw: &DeviceBuf,
+        v_raw: &DeviceBuf,
+        q_norm_w: &DeviceBuf,
+        k_norm_w: &DeviceBuf,
+        q_out: &mut DeviceBuf,
+        gate_out: &mut DeviceBuf,
+        kv_k_codes: Option<&mut DeviceBuf>,
+        kv_k_scales: Option<&mut DeviceBuf>,
+        kv_v_codes: Option<&mut DeviceBuf>,
+        kv_v_scales: Option<&mut DeviceBuf>,
+        kv_k_bf16: Option<&mut DeviceBuf>,
+        kv_v_bf16: Option<&mut DeviceBuf>,
+        start_pos_dev: &DeviceBuf,
+        t: usize,
+        nh: usize,
+        nkv: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f64,
+        eps: f32,
+        is_bf16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_qsa_prep_and_kv_append_pos_dev(
+                q_gate.as_ptr() as *const f32,
+                k_raw.as_ptr() as *const f32,
+                v_raw.as_ptr() as *const f32,
+                q_norm_w.as_ptr() as *const f32,
+                k_norm_w.as_ptr() as *const f32,
+                q_out.as_mut_ptr() as *mut f32,
+                gate_out.as_mut_ptr() as *mut f32,
+                kv_k_codes.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut u8),
+                kv_k_scales.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut u8),
+                kv_v_codes.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut u8),
+                kv_v_scales.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut u8),
+                kv_k_bf16.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut u16),
+                kv_v_bf16.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut u16),
+                start_pos_dev.as_ptr() as *const i32,
+                t as i32,
+                nh as i32,
+                nkv as i32,
+                head_dim as i32,
+                rotary_dim as i32,
+                rope_theta,
+                eps,
+                if is_bf16 { 1 } else { 0 },
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_pos_dev(
+        q_in: &DeviceBuf,
+        gate_in: &DeviceBuf,
+        kv_k_codes: Option<&DeviceBuf>,
+        kv_k_scales: Option<&DeviceBuf>,
+        kv_v_codes: Option<&DeviceBuf>,
+        kv_v_scales: Option<&DeviceBuf>,
+        kv_k_bf16: Option<&DeviceBuf>,
+        kv_v_bf16: Option<&DeviceBuf>,
+        partial_acc: &mut DeviceBuf,
+        partial_m: &mut DeviceBuf,
+        partial_l: &mut DeviceBuf,
+        out: &mut DeviceBuf,
+        start_pos_dev: &DeviceBuf,
+        t: usize,
+        nh: usize,
+        nkv: usize,
+        head_dim: usize,
+        fixed_splits: usize,
+        is_bf16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_qsa_gqa_pos_dev(
+                q_in.as_ptr() as *const f32,
+                gate_in.as_ptr() as *const f32,
+                kv_k_codes.map_or(std::ptr::null(), |b| b.as_ptr() as *const u8),
+                kv_k_scales.map_or(std::ptr::null(), |b| b.as_ptr() as *const u8),
+                kv_v_codes.map_or(std::ptr::null(), |b| b.as_ptr() as *const u8),
+                kv_v_scales.map_or(std::ptr::null(), |b| b.as_ptr() as *const u8),
+                kv_k_bf16.map_or(std::ptr::null(), |b| b.as_ptr() as *const u16),
+                kv_v_bf16.map_or(std::ptr::null(), |b| b.as_ptr() as *const u16),
+                partial_acc.as_mut_ptr() as *mut f32,
+                partial_m.as_mut_ptr() as *mut f32,
+                partial_l.as_mut_ptr() as *mut f32,
+                out.as_mut_ptr() as *mut f32,
+                start_pos_dev.as_ptr() as *const i32,
+                t as i32,
+                nh as i32,
+                nkv as i32,
+                head_dim as i32,
+                fixed_splits as i32,
                 if is_bf16 { 1 } else { 0 },
                 stream.raw(),
             )
@@ -3153,6 +3304,30 @@ mod cuda {
     ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_prep_and_kv_append_pos_dev(
+        _q_gate: &DeviceBuf, _k_raw: &DeviceBuf, _v_raw: &DeviceBuf,
+        _q_norm_w: &DeviceBuf, _k_norm_w: &DeviceBuf,
+        _q_out: &mut DeviceBuf, _gate_out: &mut DeviceBuf,
+        _kv_k_codes: Option<&mut DeviceBuf>, _kv_k_scales: Option<&mut DeviceBuf>,
+        _kv_v_codes: Option<&mut DeviceBuf>, _kv_v_scales: Option<&mut DeviceBuf>,
+        _kv_k_bf16: Option<&mut DeviceBuf>, _kv_v_bf16: Option<&mut DeviceBuf>,
+        _start_pos_dev: &DeviceBuf, _t: usize, _nh: usize, _nkv: usize,
+        _head_dim: usize, _rotary_dim: usize, _rope_theta: f64, _eps: f32,
+        _is_bf16: bool, _stream: &CudaStream,
+    ) -> Result<(), CudaError> { Err(CudaError::Unavailable) }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_pos_dev(
+        _q_in: &DeviceBuf, _gate_in: &DeviceBuf,
+        _kv_k_codes: Option<&DeviceBuf>, _kv_k_scales: Option<&DeviceBuf>,
+        _kv_v_codes: Option<&DeviceBuf>, _kv_v_scales: Option<&DeviceBuf>,
+        _kv_k_bf16: Option<&DeviceBuf>, _kv_v_bf16: Option<&DeviceBuf>,
+        _partial_acc: &mut DeviceBuf, _partial_m: &mut DeviceBuf, _partial_l: &mut DeviceBuf,
+        _out: &mut DeviceBuf, _start_pos_dev: &DeviceBuf, _t: usize, _nh: usize, _nkv: usize,
+        _head_dim: usize, _fixed_splits: usize, _is_bf16: bool, _stream: &CudaStream,
+    ) -> Result<(), CudaError> { Err(CudaError::Unavailable) }
     pub fn gdn_conv1d_silu_dev(
         _q: &DeviceBuf,
         _cs: &mut DeviceBuf,
@@ -3795,7 +3970,7 @@ pub use cuda::{
     nvfp4_mma_tile_test_host, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,
     nvfp4_silu_mul_quant_dev, nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr,
     ple_dilated_conv_dev, ple_dilated_conv_row_dev, ple_dilated_conv_step_dev, ple_gate_dev,
-    qsa_gqa_dev, qsa_gqa_row_dev, qsa_prep_and_kv_append_dev, qsa_prep_and_kv_append_row_dev,
+    qsa_gqa_dev, qsa_gqa_pos_dev, qsa_gqa_row_dev, qsa_prep_and_kv_append_dev, qsa_prep_and_kv_append_pos_dev, qsa_prep_and_kv_append_row_dev,
     router_topk_softmax_dev, shared_add_hc_combine_bf16_dev, shared_add_hc_combine_fp8_row_dev,
     shared_expert_add_dev, shared_expert_gate_up_silu_sgate_dev,
     shared_expert_gate_up_silu_sgate_int8_row_dev, silu_mul_dev, silu_mul_host,

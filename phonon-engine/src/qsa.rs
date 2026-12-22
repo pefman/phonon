@@ -235,7 +235,7 @@ pub fn qsa_core_forward(
 
 use phonon_kernels::{
     CudaStream, DeviceBuf, PinnedBuf, alloc_bytes, alloc_pinned_bytes, copy_d2h_async,
-    copy_h2d_async, create_stream, qsa_gqa_dev, qsa_prep_and_kv_append_dev, stream_sync,
+    copy_h2d_async, create_stream, qsa_gqa_dev, qsa_gqa_pos_dev, qsa_prep_and_kv_append_dev, qsa_prep_and_kv_append_pos_dev, stream_sync,
     upload_f32,
 };
 
@@ -291,10 +291,10 @@ impl QsaGpuWorkspace {
             q_rot_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
             gate_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
             out_dev: alloc_bytes(q_elems * 4).map_err(map_err)?,
-            partial_acc_dev: alloc_bytes(cfg.num_heads * max_splits * cfg.head_dim * 4)
+            partial_acc_dev: alloc_bytes(4 * cfg.num_heads * max_splits * cfg.head_dim * 4)
                 .map_err(map_err)?,
-            partial_m_dev: alloc_bytes(cfg.num_heads * max_splits * 4).map_err(map_err)?,
-            partial_l_dev: alloc_bytes(cfg.num_heads * max_splits * 4).map_err(map_err)?,
+            partial_m_dev: alloc_bytes(4 * cfg.num_heads * max_splits * 4).map_err(map_err)?,
+            partial_l_dev: alloc_bytes(4 * cfg.num_heads * max_splits * 4).map_err(map_err)?,
             pinned_out: alloc_pinned_bytes(q_elems * 4).map_err(map_err)?,
         })
     }
@@ -554,6 +554,87 @@ impl QsaGpuWorkspace {
             &mut self.partial_l_dev,
             out_dev,
             start_pos,
+            t,
+            cfg.num_heads,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            self.max_splits,
+            is_bf16,
+            stream,
+        )
+        .map_err(map_err)
+    }
+
+    /// Graph-safe QSA forward for T in 1..=4 reading start_pos from a 4-byte device scalar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_chunk_pos_dev(
+        &mut self,
+        cfg: &QsaConfig,
+        kv: &mut KvCacheGpu,
+        w: &QsaWeightsGpu,
+        q_gate_dev: &DeviceBuf,
+        k_raw_dev: &DeviceBuf,
+        v_raw_dev: &DeviceBuf,
+        out_dev: &mut DeviceBuf,
+        start_pos_dev: &DeviceBuf,
+        start_pos_host: usize,
+        t: usize,
+        stream: &CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        assert!(t >= 1 && t <= 4, "forward_chunk_pos_dev supports T in 1..=4, got {t}");
+        if start_pos_host + t > kv.max_seq_len {
+            return Err(EngineError::Invalid(format!(
+                "QSA KV cache overflow: pos {} + {} > max_seq_len {}",
+                start_pos_host, t, kv.max_seq_len
+            )));
+        }
+        let rotary_dim = ((cfg.head_dim as f32) * cfg.partial_rotary_factor).round() as usize;
+        let is_bf16 = kv.mode == KvMode::Bf16;
+
+        qsa_prep_and_kv_append_pos_dev(
+            q_gate_dev,
+            k_raw_dev,
+            v_raw_dev,
+            &w.q_norm_w,
+            &w.k_norm_w,
+            &mut self.q_rot_dev,
+            &mut self.gate_dev,
+            kv.k_codes.as_mut(),
+            kv.k_scales.as_mut(),
+            kv.v_codes.as_mut(),
+            kv.v_scales.as_mut(),
+            kv.k_bf16.as_mut(),
+            kv.v_bf16.as_mut(),
+            start_pos_dev,
+            t,
+            cfg.num_heads,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            rotary_dim,
+            cfg.rope_theta,
+            cfg.rms_norm_eps,
+            is_bf16,
+            stream,
+        )
+        .map_err(map_err)?;
+
+        kv.seq_len = start_pos_host + t;
+
+        qsa_gqa_pos_dev(
+            &self.q_rot_dev,
+            &self.gate_dev,
+            kv.k_codes.as_ref(),
+            kv.k_scales.as_ref(),
+            kv.v_codes.as_ref(),
+            kv.v_scales.as_ref(),
+            kv.k_bf16.as_ref(),
+            kv.v_bf16.as_ref(),
+            &mut self.partial_acc_dev,
+            &mut self.partial_m_dev,
+            &mut self.partial_l_dev,
+            out_dev,
+            start_pos_dev,
             t,
             cfg.num_heads,
             cfg.num_kv_heads,

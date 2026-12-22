@@ -1,5 +1,6 @@
 // Hand-written CUDA kernels for Qwen4 Sparse Attention (QSA) + NVFP4/BF16 VRAM KV cache.
 #include <cuda_runtime.h>
+#include "pdl.cuh"
 #include <cuda_bf16.h>
 #include <math.h>
 #include <stdint.h>
@@ -150,7 +151,8 @@ __global__ void qsa_prep_and_kv_append_kernel(
     uint8_t* __restrict__ kv_v_scales,  // [max_seq, nkv, 16]
     uint16_t* __restrict__ kv_k_bf16,   // [max_seq, nkv, 256] (if is_bf16)
     uint16_t* __restrict__ kv_v_bf16,   // [max_seq, nkv, 256]
-    int start_pos,
+    int start_pos_imm,
+    const int* __restrict__ start_pos_dev,
     int T,
     int nh,
     int nkv,
@@ -168,6 +170,7 @@ __global__ void qsa_prep_and_kv_append_kernel(
     __shared__ float sh_v[256];
     __shared__ float sh_red[8];
 
+    const int start_pos = start_pos_dev ? *start_pos_dev : start_pos_imm;
     int pos = start_pos + tok;
     int half = rotary_dim >> 1;
 
@@ -901,6 +904,220 @@ __global__ void qsa_gqa_split_stage2_kernel(
     out[(size_t)h * 256 + d] = (acc_global / l_global) * sigmoid_f(g_d);
 }
 
+// Shared-KV Multi-Query Split-KV Stage 1 (T_Q = 1..4) with optional device-scalar start_pos.
+// Loads each BK=16 KV tile into shared memory ONCE and scores all T_Q queries against it.
+template <int T_Q>
+__global__ void qsa_gqa_split_stage1_multi_q_warp_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ kv_k_codes,
+    const uint8_t* __restrict__ kv_k_scales,
+    const uint8_t* __restrict__ kv_v_codes,
+    const uint8_t* __restrict__ kv_v_scales,
+    const uint16_t* __restrict__ kv_k_bf16,
+    const uint16_t* __restrict__ kv_v_bf16,
+    float* __restrict__ partial_acc,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    int start_pos_imm,
+    const int* __restrict__ start_pos_dev,
+    int nh,
+    int nkv,
+    int num_splits,
+    int is_bf16
+) {
+    const int kvh = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int group = nh / nkv;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (kvh >= nkv || sp >= num_splits || warp >= group) return;
+
+    pdl_wait();
+    const int start_pos = start_pos_dev ? *start_pos_dev : start_pos_imm;
+    const int max_causal_len = start_pos + T_Q;
+    const int h = kvh * group + warp;
+    int chunk = 64;
+    if (max_causal_len > 64 * num_splits) {
+        chunk = (max_causal_len <= 256 * num_splits) ? 256
+              : (((max_causal_len + num_splits - 1) / num_splits + 15) & ~15);
+    }
+    const int p_start = sp * chunk;
+    const int p_end = min(max_causal_len, p_start + chunk);
+
+    if (p_start >= p_end) {
+        #pragma unroll
+        for (int tok = 0; tok < T_Q; ++tok) {
+            const int th = tok * nh + h;
+            const size_t dst_base = ((size_t)th * num_splits + sp) * 256 + lane * 8;
+            if (lane == 0) {
+                partial_m[th * num_splits + sp] = -INFINITY;
+                partial_l[th * num_splits + sp] = 0.0f;
+            }
+            *reinterpret_cast<float4*>(partial_acc + dst_base) = make_float4(0.f, 0.f, 0.f, 0.f);
+            *reinterpret_cast<float4*>(partial_acc + dst_base + 4) = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        pdl_trigger();
+        return;
+    }
+
+    const float scale = 1.0f / 16.0f;
+    float q[T_Q][8];
+    float m[T_Q];
+    float l[T_Q];
+    float acc[T_Q][8];
+
+    #pragma unroll
+    for (int tok = 0; tok < T_Q; ++tok) {
+        const size_t q_base = ((size_t)tok * nh + h) * 256 + lane * 8;
+        const float4 q0 = *reinterpret_cast<const float4*>(q_in + q_base);
+        const float4 q1 = *reinterpret_cast<const float4*>(q_in + q_base + 4);
+        q[tok][0] = q0.x * scale; q[tok][1] = q0.y * scale;
+        q[tok][2] = q0.z * scale; q[tok][3] = q0.w * scale;
+        q[tok][4] = q1.x * scale; q[tok][5] = q1.y * scale;
+        q[tok][6] = q1.z * scale; q[tok][7] = q1.w * scale;
+        m[tok] = -INFINITY;
+        l[tok] = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) acc[tok][r] = 0.0f;
+    }
+
+    constexpr int BK = 16;
+    __shared__ uint4 sh_k[BK][32]; // 8 KiB
+    __shared__ uint4 sh_v[BK][32]; // 8 KiB
+
+    const int nthreads = group * 32;
+    for (int p0 = p_start; p0 < p_end; p0 += BK) {
+        const int plen = min(BK, p_end - p0);
+        for (int idx = threadIdx.x; idx < plen * 16; idx += nthreads) {
+            const int j = idx >> 4;
+            const int g = idx & 15;
+            const size_t slot = (size_t)(p0 + j) * nkv + kvh;
+            if (!is_bf16) {
+                const uint2 kc = reinterpret_cast<const uint2*>(kv_k_codes + slot * 128)[g];
+                const uint8_t ks = kv_k_scales[slot * 16 + g];
+                dequant_nvfp4_group16_to_bf16x8(kc, ks, sh_k[j][g * 2], sh_k[j][g * 2 + 1]);
+
+                const uint2 vc = reinterpret_cast<const uint2*>(kv_v_codes + slot * 128)[g];
+                const uint8_t vs = kv_v_scales[slot * 16 + g];
+                dequant_nvfp4_group16_to_bf16x8(vc, vs, sh_v[j][g * 2], sh_v[j][g * 2 + 1]);
+            } else {
+                const uint4* kb = reinterpret_cast<const uint4*>(kv_k_bf16 + slot * 256);
+                sh_k[j][g * 2] = kb[g * 2];
+                sh_k[j][g * 2 + 1] = kb[g * 2 + 1];
+
+                const uint4* vb = reinterpret_cast<const uint4*>(kv_v_bf16 + slot * 256);
+                sh_v[j][g * 2] = vb[g * 2];
+                sh_v[j][g * 2 + 1] = vb[g * 2 + 1];
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int tok = 0; tok < T_Q; ++tok) {
+            const int tok_causal_len = start_pos + tok + 1;
+            const int tok_plen = min(plen, tok_causal_len - p0);
+            if (tok_plen <= 0) continue;
+
+            float sc[BK];
+            float m_tile = -INFINITY;
+            for (int j = 0; j < tok_plen; ++j) {
+                const uint4 kv4 = sh_k[j][lane];
+                const float2 kf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv4.x));
+                const float2 kf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv4.y));
+                const float2 kf2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv4.z));
+                const float2 kf3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv4.w));
+
+                float dot = fmaf(q[tok][0], kf0.x, fmaf(q[tok][1], kf0.y,
+                            fmaf(q[tok][2], kf1.x, fmaf(q[tok][3], kf1.y,
+                            fmaf(q[tok][4], kf2.x, fmaf(q[tok][5], kf2.y,
+                            fmaf(q[tok][6], kf3.x, q[tok][7] * kf3.y)))))));
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+                }
+                sc[j] = dot;
+                m_tile = fmaxf(m_tile, dot);
+            }
+
+            const float m_new = fmaxf(m[tok], m_tile);
+            const float alpha = (m[tok] == -INFINITY) ? 0.0f : expf(m[tok] - m_new);
+            l[tok] *= alpha;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) acc[tok][r] *= alpha;
+            m[tok] = m_new;
+
+            for (int j = 0; j < tok_plen; ++j) {
+                const float beta = expf(sc[j] - m_new);
+                l[tok] += beta;
+                const uint4 vv4 = sh_v[j][lane];
+                const float2 vf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv4.x));
+                const float2 vf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv4.y));
+                const float2 vf2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv4.z));
+                const float2 vf3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv4.w));
+
+                acc[tok][0] = fmaf(beta, vf0.x, acc[tok][0]);
+                acc[tok][1] = fmaf(beta, vf0.y, acc[tok][1]);
+                acc[tok][2] = fmaf(beta, vf1.x, acc[tok][2]);
+                acc[tok][3] = fmaf(beta, vf1.y, acc[tok][3]);
+                acc[tok][4] = fmaf(beta, vf2.x, acc[tok][4]);
+                acc[tok][5] = fmaf(beta, vf2.y, acc[tok][5]);
+                acc[tok][6] = fmaf(beta, vf3.x, acc[tok][6]);
+                acc[tok][7] = fmaf(beta, vf3.y, acc[tok][7]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int tok = 0; tok < T_Q; ++tok) {
+        const int th = tok * nh + h;
+        const size_t dst_base = ((size_t)th * num_splits + sp) * 256 + lane * 8;
+        if (lane == 0) {
+            partial_m[th * num_splits + sp] = m[tok];
+            partial_l[th * num_splits + sp] = l[tok];
+        }
+        *reinterpret_cast<float4*>(partial_acc + dst_base) = make_float4(acc[tok][0], acc[tok][1], acc[tok][2], acc[tok][3]);
+        *reinterpret_cast<float4*>(partial_acc + dst_base + 4) = make_float4(acc[tok][4], acc[tok][5], acc[tok][6], acc[tok][7]);
+    }
+    pdl_trigger();
+}
+
+__global__ void qsa_gqa_split_stage2_multi_q_kernel(
+    const float* __restrict__ partial_acc,
+    const float* __restrict__ partial_m,
+    const float* __restrict__ partial_l,
+    const float* __restrict__ gate_in,
+    float* __restrict__ out,
+    int nh,
+    int num_splits
+) {
+    const int h = blockIdx.x;
+    const int tok = blockIdx.y;
+    const int d = threadIdx.x;
+    if (h >= nh || d >= 256) return;
+
+    pdl_wait();
+    const int th = tok * nh + h;
+    float m_global = -INFINITY;
+    for (int sp = 0; sp < num_splits; ++sp) {
+        m_global = fmaxf(m_global, partial_m[th * num_splits + sp]);
+    }
+
+    float l_global = 0.0f;
+    float acc_global = 0.0f;
+    for (int sp = 0; sp < num_splits; ++sp) {
+        float l_sp = partial_l[th * num_splits + sp];
+        if (l_sp == 0.0f) continue;
+        float w = expf(partial_m[th * num_splits + sp] - m_global);
+        l_global += l_sp * w;
+        acc_global += partial_acc[((size_t)th * num_splits + sp) * 256 + d] * w;
+    }
+
+    float g_d = gate_in[(size_t)th * 256 + d];
+    out[(size_t)th * 256 + d] = (acc_global / l_global) * sigmoid_f(g_d);
+    pdl_trigger();
+}
+
 // Tiled Flash-GQA Tensor-Core Prefill Kernel (BQ=64 query rows, BK=32 KV tokens, D=256).
 // 8 warps (256 threads) arranged 4x2: 4 warps along Q (16 rows/warp) x 2 warps along D (128 cols/warp).
 // Uses 2-term BF16 hi+lo MMA (mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32) for ~16-bit accuracy
@@ -1366,7 +1583,43 @@ extern "C" int phonon_qsa_prep_and_kv_append_dev(
     qsa_prep_and_kv_append_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         q_gate, k_raw, v_raw, q_norm_w, k_norm_w, q_out, gate_out,
         kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
-        start_pos, T, nh, nkv, rotary_dim, rope_theta, eps, is_bf16
+        start_pos, nullptr, T, nh, nkv, rotary_dim, rope_theta, eps, is_bf16
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_qsa_prep_and_kv_append_pos_dev(
+    const float* q_gate,
+    const float* k_raw,
+    const float* v_raw,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_out,
+    float* gate_out,
+    uint8_t* kv_k_codes,
+    uint8_t* kv_k_scales,
+    uint8_t* kv_v_codes,
+    uint8_t* kv_v_scales,
+    uint16_t* kv_k_bf16,
+    uint16_t* kv_v_bf16,
+    const int* start_pos_dev,
+    int T,
+    int nh,
+    int nkv,
+    int head_dim,
+    int rotary_dim,
+    double rope_theta,
+    float eps,
+    int is_bf16,
+    void* stream
+) {
+    if (T <= 0) return 0;
+    if (head_dim != 256 || !start_pos_dev) return 1;
+    dim3 grid(nh + nkv, T, 1);
+    qsa_prep_and_kv_append_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        q_gate, k_raw, v_raw, q_norm_w, k_norm_w, q_out, gate_out,
+        kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+        0, start_pos_dev, T, nh, nkv, rotary_dim, rope_theta, eps, is_bf16
     );
     return static_cast<int>(cudaGetLastError());
 }
@@ -1399,6 +1652,53 @@ extern "C" int phonon_qsa_gqa_dev(
     const int group = (nkv > 0 && (nh % nkv) == 0) ? (nh / nkv) : 0;
     const bool use_warp_gqa = (group >= 1 && group <= 8);
     const bool use_flash_gqa = (group == 1 || group == 2 || group == 4 || group == 8);
+
+    if (use_warp_gqa && (T <= 4 || (T <= 8 && start_pos > 0)) && max_splits >= 1) {
+        const size_t tok_stride = static_cast<size_t>(nh) * 256;
+        int tok = 0;
+        while (tok < T) {
+            const int rem = T - tok;
+            const int step = (rem >= 4) ? 4 : rem;
+            const float* q_blk = q_in + static_cast<size_t>(tok) * tok_stride;
+            const float* g_blk = gate_in + static_cast<size_t>(tok) * tok_stride;
+            float* o_blk = out + static_cast<size_t>(tok) * tok_stride;
+            const int blk_pos = start_pos + tok;
+            const int max_causal_len = blk_pos + step;
+            int chunk = 64;
+            if (max_causal_len > 64 * max_splits) {
+                chunk = (max_causal_len <= 256 * max_splits) ? 256
+                      : (((max_causal_len + max_splits - 1) / max_splits + 15) & ~15);
+            }
+            int splits = (max_causal_len + chunk - 1) / chunk;
+            if (splits < 1) splits = 1;
+            if (splits > max_splits) splits = max_splits;
+            dim3 g1(nkv, splits, 1);
+            cudaError_t err = cudaSuccess;
+            if (step == 4) {
+                err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<4>, g1, dim3(group * 32), 0, s,
+                    q_blk, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+                    partial_acc, partial_m, partial_l, blk_pos, nullptr, nh, nkv, splits, is_bf16);
+            } else if (step == 3) {
+                err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<3>, g1, dim3(group * 32), 0, s,
+                    q_blk, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+                    partial_acc, partial_m, partial_l, blk_pos, nullptr, nh, nkv, splits, is_bf16);
+            } else if (step == 2) {
+                err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<2>, g1, dim3(group * 32), 0, s,
+                    q_blk, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+                    partial_acc, partial_m, partial_l, blk_pos, nullptr, nh, nkv, splits, is_bf16);
+            } else {
+                err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<1>, g1, dim3(group * 32), 0, s,
+                    q_blk, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+                    partial_acc, partial_m, partial_l, blk_pos, nullptr, nh, nkv, splits, is_bf16);
+            }
+            if (err != cudaSuccess) return static_cast<int>(err);
+            err = launch_pdl(qsa_gqa_split_stage2_multi_q_kernel, dim3(nh, step, 1), dim3(256), 0, s,
+                partial_acc, partial_m, partial_l, g_blk, o_blk, nh, splits);
+            if (err != cudaSuccess) return static_cast<int>(err);
+            tok += step;
+        }
+        return 0;
+    }
 
     if (T <= 4 || (T <= 8 && start_pos > 0)) {
         const size_t tok_stride = static_cast<size_t>(nh) * 256;
@@ -1472,4 +1772,57 @@ extern "C" int phonon_qsa_gqa_dev(
         );
     }
     return static_cast<int>(cudaGetLastError());
+}
+
+
+extern "C" int phonon_qsa_gqa_pos_dev(
+    const float* q_in,
+    const float* gate_in,
+    const uint8_t* kv_k_codes,
+    const uint8_t* kv_k_scales,
+    const uint8_t* kv_v_codes,
+    const uint8_t* kv_v_scales,
+    const uint16_t* kv_k_bf16,
+    const uint16_t* kv_v_bf16,
+    float* partial_acc,
+    float* partial_m,
+    float* partial_l,
+    float* out,
+    const int* start_pos_dev,
+    int T,
+    int nh,
+    int nkv,
+    int head_dim,
+    int fixed_splits,
+    int is_bf16,
+    void* stream
+) {
+    if (T <= 0 || T > 4) return 1;
+    if (head_dim != 256 || !start_pos_dev || fixed_splits < 1) return 1;
+    const int group = (nkv > 0 && (nh % nkv) == 0) ? (nh / nkv) : 0;
+    if (group < 1 || group > 8) return 1;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    dim3 g1(nkv, fixed_splits, 1);
+    cudaError_t err = cudaSuccess;
+    if (T == 4) {
+        err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<4>, g1, dim3(group * 32), 0, s,
+            q_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+            partial_acc, partial_m, partial_l, 0, start_pos_dev, nh, nkv, fixed_splits, is_bf16);
+    } else if (T == 3) {
+        err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<3>, g1, dim3(group * 32), 0, s,
+            q_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+            partial_acc, partial_m, partial_l, 0, start_pos_dev, nh, nkv, fixed_splits, is_bf16);
+    } else if (T == 2) {
+        err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<2>, g1, dim3(group * 32), 0, s,
+            q_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+            partial_acc, partial_m, partial_l, 0, start_pos_dev, nh, nkv, fixed_splits, is_bf16);
+    } else {
+        err = launch_pdl(qsa_gqa_split_stage1_multi_q_warp_kernel<1>, g1, dim3(group * 32), 0, s,
+            q_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+            partial_acc, partial_m, partial_l, 0, start_pos_dev, nh, nkv, fixed_splits, is_bf16);
+    }
+    if (err != cudaSuccess) return static_cast<int>(err);
+    err = launch_pdl(qsa_gqa_split_stage2_multi_q_kernel, dim3(nh, T, 1), dim3(256), 0, s,
+        partial_acc, partial_m, partial_l, gate_in, out, nh, fixed_splits);
+    return static_cast<int>(err);
 }
