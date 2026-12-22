@@ -118,8 +118,10 @@ impl OutputParser {
                 }
                 State::Normal => {
                     if self.trim_leading_after_think {
-                        let trimmed_len =
-                            self.buf.find(|c: char| c != '\n').unwrap_or(self.buf.len());
+                        let trimmed_len = self
+                            .buf
+                            .find(|c: char| c != '\n' && c != '\r')
+                            .unwrap_or(self.buf.len());
                         if trimmed_len > 0 {
                             self.buf.drain(..trimmed_len);
                         }
@@ -429,6 +431,15 @@ mod tests {
                 }
             }
         })]
+    }
+
+    #[test]
+    fn trims_crlf_after_think() {
+        let mut p = OutputParser::new("req-crlf", true, vec![]);
+        let a = p.feed("Reasoning.</think>\r\n\r\nAnswer.");
+        let b = p.finish();
+        assert_eq!(a.reasoning + &b.reasoning, "Reasoning.");
+        assert_eq!(a.content + &b.content, "Answer.");
     }
 
     #[test]
