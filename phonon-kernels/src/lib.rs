@@ -734,6 +734,28 @@ mod cuda {
             k: i32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_linear_int8_row_fused4_dev_async(
+            a_dev: *const f32,
+            w0_blob_dev: *const c_void,
+            w0_scales_off: usize,
+            c0_dev: *mut f32,
+            n0: i32,
+            w1_blob_dev: *const c_void,
+            w1_scales_off: usize,
+            c1_dev: *mut f32,
+            n1: i32,
+            w2_blob_dev: *const c_void,
+            w2_scales_off: usize,
+            c2_dev: *mut f32,
+            n2: i32,
+            w3_blob_dev: *const c_void,
+            w3_scales_off: usize,
+            c3_dev: *mut f32,
+            n3: i32,
+            m: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_linear_fp8_row_dev_async(
             a_dev: *const f32,
             weight_blob_dev: *const c_void,
@@ -2576,6 +2598,35 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn linear_int8_row_fused4_dev_async(
+        a_dev: &DeviceBuf,
+        w0: (&DeviceBuf, usize, &mut DeviceBuf, usize),
+        w1: (&DeviceBuf, usize, &mut DeviceBuf, usize),
+        w2: (&DeviceBuf, usize, &mut DeviceBuf, usize),
+        w3: Option<(&DeviceBuf, usize, &mut DeviceBuf, usize)>,
+        m: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let (w3_ptr, w3_off, c3_ptr, n3) = match w3 {
+            Some((b, off, c, n)) => (b.as_ptr(), off, c.as_mut_ptr() as *mut f32, n as i32),
+            None => (std::ptr::null(), 0, std::ptr::null_mut(), 0),
+        };
+        check(unsafe {
+            phonon_linear_int8_row_fused4_dev_async(
+                a_dev.as_ptr() as *const f32,
+                w0.0.as_ptr(), w0.1, w0.2.as_mut_ptr() as *mut f32, w0.3 as i32,
+                w1.0.as_ptr(), w1.1, w1.2.as_mut_ptr() as *mut f32, w1.3 as i32,
+                w2.0.as_ptr(), w2.1, w2.2.as_mut_ptr() as *mut f32, w2.3 as i32,
+                w3_ptr, w3_off, c3_ptr, n3,
+                m as i32,
+                k as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn linear_fp8_row_dev_async(
         a_dev: &DeviceBuf,
         weight_blob_dev: &DeviceBuf,
@@ -3183,6 +3234,20 @@ mod cuda {
     ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_int8_row_fused4_dev_async(
+        _a_dev: &DeviceBuf,
+        _w0: (&DeviceBuf, usize, &mut DeviceBuf, usize),
+        _w1: (&DeviceBuf, usize, &mut DeviceBuf, usize),
+        _w2: (&DeviceBuf, usize, &mut DeviceBuf, usize),
+        _w3: Option<(&DeviceBuf, usize, &mut DeviceBuf, usize)>,
+        _m: usize,
+        _k: usize,
+        _stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError::Unavailable)
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn linear_fp8_row_dev_async(
         _a: &DeviceBuf,
@@ -3722,7 +3787,8 @@ pub use cuda::{
     graph_launch, hc_add_broadcast_dev, hc_combine_bf16_dev, hc_combine_fp8_row_dev,
     hc_mix_bf16_dev, hc_mix_bf16_offset_dev, hc_mix_fp8_row_dev, hc_mix_fp8_row_offset_dev,
     hello_inplace, linear_bf16_w_dev, linear_bf16_w_dev_async, linear_fp8_row_dev_async,
-    linear_int8_row_dev_async, mem_get_info, memset_zero_async, moe_weighted_reduce_dev,
+    linear_int8_row_dev_async,
+    linear_int8_row_fused4_dev_async, mem_get_info, memset_zero_async, moe_weighted_reduce_dev,
     moe_weighted_reduce_meta_ptr, nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_meta_ptr,
     nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr,

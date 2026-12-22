@@ -1670,35 +1670,13 @@ impl Engine {
                 match layer.kind {
                     LayerKind::Gdn => {
                         let g = layer.gdn.as_ref().unwrap();
-                        get_mat(&g.in_proj_qkv)?.linear_dev_async(
+                        crate::dense::linear_fused4_dev_async(
                             &chain.block_in_dev,
-                            &mut chain.attn_qkv_dev,
+                            (get_mat(&g.in_proj_qkv)?, &mut chain.attn_qkv_dev, 8192),
+                            (get_mat(&g.in_proj_a)?, &mut chain.attn_a_dev, 32),
+                            (get_mat(&g.in_proj_b)?, &mut chain.attn_b_dev, 32),
+                            (get_mat(&g.in_proj_z)?, &mut chain.attn_z_dev, 4096),
                             t,
-                            8192,
-                            h,
-                            &chain.stream,
-                        )?;
-                        get_mat(&g.in_proj_a)?.linear_dev_async(
-                            &chain.block_in_dev,
-                            &mut chain.attn_a_dev,
-                            t,
-                            32,
-                            h,
-                            &chain.stream,
-                        )?;
-                        get_mat(&g.in_proj_b)?.linear_dev_async(
-                            &chain.block_in_dev,
-                            &mut chain.attn_b_dev,
-                            t,
-                            32,
-                            h,
-                            &chain.stream,
-                        )?;
-                        get_mat(&g.in_proj_z)?.linear_dev_async(
-                            &chain.block_in_dev,
-                            &mut chain.attn_z_dev,
-                            t,
-                            4096,
                             h,
                             &chain.stream,
                         )?;
@@ -1772,27 +1750,12 @@ impl Engine {
                     }
                     LayerKind::Qsa => {
                         let q = layer.qsa.as_ref().unwrap();
-                        get_mat(&q.q_proj)?.linear_dev_async(
+                        crate::dense::linear_fused3_dev_async(
                             &chain.block_in_dev,
-                            &mut chain.attn_qkv_dev,
+                            (get_mat(&q.q_proj)?, &mut chain.attn_qkv_dev, 8192),
+                            (get_mat(&q.k_proj)?, &mut chain.attn_a_dev, 512),
+                            (get_mat(&q.v_proj)?, &mut chain.attn_b_dev, 512),
                             t,
-                            8192,
-                            h,
-                            &chain.stream,
-                        )?;
-                        get_mat(&q.k_proj)?.linear_dev_async(
-                            &chain.block_in_dev,
-                            &mut chain.attn_a_dev,
-                            t,
-                            512,
-                            h,
-                            &chain.stream,
-                        )?;
-                        get_mat(&q.v_proj)?.linear_dev_async(
-                            &chain.block_in_dev,
-                            &mut chain.attn_b_dev,
-                            t,
-                            512,
                             h,
                             &chain.stream,
                         )?;
@@ -3257,35 +3220,13 @@ impl Engine {
             match layer.kind {
                 LayerKind::Gdn => {
                     let g = layer.gdn.as_ref().unwrap();
-                    get_mat(&g.in_proj_qkv)?.linear_dev_async(
+                    crate::dense::linear_fused4_dev_async(
                         &chain.block_in_dev,
-                        &mut chain.attn_qkv_dev,
+                        (get_mat(&g.in_proj_qkv)?, &mut chain.attn_qkv_dev, 8192),
+                        (get_mat(&g.in_proj_a)?, &mut chain.attn_a_dev, 32),
+                        (get_mat(&g.in_proj_b)?, &mut chain.attn_b_dev, 32),
+                        (get_mat(&g.in_proj_z)?, &mut chain.attn_z_dev, 4096),
                         t,
-                        8192,
-                        h,
-                        &chain.stream,
-                    )?;
-                    get_mat(&g.in_proj_a)?.linear_dev_async(
-                        &chain.block_in_dev,
-                        &mut chain.attn_a_dev,
-                        t,
-                        32,
-                        h,
-                        &chain.stream,
-                    )?;
-                    get_mat(&g.in_proj_b)?.linear_dev_async(
-                        &chain.block_in_dev,
-                        &mut chain.attn_b_dev,
-                        t,
-                        32,
-                        h,
-                        &chain.stream,
-                    )?;
-                    get_mat(&g.in_proj_z)?.linear_dev_async(
-                        &chain.block_in_dev,
-                        &mut chain.attn_z_dev,
-                        t,
-                        4096,
                         h,
                         &chain.stream,
                     )?;
@@ -3314,27 +3255,12 @@ impl Engine {
                 }
                 LayerKind::Qsa => {
                     let q = layer.qsa.as_ref().unwrap();
-                    get_mat(&q.q_proj)?.linear_dev_async(
+                    crate::dense::linear_fused3_dev_async(
                         &chain.block_in_dev,
-                        &mut chain.attn_qkv_dev,
+                        (get_mat(&q.q_proj)?, &mut chain.attn_qkv_dev, 8192),
+                        (get_mat(&q.k_proj)?, &mut chain.attn_a_dev, 512),
+                        (get_mat(&q.v_proj)?, &mut chain.attn_b_dev, 512),
                         t,
-                        8192,
-                        h,
-                        &chain.stream,
-                    )?;
-                    get_mat(&q.k_proj)?.linear_dev_async(
-                        &chain.block_in_dev,
-                        &mut chain.attn_a_dev,
-                        t,
-                        512,
-                        h,
-                        &chain.stream,
-                    )?;
-                    get_mat(&q.v_proj)?.linear_dev_async(
-                        &chain.block_in_dev,
-                        &mut chain.attn_b_dev,
-                        t,
-                        512,
                         h,
                         &chain.stream,
                     )?;

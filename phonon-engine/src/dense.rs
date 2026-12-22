@@ -1176,6 +1176,87 @@ impl DenseMat {
     }
 }
 
+/// Dispatch 4 projections sharing the same input a_dev in one fused INT8_ROW decode launch
+/// when m <= 16 and all 4 matrices are VramInt8Row, falling back to 4 separate launches otherwise.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_fused4_dev_async(
+    a_dev: &phonon_kernels::DeviceBuf,
+    p0: (&DenseMat, &mut phonon_kernels::DeviceBuf, usize),
+    p1: (&DenseMat, &mut phonon_kernels::DeviceBuf, usize),
+    p2: (&DenseMat, &mut phonon_kernels::DeviceBuf, usize),
+    p3: (&DenseMat, &mut phonon_kernels::DeviceBuf, usize),
+    m: usize,
+    k: usize,
+    stream: &phonon_kernels::CudaStream,
+) -> EngineResult<()> {
+    if m <= 16 && (k & 15) == 0 {
+        if let (
+            DenseMat::VramInt8Row { buf: b0, scales_off: s0 },
+            DenseMat::VramInt8Row { buf: b1, scales_off: s1 },
+            DenseMat::VramInt8Row { buf: b2, scales_off: s2 },
+            DenseMat::VramInt8Row { buf: b3, scales_off: s3 },
+        ) = (p0.0, p1.0, p2.0, p3.0)
+        {
+            let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+            return phonon_kernels::linear_int8_row_fused4_dev_async(
+                a_dev,
+                (b0, *s0, p0.1, p0.2),
+                (b1, *s1, p1.1, p1.2),
+                (b2, *s2, p2.1, p2.2),
+                Some((b3, *s3, p3.1, p3.2)),
+                m,
+                k,
+                stream,
+            )
+            .map_err(map_err);
+        }
+    }
+    p0.0.linear_dev_async(a_dev, p0.1, m, p0.2, k, stream)?;
+    p1.0.linear_dev_async(a_dev, p1.1, m, p1.2, k, stream)?;
+    p2.0.linear_dev_async(a_dev, p2.1, m, p2.2, k, stream)?;
+    p3.0.linear_dev_async(a_dev, p3.1, m, p3.2, k, stream)?;
+    Ok(())
+}
+
+/// Dispatch 3 projections sharing the same input a_dev in one fused INT8_ROW decode launch
+/// when m <= 16 and all 3 matrices are VramInt8Row, falling back to 3 separate launches otherwise.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_fused3_dev_async(
+    a_dev: &phonon_kernels::DeviceBuf,
+    p0: (&DenseMat, &mut phonon_kernels::DeviceBuf, usize),
+    p1: (&DenseMat, &mut phonon_kernels::DeviceBuf, usize),
+    p2: (&DenseMat, &mut phonon_kernels::DeviceBuf, usize),
+    m: usize,
+    k: usize,
+    stream: &phonon_kernels::CudaStream,
+) -> EngineResult<()> {
+    if m <= 16 && (k & 15) == 0 {
+        if let (
+            DenseMat::VramInt8Row { buf: b0, scales_off: s0 },
+            DenseMat::VramInt8Row { buf: b1, scales_off: s1 },
+            DenseMat::VramInt8Row { buf: b2, scales_off: s2 },
+        ) = (p0.0, p1.0, p2.0)
+        {
+            let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+            return phonon_kernels::linear_int8_row_fused4_dev_async(
+                a_dev,
+                (b0, *s0, p0.1, p0.2),
+                (b1, *s1, p1.1, p1.2),
+                (b2, *s2, p2.1, p2.2),
+                None,
+                m,
+                k,
+                stream,
+            )
+            .map_err(map_err);
+        }
+    }
+    p0.0.linear_dev_async(a_dev, p0.1, m, p0.2, k, stream)?;
+    p1.0.linear_dev_async(a_dev, p1.1, m, p1.2, k, stream)?;
+    p2.0.linear_dev_async(a_dev, p2.1, m, p2.2, k, stream)?;
+    Ok(())
+}
+
 /// Dispatch fused shared_expert_gate_up_silu_sgate_dev for BF16 or INT8_ROW weights.
 #[allow(clippy::too_many_arguments)]
 pub fn shared_expert_gate_up_silu_sgate_mat_dev(

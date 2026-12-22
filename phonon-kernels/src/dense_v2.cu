@@ -395,6 +395,7 @@ __global__ void linear_int8_row_warp_kernel(
     const uint4* b16 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(col) * k);
     const int k16 = k >> 4;
 
+    pdl_wait();
     float acc = 0.0f;
     for (int i = lane; i < k16; i += 32) {
         uint4 bv = b16[i];
@@ -433,6 +434,7 @@ __global__ void linear_int8_row_warp_kernel(
     if (lane == 0) {
         c[static_cast<size_t>(row) * n + col] = acc * scales[col];
     }
+    pdl_trigger();
 }
 
 template <int M_ROWS>
@@ -451,6 +453,7 @@ __global__ void linear_int8_row_warp_multi_kernel(
     const uint4* b16 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(col) * k);
     const int k16 = k >> 4;
 
+    pdl_wait();
     float acc[M_ROWS];
     #pragma unroll
     for (int r = 0; r < M_ROWS; ++r) acc[r] = 0.0f;
@@ -500,6 +503,95 @@ __global__ void linear_int8_row_warp_multi_kernel(
             c[static_cast<size_t>(r) * n + col] = acc[r] * sc;
         }
     }
+    pdl_trigger();
+}
+
+// Fused 3- or 4-projection INT8_ROW decode GEMV (horizontal virtual-column dispatch).
+// Bit-identical to separate linear_int8_row_warp(_multi)_kernel launches.
+template <int M_ROWS>
+__global__ void __launch_bounds__(256) linear_int8_row_fused4_warp_kernel(
+    const float* __restrict__ a,
+    const int8_t* __restrict__ codes0, const float* __restrict__ scales0, float* __restrict__ c0, int n0,
+    const int8_t* __restrict__ codes1, const float* __restrict__ scales1, float* __restrict__ c1, int n1,
+    const int8_t* __restrict__ codes2, const float* __restrict__ scales2, float* __restrict__ c2, int n2,
+    const int8_t* __restrict__ codes3, const float* __restrict__ scales3, float* __restrict__ c3, int n3,
+    int k
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gcol = blockIdx.x * 8 + warp_id;
+
+    const int8_t* codes;
+    const float* scales;
+    float* c_out;
+    int col;
+    int n_out;
+    if (gcol < n0) {
+        codes = codes0; scales = scales0; c_out = c0; col = gcol; n_out = n0;
+    } else if (gcol < n0 + n1) {
+        codes = codes1; scales = scales1; c_out = c1; col = gcol - n0; n_out = n1;
+    } else if (gcol < n0 + n1 + n2) {
+        codes = codes2; scales = scales2; c_out = c2; col = gcol - n0 - n1; n_out = n2;
+    } else if (gcol < n0 + n1 + n2 + n3) {
+        codes = codes3; scales = scales3; c_out = c3; col = gcol - n0 - n1 - n2; n_out = n3;
+    } else {
+        return;
+    }
+
+    const uint4* b16 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(col) * k);
+    const int k16 = k >> 4;
+
+    pdl_wait();
+    float acc[M_ROWS];
+    #pragma unroll
+    for (int r = 0; r < M_ROWS; ++r) acc[r] = 0.0f;
+
+    for (int i = lane; i < k16; i += 32) {
+        uint4 bv = b16[i];
+        float4 w0 = unpack_i8x4_f32(bv.x);
+        float4 w1 = unpack_i8x4_f32(bv.y);
+        float4 w2 = unpack_i8x4_f32(bv.z);
+        float4 w3 = unpack_i8x4_f32(bv.w);
+
+        #pragma unroll
+        for (int r = 0; r < M_ROWS; ++r) {
+            const float4* a4 = reinterpret_cast<const float4*>(a + static_cast<size_t>(r) * k);
+            float4 av0 = a4[4 * i + 0];
+            float4 av1 = a4[4 * i + 1];
+            float4 av2 = a4[4 * i + 2];
+            float4 av3 = a4[4 * i + 3];
+
+            acc[r] = fmaf(av0.x, w0.x, acc[r]);
+            acc[r] = fmaf(av0.y, w0.y, acc[r]);
+            acc[r] = fmaf(av0.z, w0.z, acc[r]);
+            acc[r] = fmaf(av0.w, w0.w, acc[r]);
+            acc[r] = fmaf(av1.x, w1.x, acc[r]);
+            acc[r] = fmaf(av1.y, w1.y, acc[r]);
+            acc[r] = fmaf(av1.z, w1.z, acc[r]);
+            acc[r] = fmaf(av1.w, w1.w, acc[r]);
+            acc[r] = fmaf(av2.x, w2.x, acc[r]);
+            acc[r] = fmaf(av2.y, w2.y, acc[r]);
+            acc[r] = fmaf(av2.z, w2.z, acc[r]);
+            acc[r] = fmaf(av2.w, w2.w, acc[r]);
+            acc[r] = fmaf(av3.x, w3.x, acc[r]);
+            acc[r] = fmaf(av3.y, w3.y, acc[r]);
+            acc[r] = fmaf(av3.z, w3.z, acc[r]);
+            acc[r] = fmaf(av3.w, w3.w, acc[r]);
+        }
+    }
+
+    const float sc = scales[col];
+    #pragma unroll
+    for (int r = 0; r < M_ROWS; ++r) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[r] += __shfl_down_sync(0xffffffffu, acc[r], offset);
+        }
+        if (lane == 0) {
+            c_out[static_cast<size_t>(r) * n_out + col] = acc[r] * sc;
+        }
+    }
+    pdl_trigger();
 }
 
 __global__ void linear_int8_row_scalar_kernel(
@@ -760,28 +852,26 @@ int launch_linear_int8_row_async_impl(
                 const int rem = m - row;
                 const float* a_row = a_dev + static_cast<size_t>(row) * static_cast<size_t>(k);
                 float* c_row = c_dev + static_cast<size_t>(row) * static_cast<size_t>(n);
+                cudaError_t err = cudaSuccess;
                 if (rem >= 4) {
-                    linear_int8_row_warp_multi_kernel<4><<<(n + 7) / 8, 256, 0, st>>>(a_row, codes_dev, scales_dev, c_row, n, k);
+                    err = launch_pdl(linear_int8_row_warp_multi_kernel<4>, dim3((n + 7) / 8), dim3(256), 0, st, a_row, codes_dev, scales_dev, c_row, n, k);
                     row += 4;
                 } else if (rem == 3) {
-                    linear_int8_row_warp_multi_kernel<3><<<(n + 7) / 8, 256, 0, st>>>(a_row, codes_dev, scales_dev, c_row, n, k);
+                    err = launch_pdl(linear_int8_row_warp_multi_kernel<3>, dim3((n + 7) / 8), dim3(256), 0, st, a_row, codes_dev, scales_dev, c_row, n, k);
                     row += 3;
                 } else if (rem == 2) {
-                    linear_int8_row_warp_multi_kernel<2><<<(n + 7) / 8, 256, 0, st>>>(a_row, codes_dev, scales_dev, c_row, n, k);
+                    err = launch_pdl(linear_int8_row_warp_multi_kernel<2>, dim3((n + 7) / 8), dim3(256), 0, st, a_row, codes_dev, scales_dev, c_row, n, k);
                     row += 2;
                 } else {
-                    dim3 grid((n + 7) / 8, 1);
-                    linear_int8_row_warp_kernel<<<grid, 256, 0, st>>>(a_row, codes_dev, scales_dev, c_row, 1, n, k);
+                    err = launch_pdl(linear_int8_row_warp_kernel, dim3((n + 7) / 8, 1), dim3(256), 0, st, a_row, codes_dev, scales_dev, c_row, 1, n, k);
                     row += 1;
                 }
-                cudaError_t err = cudaGetLastError();
                 if (err != cudaSuccess) return static_cast<int>(err);
             }
             return 0;
         }
         dim3 grid((n + 7) / 8, m);
-        linear_int8_row_warp_kernel<<<grid, 256, 0, st>>>(a_dev, codes_dev, scales_dev, c_dev, m, n, k);
-        return static_cast<int>(cudaGetLastError());
+        return static_cast<int>(launch_pdl(linear_int8_row_warp_kernel, grid, dim3(256), 0, st, a_dev, codes_dev, scales_dev, c_dev, m, n, k));
     }
 
     int threads = (k >= 256) ? 256 : ((k >= 128) ? 128 : 64);
@@ -1362,7 +1452,8 @@ __global__ void __launch_bounds__(512) hc_combine_fused_4_fp8_kernel(
 
 // ---- Fused Shared Expert Gate/Up/SiLU + SGate (INT8_ROW) ------------------
 
-__global__ void shared_expert_gate_up_silu_sgate_int8_row_kernel(
+template <int M_ROWS>
+__global__ void __launch_bounds__(128) shared_expert_gate_up_silu_sgate_int8_row_multi_kernel(
     const float* __restrict__ x,
     const int8_t* __restrict__ gate_codes,
     const float* __restrict__ gate_scales,
@@ -1372,100 +1463,124 @@ __global__ void shared_expert_gate_up_silu_sgate_int8_row_kernel(
     const float* __restrict__ sgate_scales,
     float* __restrict__ mid_out,
     float* __restrict__ sgate_out,
-    int t, int inter, int hidden
+    int inter, int hidden
 ) {
-    const int tok = blockIdx.y;
-    if (tok >= t) return;
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int k16 = hidden >> 4;
-    const float4* a4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(tok) * hidden);
 
+    pdl_wait();
     if (blockIdx.x < (inter + 3) / 4) {
         const int col = blockIdx.x * 4 + warp_id;
         if (col >= inter) return;
         const uint4* g16 = reinterpret_cast<const uint4*>(gate_codes + static_cast<size_t>(col) * hidden);
         const uint4* u16 = reinterpret_cast<const uint4*>(up_codes + static_cast<size_t>(col) * hidden);
 
-        float acc_g = 0.0f;
-        float acc_u = 0.0f;
+        float acc_g[M_ROWS];
+        float acc_u[M_ROWS];
+        #pragma unroll
+        for (int r = 0; r < M_ROWS; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+
         #pragma unroll 4
         for (int i = lane; i < k16; i += 32) {
-            float4 av0 = a4[4 * i + 0];
-            float4 av1 = a4[4 * i + 1];
-            float4 av2 = a4[4 * i + 2];
-            float4 av3 = a4[4 * i + 3];
-
             uint4 gv = g16[i];
             float4 g0 = unpack_i8x4_f32(gv.x);
             float4 g1 = unpack_i8x4_f32(gv.y);
             float4 g2 = unpack_i8x4_f32(gv.z);
             float4 g3 = unpack_i8x4_f32(gv.w);
-            acc_g = fmaf(av0.x, g0.x, acc_g); acc_g = fmaf(av0.y, g0.y, acc_g);
-            acc_g = fmaf(av0.z, g0.z, acc_g); acc_g = fmaf(av0.w, g0.w, acc_g);
-            acc_g = fmaf(av1.x, g1.x, acc_g); acc_g = fmaf(av1.y, g1.y, acc_g);
-            acc_g = fmaf(av1.z, g1.z, acc_g); acc_g = fmaf(av1.w, g1.w, acc_g);
-            acc_g = fmaf(av2.x, g2.x, acc_g); acc_g = fmaf(av2.y, g2.y, acc_g);
-            acc_g = fmaf(av2.z, g2.z, acc_g); acc_g = fmaf(av2.w, g2.w, acc_g);
-            acc_g = fmaf(av3.x, g3.x, acc_g); acc_g = fmaf(av3.y, g3.y, acc_g);
-            acc_g = fmaf(av3.z, g3.z, acc_g); acc_g = fmaf(av3.w, g3.w, acc_g);
 
             uint4 uv = u16[i];
             float4 u0 = unpack_i8x4_f32(uv.x);
             float4 u1 = unpack_i8x4_f32(uv.y);
             float4 u2 = unpack_i8x4_f32(uv.z);
             float4 u3 = unpack_i8x4_f32(uv.w);
-            acc_u = fmaf(av0.x, u0.x, acc_u); acc_u = fmaf(av0.y, u0.y, acc_u);
-            acc_u = fmaf(av0.z, u0.z, acc_u); acc_u = fmaf(av0.w, u0.w, acc_u);
-            acc_u = fmaf(av1.x, u1.x, acc_u); acc_u = fmaf(av1.y, u1.y, acc_u);
-            acc_u = fmaf(av1.z, u1.z, acc_u); acc_u = fmaf(av1.w, u1.w, acc_u);
-            acc_u = fmaf(av2.x, u2.x, acc_u); acc_u = fmaf(av2.y, u2.y, acc_u);
-            acc_u = fmaf(av2.z, u2.z, acc_u); acc_u = fmaf(av2.w, u2.w, acc_u);
-            acc_u = fmaf(av3.x, u3.x, acc_u); acc_u = fmaf(av3.y, u3.y, acc_u);
-            acc_u = fmaf(av3.z, u3.z, acc_u); acc_u = fmaf(av3.w, u3.w, acc_u);
+
+            #pragma unroll
+            for (int r = 0; r < M_ROWS; ++r) {
+                const float4* a4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * hidden);
+                float4 av0 = a4[4 * i + 0];
+                float4 av1 = a4[4 * i + 1];
+                float4 av2 = a4[4 * i + 2];
+                float4 av3 = a4[4 * i + 3];
+
+                acc_g[r] = fmaf(av0.x, g0.x, acc_g[r]); acc_g[r] = fmaf(av0.y, g0.y, acc_g[r]);
+                acc_g[r] = fmaf(av0.z, g0.z, acc_g[r]); acc_g[r] = fmaf(av0.w, g0.w, acc_g[r]);
+                acc_g[r] = fmaf(av1.x, g1.x, acc_g[r]); acc_g[r] = fmaf(av1.y, g1.y, acc_g[r]);
+                acc_g[r] = fmaf(av1.z, g1.z, acc_g[r]); acc_g[r] = fmaf(av1.w, g1.w, acc_g[r]);
+                acc_g[r] = fmaf(av2.x, g2.x, acc_g[r]); acc_g[r] = fmaf(av2.y, g2.y, acc_g[r]);
+                acc_g[r] = fmaf(av2.z, g2.z, acc_g[r]); acc_g[r] = fmaf(av2.w, g2.w, acc_g[r]);
+                acc_g[r] = fmaf(av3.x, g3.x, acc_g[r]); acc_g[r] = fmaf(av3.y, g3.y, acc_g[r]);
+                acc_g[r] = fmaf(av3.z, g3.z, acc_g[r]); acc_g[r] = fmaf(av3.w, g3.w, acc_g[r]);
+
+                acc_u[r] = fmaf(av0.x, u0.x, acc_u[r]); acc_u[r] = fmaf(av0.y, u0.y, acc_u[r]);
+                acc_u[r] = fmaf(av0.z, u0.z, acc_u[r]); acc_u[r] = fmaf(av0.w, u0.w, acc_u[r]);
+                acc_u[r] = fmaf(av1.x, u1.x, acc_u[r]); acc_u[r] = fmaf(av1.y, u1.y, acc_u[r]);
+                acc_u[r] = fmaf(av1.z, u1.z, acc_u[r]); acc_u[r] = fmaf(av1.w, u1.w, acc_u[r]);
+                acc_u[r] = fmaf(av2.x, u2.x, acc_u[r]); acc_u[r] = fmaf(av2.y, u2.y, acc_u[r]);
+                acc_u[r] = fmaf(av2.z, u2.z, acc_u[r]); acc_u[r] = fmaf(av2.w, u2.w, acc_u[r]);
+                acc_u[r] = fmaf(av3.x, u3.x, acc_u[r]); acc_u[r] = fmaf(av3.y, u3.y, acc_u[r]);
+                acc_u[r] = fmaf(av3.z, u3.z, acc_u[r]); acc_u[r] = fmaf(av3.w, u3.w, acc_u[r]);
+            }
         }
+        const float g_sc = gate_scales[col];
+        const float u_sc = up_scales[col];
         #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            acc_g += __shfl_down_sync(0xffffffffu, acc_g, offset);
-            acc_u += __shfl_down_sync(0xffffffffu, acc_u, offset);
-        }
-        if (lane == 0) {
-            float gv = acc_g * gate_scales[col];
-            float uv = acc_u * up_scales[col];
-            float sg = gv / (1.0f + expf(-gv));
-            mid_out[static_cast<size_t>(tok) * inter + col] = sg * uv;
+        for (int r = 0; r < M_ROWS; ++r) {
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                acc_g[r] += __shfl_down_sync(0xffffffffu, acc_g[r], offset);
+                acc_u[r] += __shfl_down_sync(0xffffffffu, acc_u[r], offset);
+            }
+            if (lane == 0) {
+                float gv = acc_g[r] * g_sc;
+                float uv = acc_u[r] * u_sc;
+                float sg = gv / (1.0f + expf(-gv));
+                mid_out[static_cast<size_t>(r) * inter + col] = sg * uv;
+            }
         }
     } else if (warp_id == 0) {
         const uint4* s16 = reinterpret_cast<const uint4*>(sgate_codes);
-        float acc = 0.0f;
+        float acc[M_ROWS];
+        #pragma unroll
+        for (int r = 0; r < M_ROWS; ++r) acc[r] = 0.0f;
+
         #pragma unroll 4
         for (int i = lane; i < k16; i += 32) {
-            float4 av0 = a4[4 * i + 0];
-            float4 av1 = a4[4 * i + 1];
-            float4 av2 = a4[4 * i + 2];
-            float4 av3 = a4[4 * i + 3];
             uint4 sv = s16[i];
             float4 s0 = unpack_i8x4_f32(sv.x);
             float4 s1 = unpack_i8x4_f32(sv.y);
             float4 s2 = unpack_i8x4_f32(sv.z);
             float4 s3 = unpack_i8x4_f32(sv.w);
-            acc = fmaf(av0.x, s0.x, acc); acc = fmaf(av0.y, s0.y, acc);
-            acc = fmaf(av0.z, s0.z, acc); acc = fmaf(av0.w, s0.w, acc);
-            acc = fmaf(av1.x, s1.x, acc); acc = fmaf(av1.y, s1.y, acc);
-            acc = fmaf(av1.z, s1.z, acc); acc = fmaf(av1.w, s1.w, acc);
-            acc = fmaf(av2.x, s2.x, acc); acc = fmaf(av2.y, s2.y, acc);
-            acc = fmaf(av2.z, s2.z, acc); acc = fmaf(av2.w, s2.w, acc);
-            acc = fmaf(av3.x, s3.x, acc); acc = fmaf(av3.y, s3.y, acc);
-            acc = fmaf(av3.z, s3.z, acc); acc = fmaf(av3.w, s3.w, acc);
+            #pragma unroll
+            for (int r = 0; r < M_ROWS; ++r) {
+                const float4* a4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * hidden);
+                float4 av0 = a4[4 * i + 0];
+                float4 av1 = a4[4 * i + 1];
+                float4 av2 = a4[4 * i + 2];
+                float4 av3 = a4[4 * i + 3];
+                acc[r] = fmaf(av0.x, s0.x, acc[r]); acc[r] = fmaf(av0.y, s0.y, acc[r]);
+                acc[r] = fmaf(av0.z, s0.z, acc[r]); acc[r] = fmaf(av0.w, s0.w, acc[r]);
+                acc[r] = fmaf(av1.x, s1.x, acc[r]); acc[r] = fmaf(av1.y, s1.y, acc[r]);
+                acc[r] = fmaf(av1.z, s1.z, acc[r]); acc[r] = fmaf(av1.w, s1.w, acc[r]);
+                acc[r] = fmaf(av2.x, s2.x, acc[r]); acc[r] = fmaf(av2.y, s2.y, acc[r]);
+                acc[r] = fmaf(av2.z, s2.z, acc[r]); acc[r] = fmaf(av2.w, s2.w, acc[r]);
+                acc[r] = fmaf(av3.x, s3.x, acc[r]); acc[r] = fmaf(av3.y, s3.y, acc[r]);
+                acc[r] = fmaf(av3.z, s3.z, acc[r]); acc[r] = fmaf(av3.w, s3.w, acc[r]);
+            }
         }
+        const float s_sc = sgate_scales[0];
         #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            acc += __shfl_down_sync(0xffffffffu, acc, offset);
-        }
-        if (lane == 0) {
-            sgate_out[tok] = acc * sgate_scales[0];
+        for (int r = 0; r < M_ROWS; ++r) {
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                acc[r] += __shfl_down_sync(0xffffffffu, acc[r], offset);
+            }
+            if (lane == 0) {
+                sgate_out[r] = acc[r] * s_sc;
+            }
         }
     }
+    pdl_trigger();
 }
 
 } // namespace
@@ -1715,10 +1830,92 @@ extern "C" int phonon_shared_expert_gate_up_silu_sgate_int8_row_dev(
     const float* u_scales = reinterpret_cast<const float*>(static_cast<const uint8_t*>(up_blob_dev) + up_scales_off);
     const int8_t* s_codes = static_cast<const int8_t*>(sgate_blob_dev);
     const float* s_scales = reinterpret_cast<const float*>(static_cast<const uint8_t*>(sgate_blob_dev) + sgate_scales_off);
-    dim3 grid((inter + 3) / 4 + 1, t);
-    shared_expert_gate_up_silu_sgate_int8_row_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        x_dev, g_codes, g_scales, u_codes, u_scales, s_codes, s_scales,
-        mid_out_dev, sgate_out_dev, t, inter, hidden
-    );
-    return static_cast<int>(cudaGetLastError());
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    dim3 grid((inter + 3) / 4 + 1);
+    int row = 0;
+    while (row < t) {
+        const int rem = t - row;
+        const float* x_row = x_dev + static_cast<size_t>(row) * static_cast<size_t>(hidden);
+        float* mid_row = mid_out_dev + static_cast<size_t>(row) * static_cast<size_t>(inter);
+        float* sg_row = sgate_out_dev + row;
+        cudaError_t err = cudaSuccess;
+        if (rem >= 4) {
+            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<4>, grid, dim3(128), 0, st,
+                x_row, g_codes, g_scales, u_codes, u_scales, s_codes, s_scales, mid_row, sg_row, inter, hidden);
+            row += 4;
+        } else if (rem == 3) {
+            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<3>, grid, dim3(128), 0, st,
+                x_row, g_codes, g_scales, u_codes, u_scales, s_codes, s_scales, mid_row, sg_row, inter, hidden);
+            row += 3;
+        } else if (rem == 2) {
+            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<2>, grid, dim3(128), 0, st,
+                x_row, g_codes, g_scales, u_codes, u_scales, s_codes, s_scales, mid_row, sg_row, inter, hidden);
+            row += 2;
+        } else {
+            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<1>, grid, dim3(128), 0, st,
+                x_row, g_codes, g_scales, u_codes, u_scales, s_codes, s_scales, mid_row, sg_row, inter, hidden);
+            row += 1;
+        }
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+    return 0;
+}
+
+extern "C" int phonon_linear_int8_row_fused4_dev_async(
+    const float* a_dev,
+    const void* w0_blob_dev, size_t w0_scales_off, float* c0_dev, int n0,
+    const void* w1_blob_dev, size_t w1_scales_off, float* c1_dev, int n1,
+    const void* w2_blob_dev, size_t w2_scales_off, float* c2_dev, int n2,
+    const void* w3_blob_dev, size_t w3_scales_off, float* c3_dev, int n3,
+    int m, int k,
+    void* stream
+) {
+    if (!a_dev || !w0_blob_dev || !c0_dev || !w1_blob_dev || !c1_dev || !w2_blob_dev || !c2_dev ||
+        n0 <= 0 || n1 <= 0 || n2 <= 0 || n3 < 0 || m <= 0 || k <= 0 || (k & 15) != 0) {
+        return 1;
+    }
+    if (n3 > 0 && (!w3_blob_dev || !c3_dev)) return 1;
+
+    const int8_t* codes0 = static_cast<const int8_t*>(w0_blob_dev);
+    const float* scales0 = reinterpret_cast<const float*>(static_cast<const uint8_t*>(w0_blob_dev) + w0_scales_off);
+    const int8_t* codes1 = static_cast<const int8_t*>(w1_blob_dev);
+    const float* scales1 = reinterpret_cast<const float*>(static_cast<const uint8_t*>(w1_blob_dev) + w1_scales_off);
+    const int8_t* codes2 = static_cast<const int8_t*>(w2_blob_dev);
+    const float* scales2 = reinterpret_cast<const float*>(static_cast<const uint8_t*>(w2_blob_dev) + w2_scales_off);
+    const int8_t* codes3 = n3 > 0 ? static_cast<const int8_t*>(w3_blob_dev) : nullptr;
+    const float* scales3 = n3 > 0 ? reinterpret_cast<const float*>(static_cast<const uint8_t*>(w3_blob_dev) + w3_scales_off) : nullptr;
+
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int total_n = n0 + n1 + n2 + n3;
+    dim3 grid((total_n + 7) / 8);
+
+    int row = 0;
+    while (row < m) {
+        const int rem = m - row;
+        const float* a_row = a_dev + static_cast<size_t>(row) * static_cast<size_t>(k);
+        float* r0 = c0_dev + static_cast<size_t>(row) * static_cast<size_t>(n0);
+        float* r1 = c1_dev + static_cast<size_t>(row) * static_cast<size_t>(n1);
+        float* r2 = c2_dev + static_cast<size_t>(row) * static_cast<size_t>(n2);
+        float* r3 = n3 > 0 ? (c3_dev + static_cast<size_t>(row) * static_cast<size_t>(n3)) : nullptr;
+        cudaError_t err = cudaSuccess;
+        if (rem >= 4) {
+            err = launch_pdl(linear_int8_row_fused4_warp_kernel<4>, grid, dim3(256), 0, st,
+                a_row, codes0, scales0, r0, n0, codes1, scales1, r1, n1, codes2, scales2, r2, n2, codes3, scales3, r3, n3, k);
+            row += 4;
+        } else if (rem == 3) {
+            err = launch_pdl(linear_int8_row_fused4_warp_kernel<3>, grid, dim3(256), 0, st,
+                a_row, codes0, scales0, r0, n0, codes1, scales1, r1, n1, codes2, scales2, r2, n2, codes3, scales3, r3, n3, k);
+            row += 3;
+        } else if (rem == 2) {
+            err = launch_pdl(linear_int8_row_fused4_warp_kernel<2>, grid, dim3(256), 0, st,
+                a_row, codes0, scales0, r0, n0, codes1, scales1, r1, n1, codes2, scales2, r2, n2, codes3, scales3, r3, n3, k);
+            row += 2;
+        } else {
+            err = launch_pdl(linear_int8_row_fused4_warp_kernel<1>, grid, dim3(256), 0, st,
+                a_row, codes0, scales0, r0, n0, codes1, scales1, r1, n1, codes2, scales2, r2, n2, codes3, scales3, r3, n3, k);
+            row += 1;
+        }
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+    return 0;
 }
