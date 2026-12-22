@@ -8,18 +8,18 @@
   &nbsp;
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1f6feb" alt="MIT license"></a>
   &nbsp;
-  <a href="docs/spec/phonon-format-v1.md"><img src="https://img.shields.io/badge/format-Phonon%20v1-0b3d91" alt="Phonon format v1"></a>
+  <a href="docs/spec/phonon-format-v2.md"><img src="https://img.shields.io/badge/format-Phonon%20v2-0b3d91" alt="Phonon format v2"></a>
 </p>
 
 # phonon
 
-A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-written CUDA on the hot path and its own open weight format, [Phonon format v1](docs/spec/phonon-format-v1.md) (`.phonon`).
+A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-written CUDA on the hot path and its own open weight format, [Phonon format v2](docs/spec/phonon-format-v2.md) (`.phonon`).
 
-**v1.0.1 (stable).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single RTX 5080 (16 GB VRAM) with GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
+**v2.0.0 (stable).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single 16 GB Blackwell GPU (RTX 5080 class) from a 31 GiB compact pack, with DFlash 2 speculative decoding, continuous batching, GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
 
 ## Quick start
 
-Grab the ready-made pack from Hugging Face ([model card](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v1-phonon)) instead of converting it yourself:
+Grab the ready-made pack from Hugging Face ([model card](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v2-phonon)) instead of converting it yourself:
 
 ```bash
 # 1. Clone and build Phonon
@@ -27,13 +27,13 @@ git clone https://github.com/pefman/phonon.git
 cd phonon
 cargo build --release
 
-# 2. Download the pack (~42 GiB) and tokenizer
-hf download pefman/qwen4-35b-a3b-nvfp4-v1-phonon --local-dir qwen4-35b-a3b-nvfp4-v1-phonon
+# 2. Download the pack (~31 GiB) and tokenizer
+hf download pefman/qwen4-35b-a3b-nvfp4-v2-phonon --local-dir qwen4-35b-a3b-nvfp4-v2-phonon
 
 # 3. Start the OpenAI-compatible server (128K context)
 ./target/release/phonon serve \
-  --model qwen4-35b-a3b-nvfp4-v1-phonon/qwen4-35b-a3b-nvfp4.phonon \
-  --tokenizer qwen4-35b-a3b-nvfp4-v1-phonon \
+  --model qwen4-35b-a3b-nvfp4-v2-phonon/qwen4-35b-a3b-nvfp4-v2.phonon \
+  --tokenizer qwen4-35b-a3b-nvfp4-v2-phonon \
   --context 131072 --port 8080
 ```
 
@@ -46,21 +46,21 @@ Linux. Rust. Everything runs through one program, `phonon`, with the subcommands
 ```bash
 cargo build --release
 
-# Convert, inspect, and verify a Phonon format v1 pack (.phonon)
-./target/release/phonon convert <source-dir> qwen4-35b-a3b-nvfp4.phonon
-./target/release/phonon inspect qwen4-35b-a3b-nvfp4.phonon
-./target/release/phonon verify qwen4-35b-a3b-nvfp4.phonon --sample 8
-./target/release/phonon card qwen4-35b-a3b-nvfp4.phonon        # quality card (also written by convert)
+# Convert, inspect, and verify a Phonon format v2 pack (.phonon)
+./target/release/phonon convert <source-dir> qwen4-35b-a3b-nvfp4-v2.phonon --profile compact --drafter <drafter-dir>
+./target/release/phonon inspect qwen4-35b-a3b-nvfp4-v2.phonon
+./target/release/phonon verify qwen4-35b-a3b-nvfp4-v2.phonon --sample 8
+./target/release/phonon card qwen4-35b-a3b-nvfp4-v2.phonon        # quality card (also written by convert)
 
 # Run one-shot generation, interactive REPL, or OpenAI-compatible server (--model is required)
-PACK=qwen4-35b-a3b-nvfp4-v1-phonon/qwen4-35b-a3b-nvfp4.phonon
-TOK=qwen4-35b-a3b-nvfp4-v1-phonon
+PACK=qwen4-35b-a3b-nvfp4-v2-phonon/qwen4-35b-a3b-nvfp4-v2.phonon
+TOK=qwen4-35b-a3b-nvfp4-v2-phonon
 ./target/release/phonon run --model $PACK --tokenizer $TOK "Explain what a phonon is."
 ./target/release/phonon chat --model $PACK --tokenizer $TOK --max-tokens 256
 ./target/release/phonon serve --model $PACK --tokenizer $TOK --port 8080 --context 131072 --thinking on  # or --thinking off / PHONON_THINKING=off
 ```
 
-The v1 checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (Apache 2.0). Weights are not in this repository. The converted pack is 41.75 GiB and is available ready-made on [Hugging Face](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v1-phonon).
+The source checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (Apache 2.0). Weights are not in this repository. The converted format v2 pack is 31.27 GiB (including the DFlash 2 drafter) and is available ready-made on [Hugging Face](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v2-phonon).
 
 ### OpenAI-compatible server (`phonon serve`)
 
@@ -73,7 +73,8 @@ The v1 checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidi
 - [docs/BUILD.md](docs/BUILD.md): requirements, building, tests, converting a pack, the quality card
 - [docs/RUN.md](docs/RUN.md): server and CLI flags, environment overrides, using Phonon with pi and opencode
 - [docs/TIERING.md](docs/TIERING.md): the VRAM / RAM / SSD memory policy, overrides, `--calibrate`, the support floor
-- [docs/spec/phonon-format-v1.md](docs/spec/phonon-format-v1.md): the Phonon format v1 spec
+- [docs/spec/phonon-format-v2.md](docs/spec/phonon-format-v2.md): the Phonon format v2 spec (current)
+- [docs/spec/phonon-format-v1.md](docs/spec/phonon-format-v1.md): the Phonon format v1 spec (retired)
 
 ### Contributing
 
@@ -84,20 +85,20 @@ The v1 checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidi
 ## Design
 
 - **MoE models only.** Dense kernels stay (attention, embeddings, the router, shared experts). Dense models are not a target.
-- **Blackwell first.** The MoE and attention hot path is hand-written CUDA for sm_120. Dense prefill GEMMs run on cuBLAS BF16 tensor cores.
+- **Blackwell first.** The MoE and attention hot path is hand-written CUDA for sm_120. Dense prefill GEMMs run as INT8 W8A8 on Blackwell tensor cores (cuBLASLt).
 - **Measured speed.** Each version appends a benchmark log under [docs/benchmarks/](docs/benchmarks/). Each optimization ships with the delta it actually measured.
 - **DFlash 2 speculative decoding, on by default.** On Format v2 packs a small bundled drafter proposes 4 tokens at a time and the model checks them in one pass. Greedy output is identical to normal decoding, and it switches back to one-token decoding when guessing does not pay off. `--dflash off` disables it.
-- **One open format at runtime.** The engine reads `.phonon` packs (Phonon format v1) only. Safetensors is an import source. There is no GGUF runtime in v1. The spec is [docs/spec/phonon-format-v1.md](docs/spec/phonon-format-v1.md) (CC-BY-4.0): sectioned, dual-hash (BLAKE3 and SHA-256), expert-aware.
+- **One open format at runtime.** The engine reads `.phonon` packs only. Safetensors is an import source. There is no GGUF runtime. The current spec is [docs/spec/phonon-format-v2.md](docs/spec/phonon-format-v2.md) (CC-BY-4.0): sectioned, dual-hash (BLAKE3 and SHA-256), expert-aware.
 
 Text only, one GPU, Linux only.
 
 ## The checkpoint
 
-40 layers (30 Gated DeltaNet, 10 Qwen Sparse Attention), 256 experts top-8, NVFP4 W4A4 experts, an FP8 n-gram table, NVFP4 KV on the ten attention layers. Output is validated against a vLLM reference run of this checkpoint.
+40 layers (30 Gated DeltaNet, 10 Qwen Sparse Attention), 256 experts top-8, NVFP4 W4A4 experts, INT8 dense projections, an IQ4_NL n-gram table, NVFP4 KV on the ten attention layers. Output is validated against a reference implementation run of this checkpoint, and the compact pack against Phonon's quality gates.
 
 ## Hardware
 
-| Machine | What v1 promises |
+| Machine | What Phonon promises |
 |---|---|
 | Under 12 GB VRAM | Out of scope. A smaller pack is a later, demand-driven option. |
 | 12 GB VRAM, 16 GB RAM | Support floor. It runs, slower. |
@@ -106,19 +107,20 @@ Text only, one GPU, Linux only.
 
 ## Performance
 
-Starting with **v1.2.0**, Phonon reports speed under the new **standard benchmark suite** (exact tokenizer-verified prompt lengths, streaming server latencies, NVFP4 KV cache, greedy decoding; see [docs/BENCHMARKING.md](docs/BENCHMARKING.md)). **v1.0.0** has been backfilled under the new standard as the reference baseline; earlier pre-v1.2.0 logs remain in [docs/benchmarks/](docs/benchmarks/).
+Speeds use the **standard benchmark suite** (exact tokenizer-verified prompt lengths, streaming server latencies, NVFP4 KV cache, greedy decoding, default flags; see [docs/BENCHMARKING.md](docs/BENCHMARKING.md)). Earlier logs remain in [docs/benchmarks/](docs/benchmarks/).
 
-| Version | pp512 (tok/s) | tg128 (tok/s) | pp2048 (tok/s) | pp8192 (tok/s) | tg128@d8192 (tok/s) | TTFT 1K p50 (ms) | Full log |
-|---|---:|---:|---:|---:|---:|---:|---|
-| v1.0.0 | 969.5 | 59.04 | 1,272.7 | 1,000.0 | 55.28 | 759.9 | [v1.0.0-standard](docs/benchmarks/v1.0.0-standard-2026-12-21.md) |
+| Version | pp512 (tok/s) | tg128 (tok/s) | pp2048 (tok/s) | pp8192 (tok/s) | tg128@d8192 (tok/s) | Chat 1K/256 (tok/s) | TTFT 1K p50 (ms) | Full log |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| v2.0.0 | 1,678.3 | 121.47 | 3,340.2 | 3,318.5 | 104.66 | 109.14 | 388.5 | [v2.0.0-standard](docs/benchmarks/post-cleanup-2026-12-22.md) |
+| v1.0.0 | 969.5 | 59.04 | 1,272.7 | 1,000.0 | 55.28 | 58.66 | 759.9 | [v1.0.0-standard](docs/benchmarks/v1.0.0-standard-2026-12-21.md) |
 
-Reference machine: RTX 5080 16 GB, 64 GB DDR4. Results vary with GPU, host memory and prompt length. See [docs/BENCHMARKING.md](docs/BENCHMARKING.md) to measure your own system and [CHANGELOG.md](CHANGELOG.md) for version history.
+Reference machine: RTX 5080 16 GB, 64 GB DDR4. Results vary with GPU, host memory and prompt length. For DFlash 2 off vs on per workload, see [the DFlash 2 comparison](docs/benchmarks/dflash2-comparison-2026-12-22.md). See [docs/BENCHMARKING.md](docs/BENCHMARKING.md) to measure your own system and [CHANGELOG.md](CHANGELOG.md) for version history.
 
-Later, and only if someone needs them: speculative decoding, a slim pack, the vision tower, multi-GPU.
+Later, and only if someone needs them: the vision tower, multi-GPU.
 
 ## License
 
-Engine and tooling are [MIT](LICENSE). Docs and the Phonon format v1 spec are [CC-BY-4.0](docs/spec/LICENSE).
+Engine and tooling are [MIT](LICENSE). Docs and the Phonon format specs are [CC-BY-4.0](docs/spec/LICENSE).
 
 ---
 
