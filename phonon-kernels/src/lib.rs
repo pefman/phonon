@@ -106,6 +106,7 @@ impl DeviceBuf {
 pub struct PinnedBuf {
     ptr: *mut u8,
     len_bytes: usize,
+    thp_registered: bool,
 }
 
 unsafe impl Send for PinnedBuf {}
@@ -262,6 +263,8 @@ mod cuda {
         fn phonon_cuda_malloc(out: *mut *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_free(ptr: *mut c_void) -> i32;
         fn phonon_cuda_malloc_host(out: *mut *mut c_void, bytes: usize) -> i32;
+        fn phonon_cuda_malloc_host_thp(out: *mut *mut c_void, bytes: usize) -> i32;
+        fn phonon_cuda_free_host_thp(ptr: *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_malloc_host_wc(out: *mut *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_malloc_host_mapped(
             out_host: *mut *mut c_void,
@@ -869,7 +872,11 @@ mod cuda {
         fn drop(&mut self) {
             if !self.ptr.is_null() {
                 unsafe {
-                    let _ = phonon_cuda_free_host(self.ptr as *mut c_void);
+                    if self.thp_registered {
+                        let _ = phonon_cuda_free_host_thp(self.ptr as *mut c_void, self.len_bytes);
+                    } else {
+                        let _ = phonon_cuda_free_host(self.ptr as *mut c_void);
+                    }
                 }
                 self.ptr = std::ptr::null_mut();
             }
@@ -925,7 +932,22 @@ mod cuda {
         Ok(PinnedBuf {
             ptr: ptr as *mut u8,
             len_bytes: bytes,
+            thp_registered: false,
         })
+    }
+
+    /// Allocate a THP-backed anonymous mapping registered once with cudaHostRegister,
+    /// falling back to cudaMallocHost if hugepage registration fails.
+    pub fn alloc_pinned_thp_bytes(bytes: usize) -> Result<PinnedBuf, CudaError> {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { phonon_cuda_malloc_host_thp(&mut ptr, bytes) } == 0 {
+            return Ok(PinnedBuf {
+                ptr: ptr as *mut u8,
+                len_bytes: bytes,
+                thp_registered: true,
+            });
+        }
+        alloc_pinned_bytes(bytes)
     }
 
     pub fn alloc_pinned_wc_bytes(bytes: usize) -> Result<PinnedBuf, CudaError> {
@@ -934,6 +956,7 @@ mod cuda {
         Ok(PinnedBuf {
             ptr: ptr as *mut u8,
             len_bytes: bytes,
+            thp_registered: false,
         })
     }
 
@@ -2844,6 +2867,9 @@ mod cuda {
     pub fn alloc_pinned_bytes(_bytes: usize) -> Result<PinnedBuf, CudaError> {
         Err(CudaError(-1))
     }
+    pub fn alloc_pinned_thp_bytes(_bytes: usize) -> Result<PinnedBuf, CudaError> {
+        Err(CudaError(-1))
+    }
     pub fn alloc_pinned_wc_bytes(_bytes: usize) -> Result<PinnedBuf, CudaError> {
         Err(CudaError(-1))
     }
@@ -3688,16 +3714,16 @@ mod cuda {
 
 pub use cuda::{
     CudaGraphExec, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes,
-    alloc_pinned_wc_bytes, argmax_top5_dev, argmax_top5_row_dev, copy_d2d_async, copy_d2h_async,
-    copy_h2d_async, create_event, create_stream, download_bytes, download_f32, embed_repeat_hc_dev,
-    event_record, gdn_conv1d_silu_dev, gdn_conv1d_silu_row_dev, gdn_recurrence_gated_norm_dev,
-    gdn_recurrence_gated_norm_exact_dev, gdn_recurrence_gated_norm_row_dev, gemm_f32_host,
-    gemma_rmsnorm_dev, gemma_rmsnorm_host, graph_launch, hc_add_broadcast_dev, hc_combine_bf16_dev,
-    hc_combine_fp8_row_dev, hc_mix_bf16_dev, hc_mix_bf16_offset_dev, hc_mix_fp8_row_dev,
-    hc_mix_fp8_row_offset_dev, hello_inplace, linear_bf16_w_dev, linear_bf16_w_dev_async,
-    linear_fp8_row_dev_async, linear_int8_row_dev_async, mem_get_info, memset_zero_async,
-    moe_weighted_reduce_dev, moe_weighted_reduce_meta_ptr,
-    nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
+    alloc_pinned_thp_bytes, alloc_pinned_wc_bytes, argmax_top5_dev, argmax_top5_row_dev,
+    copy_d2d_async, copy_d2h_async, copy_h2d_async, create_event, create_stream, download_bytes,
+    download_f32, embed_repeat_hc_dev, event_record, gdn_conv1d_silu_dev, gdn_conv1d_silu_row_dev,
+    gdn_recurrence_gated_norm_dev, gdn_recurrence_gated_norm_exact_dev,
+    gdn_recurrence_gated_norm_row_dev, gemm_f32_host, gemma_rmsnorm_dev, gemma_rmsnorm_host,
+    graph_launch, hc_add_broadcast_dev, hc_combine_bf16_dev, hc_combine_fp8_row_dev,
+    hc_mix_bf16_dev, hc_mix_bf16_offset_dev, hc_mix_fp8_row_dev, hc_mix_fp8_row_offset_dev,
+    hello_inplace, linear_bf16_w_dev, linear_bf16_w_dev_async, linear_fp8_row_dev_async,
+    linear_int8_row_dev_async, mem_get_info, memset_zero_async, moe_weighted_reduce_dev,
+    moe_weighted_reduce_meta_ptr, nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_meta_ptr,
     nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr,
     nvfp4_mma_tile_test_host, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,

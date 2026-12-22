@@ -1,6 +1,7 @@
 // Device memory, pinned host memory, stream, and event helpers.
 #include <cuda_runtime.h>
 #include <stddef.h>
+#include <sys/mman.h>
 
 extern "C" int phonon_cuda_malloc(void** out, size_t bytes) {
     if (out == nullptr) return 1;
@@ -42,6 +43,32 @@ extern "C" int phonon_cuda_malloc_host_mapped(void** out_host, void** out_dev, s
         return static_cast<int>(err);
     }
     return 0;
+}
+
+
+extern "C" int phonon_cuda_malloc_host_thp(void** out, size_t bytes) {
+    if (out == nullptr) return 1;
+    *out = nullptr;
+    if (bytes == 0) return 0;
+    void* ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED) return static_cast<int>(cudaErrorMemoryAllocation);
+#ifdef MADV_HUGEPAGE
+    (void)madvise(ptr, bytes, MADV_HUGEPAGE);
+#endif
+    cudaError_t err = cudaHostRegister(ptr, bytes, cudaHostRegisterDefault);
+    if (err != cudaSuccess) {
+        munmap(ptr, bytes);
+        return static_cast<int>(err);
+    }
+    *out = ptr;
+    return 0;
+}
+
+extern "C" int phonon_cuda_free_host_thp(void* ptr, size_t bytes) {
+    if (ptr == nullptr) return 0;
+    cudaError_t err = cudaHostUnregister(ptr);
+    munmap(ptr, bytes);
+    return static_cast<int>(err);
 }
 
 extern "C" int phonon_cuda_free_host(void* ptr) {

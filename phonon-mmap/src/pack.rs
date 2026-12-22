@@ -24,6 +24,7 @@ pub struct VerifyReport {
 /// An open Phonon format v1 pack: one mmap of the whole file, header parsed once.
 #[derive(Debug)]
 pub struct Pack {
+    file: File,
     mmap: Mmap,
     header: Header,
     /// Exact JSON extent of the header (preheader `header_len`), kept for the
@@ -119,10 +120,15 @@ impl Pack {
         }
 
         Ok(Pack {
+            file,
             mmap,
             header,
             header_json_len: header_len,
         })
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
     }
 
     pub fn header(&self) -> &Header {

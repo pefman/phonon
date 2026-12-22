@@ -246,6 +246,8 @@ impl Engine {
             mlock_host: opts.mlock_host,
         };
         let weights = EngineWeights::open(pack_path, &placement)?;
+        weights.advise_willneed_section("dense");
+        weights.advise_willneed_section("drafter");
         let tok = match tokenizer_dir {
             Some(dir) => Some(Tok::load(dir)?),
             None => None,

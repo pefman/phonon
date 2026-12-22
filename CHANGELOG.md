@@ -5,6 +5,7 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 ## [Unreleased]
 
 ### Changed
+- Faster cold and warm model startup (`phonon serve` / engine loader): expert weights now stream in sequential file order with `posix_fadvise` into a single THP-backed pinned host arena (`MADV_HUGEPAGE` + `cudaHostRegister`) overlapped with GPU uploads, cutting major page faults ~67x (11,800 -> 175), warm startup from 7.01 s to 5.86 s (-16%), and cold startup after page-cache drop from 10.54 s to 9.71 s (-8%) with unchanged decode speed.
 - `phonon convert` now defaults to the Format v2 (`--profile compact`) profile instead of `--profile v1` (`--profile v1` remains available for legacy packs).
 - `phonon verify` now recomputes and checks `pack_id` (BLAKE3-128 over the canonical header JSON) in addition to section dual hashes, bounds, and canonical header serialization.
 - Clarified Format v2 spec (`docs/spec/phonon-format-v2.md`) on drafter codebook host-RAM pinning by tensor name (preserving v2.0.0 pack compatibility) and the explicit `1.0` default for `output_multiplier`.

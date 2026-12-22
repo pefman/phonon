@@ -255,6 +255,59 @@ impl EngineWeights {
     }
 
     /// Hint to the OS to drop file-backed page cache for the ngram mmap section.
+    pub fn advise_willneed_section(&self, name: &str) {
+        #[cfg(unix)]
+        if let Some(f) = self.pack_file() {
+            use std::os::unix::io::AsRawFd;
+            if let Some(sec) = self.pack.header().sections.iter().find(|s| s.name == name) {
+                unsafe {
+                    libc::posix_fadvise(
+                        f.as_raw_fd(),
+                        sec.offset as libc::off_t,
+                        sec.size as libc::off_t,
+                        libc::POSIX_FADV_WILLNEED,
+                    );
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = name;
+    }
+
+    pub fn advise_sequential_range(&self, offset: u64, len: u64) {
+        #[cfg(unix)]
+        if let Some(f) = self.pack_file() {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::posix_fadvise(
+                    f.as_raw_fd(),
+                    offset as libc::off_t,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_SEQUENTIAL,
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (offset, len);
+    }
+
+    pub fn advise_dontneed_range(&self, offset: u64, len: u64) {
+        #[cfg(unix)]
+        if let Some(f) = self.pack_file() {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::posix_fadvise(
+                    f.as_raw_fd(),
+                    offset as libc::off_t,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (offset, len);
+    }
+
     pub fn advise_dontneed_ngram(&self) {
         if self.mlocked_ngram_bytes > 0 {
             return;
