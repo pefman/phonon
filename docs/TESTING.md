@@ -150,3 +150,33 @@ Verified in `xtask/src/quality.rs` (`cargo xtask quality [--v1 PATH] [--v2 PATH]
 - **2026-12-21:** Replaced the initial v0.2.0 golden gates (T1 192/192 exact tokens, T2 0.25 nats across all steps incl. post-divergence, T3 108/108 preview pairs, T3b 0.25 across all 40 layers) with the active G1a–G1e, G2 (`check_logprobs_close` + prefix ≥ 10), G3 (shared-context logprob mean/max), G4 (early router L00/L01 ≤ 0.10), and G5 (full-depth diagnostics) table above, based on the measured 40-layer W4A4 1-ULP sensitivity floor and industry practice. Superseded tier table retained for history in `docs/superpowers/specs/2026-12-21-phase2-engine-design.md §6`.
 - **2026-12-21:** Added §6 Agent harness gate (`scripts/harness-test.sh`, `pi` + `opencode`, thinking on/off, default minimal system prompt with optional `--full-prompt`) as an advisory gate in v0.5.1.
 - **2026-12-22:** Recalibrated Format v2 Gate Q1 thresholds (`KLD <= 0.052`, `Top-1 >= 93.5%`, `PPL ratio <= 1.010`, replacing the initial pre-measurement `0.015` / `97.5%` draft limits) based on the measured 40-layer MoE sensitivity controls (v1 BF16-KV vs NVFP4-KV: KLD `0.0427` / Top-1 `94.75%`; single layer-0 1-ULP flip: KLD `0.0467` / Top-1 `95.20%`; full v2: KLD `0.0466-0.0470` / Top-1 `94.57-94.61%` / PPL `0.9922-0.9936`), and added Gate Q2 greedy task-accuracy check (`tests/quality/tasks.json`, 30 tasks, pass if `v2 >= v1 - 1`). Owner-approved 2026-12-22.
+
+## 8. Standard eval subsets, G-24 golden, and CI coverage
+
+### Pre-registered thresholds (fixed 2026-12-22)
+
+Every release candidate is compared paired against the v2.0.0 baseline on the same GPU card:
+
+| Gate | Command | Pass rule |
+|---|---|---|
+| **GSM8K-500** | `cargo xtask eval --model <pack> --tokenizer <dir> --suite gsm8k500 --baseline <json>` | Paired accuracy Δ ≥ **−3.0 pp** |
+| **MMLU-1140** | `cargo xtask eval --model <pack> --tokenizer <dir> --suite mmlu1140 --baseline <json>` | Paired accuracy Δ ≥ **−2.0 pp** |
+| **G-24 golden** | `cargo xtask golden-g24 --trace <dir> --model <pack> --tokenizer <dir>` | Teacher-forced top-1 ≥ **93.0%** overall, ≥ **90.0%** per domain, median first-divergence ≥ **16** tokens |
+| **Q1 / Q2** | `cargo xtask quality ...` | Unchanged (KLD ≤ 0.052, top-1 ≥ 93.5%, PPL ratio ≤ 1.010; Q2 ≥ v1 − 1) |
+
+- Fixed item ID lists are committed in `tests/eval/gsm8k-500.json` and `tests/eval/mmlu-1140.json` (sorted by `SHA-256(item_id + "phonon-eval-1")`).
+- Fixed 24-prompt G-24 specification is committed in `tests/golden/g24-prompts.json` (4 prompts × 6 domains: chat, code, math, multilingual, JSON/tool call, long context 4K–32K; first 3 match the original 3-prompt golden suite).
+- **Miss policy:** one re-run is allowed only for a documented infrastructure fault (GPU busy, OOM kill, crash) with the faulty log preserved. Otherwise the miss stands: fix the cause and re-run the whole gate, or record an explicit signed waiver in the decision log and release notes. Thresholds are never lowered in the same release as a miss.
+
+### CI coverage (`.github/workflows/ci.yml`)
+
+GitHub-hosted Linux runners have no Blackwell GPU, so CI verifies everything possible without GPU execution:
+- `cargo fmt --all --check`
+- `cargo clippy --workspace --all-targets --release --locked -- -D warnings`
+- `cargo build --release --locked` (real `nvcc` CUDA kernel compilation for `sm_120a`)
+- `cuobjdump --list-elf target/release/phonon | grep -q 'sm_120'` (guards against PTX-only fallback)
+- `cargo test --release --locked -p phonon-kernels -p phonon-engine -p phonon-server --no-run` (compiles all GPU crate tests so they cannot rot)
+- `cargo test --release --locked --workspace --exclude phonon-kernels --exclude phonon-engine --exclude phonon-server`
+- `cargo test --release --locked -p phonon-engine -p phonon-server --lib host_` (runs pure-logic host tests inside the GPU crates)
+
+Numerics, speed, and golden/eval gates remain on the local GPU gate and community benchmark submissions.

@@ -1,5 +1,5 @@
-# Basic CI: formatting, release build with real CUDA kernels (nvcc, sm_120),
-# and the unit/integration tests that need neither a GPU nor a model pack.
+# Basic CI: formatting, clippy, release build with real CUDA kernels (nvcc, sm_120),
+# cubin verification, compiling all GPU crate tests, and running host-only tests.
 # GitHub runners have no GPU; GPU and pack tests run on the local test gate
 # (see docs/TESTING.md).
 
@@ -18,7 +18,7 @@ env:
 
 jobs:
   build-test:
-    name: build + host tests (Linux, CUDA toolkit, no GPU)
+    name: build + lint + host tests (Linux, CUDA toolkit, no GPU)
     # Pinned: NVIDIA ships the CUDA apt repo per Ubuntu release.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -26,23 +26,41 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install CUDA toolkit (nvcc, cudart, cublas)
+      - name: Install CUDA toolkit (nvcc, cudart, cublas, cuobjdump)
         run: |
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cuda-nvcc-$CUDA_VERSION cuda-cudart-dev-$CUDA_VERSION libcublas-dev-$CUDA_VERSION
-          CUDA_HOME=/usr/local/cuda-${CUDA_VERSION/-/.}
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-$CUDA_VERSION \
+            cuda-cudart-dev-$CUDA_VERSION \
+            libcublas-dev-$CUDA_VERSION \
+            cuda-cuobjdump-$CUDA_VERSION
+          CUDA_DOT=$(echo "$CUDA_VERSION" | tr - .)
+          CUDA_HOME="/usr/local/cuda-$CUDA_DOT"
           echo "$CUDA_HOME/bin" >> "$GITHUB_PATH"
           echo "NVCC=$CUDA_HOME/bin/nvcc" >> "$GITHUB_ENV"
           "$CUDA_HOME/bin/nvcc" --version
       - name: Format
         run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --release --locked -- -D warnings
       - name: Build (release)
         run: cargo build --release --locked
-      - name: Tests (no GPU, no model pack)
+      - name: Verify sm_120 cubin embedded
+        run: |
+          cuobjdump --list-elf target/release/phonon | grep -q 'sm_120'
+      - name: Compile GPU crate tests (no-run)
+        run: >-
+          cargo test --release --locked
+          -p phonon-kernels -p phonon-engine -p phonon-server --no-run
+      - name: Tests (non-GPU crates)
         run: >-
           cargo test --release --locked --workspace
           --exclude phonon-kernels --exclude phonon-engine --exclude phonon-server
+      - name: Host-only tests inside GPU crates
+        run: >-
+          cargo test --release --locked
+          -p phonon-engine -p phonon-server --lib host_

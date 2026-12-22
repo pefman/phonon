@@ -379,7 +379,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_effort_and_conflicts() {
+    fn host_resolves_effort_and_conflicts() {
         assert_eq!(
             resolve_effort(None, None, true).unwrap(),
             ReasoningEffort::High
@@ -413,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_thinking_on_and_off_generation_prompts() {
+    fn host_renders_thinking_on_and_off_generation_prompts() {
         let msgs = vec![ChatMessage::text("user", "Hello!")];
 
         let on = render_qwen4_prompt(
@@ -444,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_tools_and_reorders_tool_results() {
+    fn host_renders_tools_and_reorders_tool_results() {
         let tools = vec![json!({
             "type": "function",
             "function": {
@@ -530,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_content_part_arrays() {
+    fn host_renders_content_part_arrays() {
         let msg: ChatMessage = serde_json::from_str(
             r#"{"role":"user","content":[{"type":"text","text":"Hello "},{"type":"text","text":"world"}]}"#,
         )

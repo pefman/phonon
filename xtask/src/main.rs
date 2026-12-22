@@ -5,6 +5,7 @@
 //!   cargo xtask golden [--trace DIR] [--model PATH] [--tokenizer DIR] [--kv-cache nvfp4|bf16]
 
 mod bench;
+mod eval;
 mod golden;
 mod quality;
 
@@ -20,6 +21,20 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("bench") => bench_cmd(&args[1..]),
         Some("golden") => golden_cmd(&args[1..]),
+        Some("eval") => match eval::run_eval(&repo_root(), &args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("xtask eval: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("golden-g24") => match eval::run_golden_g24(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("xtask golden-g24: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("quality") => match quality::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

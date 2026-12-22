@@ -110,13 +110,13 @@ mod resolve_tests {
     }
 
     #[test]
-    fn explicit_tokenizer_wins() {
+    fn host_explicit_tokenizer_wins() {
         let r = resolve_tokenizer_dir(Some(Path::new("/x/tok")), Path::new("/y/m.phonon")).unwrap();
         assert_eq!(r, Path::new("/x/tok"));
     }
 
     #[test]
-    fn falls_back_to_model_directory() {
+    fn host_falls_back_to_model_directory() {
         let d = tmp("found");
         std::fs::write(d.join("tokenizer.json"), "{}").unwrap();
         let r = resolve_tokenizer_dir(None, &d.join("m.phonon")).unwrap();
@@ -125,7 +125,7 @@ mod resolve_tests {
     }
 
     #[test]
-    fn missing_tokenizer_is_a_clear_error() {
+    fn host_missing_tokenizer_is_a_clear_error() {
         let d = tmp("missing");
         let e = resolve_tokenizer_dir(None, &d.join("m.phonon")).unwrap_err();
         assert!(

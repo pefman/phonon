@@ -897,7 +897,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slab_math_for_qwen4_layout() {
+    fn host_slab_math_for_qwen4_layout() {
         let layout = ExpertSlotLayout::for_dims(2048, 512);
         assert_eq!(layout.stride_bytes, 1_769_472);
         assert_eq!(

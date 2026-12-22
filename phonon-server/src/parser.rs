@@ -434,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn trims_crlf_after_think() {
+    fn host_trims_crlf_after_think() {
         let mut p = OutputParser::new("req-crlf", true, vec![]);
         let a = p.feed("Reasoning.</think>\r\n\r\nAnswer.");
         let b = p.finish();
@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn splits_pre_opened_thinking_and_answer() {
+    fn host_splits_pre_opened_thinking_and_answer() {
         let mut p = OutputParser::new("req1", true, vec![]);
         let a = p.feed("Let me think about France.</think>\n\nThe capital of France is Paris.");
         let b = p.finish();
@@ -453,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_thinking_off_without_reasoning() {
+    fn host_parses_thinking_off_without_reasoning() {
         let mut p = OutputParser::new("req2", false, vec![]);
         let a = p.feed("The capital of France is Paris.");
         let b = p.finish();
@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_tool_calls_with_schema_types_and_streaming_byte_by_byte() {
+    fn host_parses_tool_calls_with_schema_types_and_streaming_byte_by_byte() {
         let raw = "Plan: edit file.</think>\nI'll update it now.\n<tool_call>\n<function=edit_file>\n<parameter=path>\n123\n</parameter>\n<parameter=line>\n42\n</parameter>\n<parameter=dry_run>\nfalse\n</parameter>\n<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n</function>\n</tool_call>";
 
         let mut p = OutputParser::new("req3", true, sample_tools());
@@ -496,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_multiple_tool_calls_in_one_turn() {
+    fn host_parses_multiple_tool_calls_in_one_turn() {
         let raw = "</think><tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=b>\n<parameter=y>\nhello\n</parameter>\n</function>\n</tool_call>";
         let mut p = OutputParser::new("req4", true, vec![]);
         let mut calls = p.feed(raw).tool_calls;

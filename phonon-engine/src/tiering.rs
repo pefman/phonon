@@ -690,7 +690,7 @@ mod size_parser_tests {
     use super::parse_size_mib;
 
     #[test]
-    fn parses_plain_and_human_units() {
+    fn host_parses_plain_and_human_units() {
         assert_eq!(parse_size_mib("0").unwrap(), 0);
         assert_eq!(parse_size_mib("1024").unwrap(), 1024);
         assert_eq!(parse_size_mib("512M").unwrap(), 512);
@@ -706,7 +706,7 @@ mod size_parser_tests {
     }
 
     #[test]
-    fn rejects_invalid_sizes() {
+    fn host_rejects_invalid_sizes() {
         assert!(parse_size_mib("").is_err());
         assert!(parse_size_mib("   ").is_err());
         assert!(parse_size_mib("-1G").is_err());

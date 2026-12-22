@@ -4395,7 +4395,7 @@ mod sampling_tests {
     use super::sample_top_p;
 
     #[test]
-    fn sample_top_p_is_deterministic_for_fixed_seed() {
+    fn host_sample_top_p_is_deterministic_for_fixed_seed() {
         let logits = vec![0.1f32, 2.5, 2.4, -1.0, 1.8, 0.0];
         let mut s1 = 42u64;
         let mut s2 = 42u64;

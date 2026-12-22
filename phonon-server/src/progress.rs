@@ -388,14 +388,14 @@ mod tests {
     }
 
     #[test]
-    fn mode_parse() {
+    fn host_mode_parse() {
         assert_eq!(parse_mode("on"), Some(true));
         assert_eq!(parse_mode("off"), Some(false));
         assert_eq!(parse_mode("yes"), None);
     }
 
     #[test]
-    fn prefill_line() {
+    fn host_prefill_line() {
         let l = format_live(&snap(1000, 0, None, 0));
         assert!(l.starts_with("phonon: prefill ["), "{l}");
         assert!(l.contains("1000/2000 tok  50%"), "{l}");
@@ -405,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn prefill_clamps_and_empty() {
+    fn host_prefill_clamps_and_empty() {
         let l = format_live(&snap(5000, 0, None, 0));
         assert!(l.contains("2000/2000 tok 100%"), "{l}");
         let mut s = snap(0, 0, None, 0);
@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_line_and_queue() {
+    fn host_decode_line_and_queue() {
         let l = format_live(&snap(2000, 11, Some(1000), 2));
         assert!(l.contains("decode 11 tok  10.0 tok/s  1.5s"), "{l}");
         assert!(l.ends_with("| 2 queued"), "{l}");
@@ -423,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_live_line() {
+    fn host_batch_live_line() {
         let s = Snapshot {
             queued: 3,
             active: 4,
@@ -444,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_live_line_before_rate() {
+    fn host_batch_live_line_before_rate() {
         let s = Snapshot {
             queued: 0,
             active: 2,
@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn summary_line() {
+    fn host_summary_line() {
         let l = format_summary(
             1024,
             257,
@@ -478,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn handles_queue_and_counters() {
+    fn host_handles_queue_and_counters() {
         let p = Progress::disabled();
         p.set_max_running(4);
         let t1 = p.enqueue();
@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn redraw_interval_is_10hz() {
+    fn host_redraw_interval_is_10hz() {
         assert_eq!(REDRAW.as_millis(), 100);
     }
 }

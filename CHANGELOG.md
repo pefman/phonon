@@ -10,6 +10,8 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 - Clarified Format v2 spec (`docs/spec/phonon-format-v2.md`) on drafter codebook host-RAM pinning by tensor name (preserving v2.0.0 pack compatibility) and the explicit `1.0` default for `output_multiplier`.
 
 ### Added
+- Standard quality evaluation harnesses (`cargo xtask eval` for fixed GSM8K-500 and MMLU-1140 subsets; `cargo xtask golden-g24` and `scripts/capture_golden_g24.py` for 24-prompt × 128-token top-20 logprob golden grading) with pre-registered thresholds in `docs/TESTING.md`.
+- CI now runs `cargo clippy`, verifies embedded `sm_120` cubins via `cuobjdump`, compiles all GPU crate tests (`--no-run`), and runs 28 `host_`-prefixed pure-logic tests inside `phonon-engine` and `phonon-server`.
 - **Community benchmark submissions** (`scripts/bench.py --submit`, profile `community-1`, schema `phonon-community-bench/1`): runs the fixed standard + batching benchmark profile plus three output-correctness checks (30 Q2 tasks, 3/3 DFlash on/off identity, and 6-prompt reference prefix check), prints the allowlisted JSON for review, and writes a submission under `benchmarks/community/<gpu-slug>/`.
 - Automated community benchmark PR validation workflow (`.github/workflows/community-bench.yml`), validator (`scripts/community_validate.py`), aggregated table generator (`scripts/community_table.py` -> `benchmarks/community/README.md`), and contributor guide (`CONTRIBUTING.md`).
 - Separate timestamped server logs under `logs/server/` for test and benchmark runs (`scripts/logrun.sh`, `scripts/bench.py`, `tests/harness/run_harness.py`), keeping server output out of `logs/test-runs.log`.

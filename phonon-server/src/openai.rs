@@ -194,7 +194,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deserializes_minimal_and_full_requests() {
+    fn host_deserializes_minimal_and_full_requests() {
         let minimal: ChatCompletionRequest =
             serde_json::from_str(r#"{"messages":[{"role":"user","content":"Hi"}]}"#).unwrap();
         assert_eq!(minimal.messages.len(), 1);
@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn serializes_chunk_without_null_delta_fields() {
+    fn host_serializes_chunk_without_null_delta_fields() {
         let chunk = ChatCompletionChunk {
             id: "chatcmpl-1".into(),
             object: "chat.completion.chunk",
@@ -242,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn serializes_models_and_health_with_context() {
+    fn host_serializes_models_and_health_with_context() {
         let models = ModelsResponse {
             object: "list",
             data: vec![ModelObject {
