@@ -1,6 +1,6 @@
 //! Live GPU integration smoke test for phonon-server (/health, /v1/models, /v1/chat/completions JSON + SSE).
 //!
-//! Run serially on RTX 5080 (with no other GPU server running):
+//! Run serially on RTX 5080 (with the GPU idle):
 //!   cargo test --release -p phonon-server --test live_server -- --ignored --nocapture
 
 use std::path::Path;

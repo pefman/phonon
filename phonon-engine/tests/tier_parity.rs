@@ -57,7 +57,7 @@ fn make_l0_plan(vram: &[usize], ram: &[usize]) -> TierPlan {
 }
 
 #[test]
-#[ignore = "uses RTX 5080 + 44 GiB real pack; run serially with no other GPU server running"]
+#[ignore = "uses RTX 5080 + 44 GiB real pack; run serially with the GPU idle"]
 fn moe_layer0_tier_invariance_is_bit_identical() {
     let _guard = REAL_PACK_LOCK.lock().unwrap();
     if !phonon_kernels::has_cuda() {

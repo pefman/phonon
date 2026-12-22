@@ -42,7 +42,7 @@ fn lcg(state: &mut u64) -> f32 {
     bits * 2.0 - 1.0
 }
 
-// ---------- CPU-ONLY TESTS (always safe even when another server is using the GPU) ----------
+// ---------- CPU-ONLY TESTS (always safe no GPU required) ----------
 
 #[test]
 fn bucketing_groups_experts_and_preserves_slots() {

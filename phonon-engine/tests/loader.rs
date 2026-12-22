@@ -213,7 +213,7 @@ fn loader_placement_synthetic() {
 }
 
 #[test]
-#[ignore = "opens the 44 GiB real pack; run serially with no other GPU server running"]
+#[ignore = "opens the 44 GiB real pack; run serially with the GPU idle"]
 fn loader_real_pack_counts() {
     let _guard = REAL_PACK_LOCK.lock().unwrap();
     let pack_path = repo_root().join("models/packs/qwen4-35b-a3b-nvfp4.phonon");

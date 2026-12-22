@@ -35,7 +35,7 @@ fn greedy_sampler_and_hook_bus_unit() {
 }
 
 #[test]
-#[ignore = "loads the 44 GiB real pack onto the RTX 5080; run serially outside app.slice with no other GPU server running"]
+#[ignore = "loads the 44 GiB real pack onto the RTX 5080; run serially outside app.slice with the GPU idle"]
 fn engine_real_pack_smoke() {
     let _guard = REAL_PACK_LOCK.lock().unwrap();
     let root = repo_root();

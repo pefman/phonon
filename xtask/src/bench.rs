@@ -814,7 +814,7 @@ mod tests {
             ("CPU", "Intel i7-14700K".to_string()),
             ("Threads", "28".to_string()),
             ("RAM", "62.5 GiB".to_string()),
-            ("Kernel", "6.x-linux".to_string()),
+            ("Kernel", "6.12.0-linux".to_string()),
             ("CUDA toolkit", "13.5".to_string()),
             ("Recorded", "2026-12-21".to_string()),
         ];

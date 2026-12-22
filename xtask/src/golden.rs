@@ -996,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "runs full 3x64 golden suite on RTX 5080; run serially outside app.slice with no other GPU server running"]
+    #[ignore = "runs full 3x64 golden suite on RTX 5080; run serially outside app.slice with the GPU idle"]
     fn golden_harness_selftest() {
         let root = repo_root();
         let pack = root.join("models/packs/qwen4-35b-a3b-nvfp4.phonon");

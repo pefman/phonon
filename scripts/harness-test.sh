@@ -16,9 +16,4 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PHONON_REPO_ROOT="$REPO_ROOT"
 
-if pgrep -af 'other-gpu-server' >/dev/null 2>&1; then
-  echo "ERROR: another GPU server is running; stop it before running GPU harness tests." >&2
-  exit 1
-fi
-
 exec python3 "$REPO_ROOT/tests/harness/run_harness.py" "$@"

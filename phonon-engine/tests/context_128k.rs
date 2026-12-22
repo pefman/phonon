@@ -1,6 +1,6 @@
 //! 128K context prefill & decode verification (v0.5.0, PLAN.md §7 & §9.3).
 //!
-//! Run serially on the RTX 5080 (with no other GPU server running):
+//! Run serially on the RTX 5080 (with the GPU idle):
 //!   cargo test --release -p phonon-engine --test context_128k -- --ignored --nocapture
 
 use std::path::Path;

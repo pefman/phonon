@@ -79,7 +79,7 @@ kit's `out/run1-offloader-bug/` on the capture instance, not here.
 ### Regenerating
 
 Kit: `golden/` (gitignored) — `run.sh` + `capture.py` + README. On any
-sm_120 box with ≥28 GiB VRAM (or the 16 GiB local route with no other GPU server running,
+sm_120 box with ≥28 GiB VRAM (or the 16 GiB local route with the GPU idle,
 TTY/SSH outside app.slice — see AGENTS.md Environment facts):
 
 ```sh
