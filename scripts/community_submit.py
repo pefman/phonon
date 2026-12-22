@@ -207,16 +207,29 @@ def collect_community_hardware(ram_channels_override: int | None = None) -> tupl
     return gpu, cpu, ram, os_info
 
 
-def check_gpu_idle() -> list[str]:
+def check_gpu_idle() -> tuple[list[str], list[str]]:
+    """Return (blocking_apps, advisory_apps). Small browser gpu-process (<512 MiB) warns; anything else blocks."""
+    blocking: list[str] = []
+    advisory: list[str] = []
     try:
         out = subprocess.check_output(
             ['nvidia-smi', '--query-compute-apps=pid,process_name,used_memory', '--format=csv,noheader'],
             text=True,
             timeout=5,
         ).strip()
-        return [l.strip() for l in out.splitlines() if l.strip()]
+        for raw in out.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            m = re.search(r'(\d+)\s*MiB', line)
+            mib = int(m.group(1)) if m else 9999
+            if '--type=gpu-process' in line and mib < 512:
+                advisory.append(f'browser gpu-process ({mib} MiB)')
+            else:
+                blocking.append(line)
     except Exception:
-        return []
+        pass
+    return blocking, advisory
 
 
 def check_git_release_state(release_tag: str | None, dry_run: bool) -> tuple[str, str]:
@@ -463,10 +476,12 @@ def run_community_submit(bench_mod: Any, args: Any) -> int:
         print(f'[submit:dry-run] would write benchmarks/community/{slug}/{date_utc}-v{version}-{sub_id}.json')
         return 0
 
-    busy = check_gpu_idle()
-    if busy:
+    blocking, advisory = check_gpu_idle()
+    for a in advisory:
+        print(f'[submit] WARNING: desktop process holds GPU memory: {a} (close browsers for best results)', file=sys.stderr)
+    if blocking:
         print('[submit] ERROR: GPU is not idle (other compute apps running):', file=sys.stderr)
-        for b in busy:
+        for b in blocking:
             print(f'  {b}', file=sys.stderr)
         return 1
 
@@ -495,10 +510,10 @@ def run_community_submit(bench_mod: Any, args: Any) -> int:
             print(f'[submit] captured reference outputs -> {ref_p}', flush=True)
             return 0
 
-        p512, _ = bench_mod.calibrate_exact_prompt(port1, 512, seed + 1, bench_mod.PP_INSTRUCTION, local_tok)
+        p512, _ = bench_mod.calibrate_exact_prompt(port1, 512, seed + 1, "Summarize the key point.", local_tok)
         p1024, _ = bench_mod.calibrate_exact_prompt(port1, 1024, seed + 2, bench_mod.TG_INSTRUCTION, local_tok)
-        p2048, _ = bench_mod.calibrate_exact_prompt(port1, 2048, seed + 3, bench_mod.PP_INSTRUCTION, local_tok)
-        p8192_pp, _ = bench_mod.calibrate_exact_prompt(port1, 8192, seed + 4, bench_mod.PP_INSTRUCTION, local_tok)
+        p2048, _ = bench_mod.calibrate_exact_prompt(port1, 2048, seed + 3, "Summarize the key systems trade-off.", local_tok)
+        p8192_pp, _ = bench_mod.calibrate_exact_prompt(port1, 8192, seed + 4, "State the main conclusion.", local_tok)
         p8192_tg, _ = bench_mod.calibrate_exact_prompt(port1, 8192, seed + 5, bench_mod.TG_INSTRUCTION, local_tok)
 
         wl_specs = [
@@ -577,7 +592,7 @@ def run_community_submit(bench_mod: Any, args: Any) -> int:
         p1024_b, _ = bench_mod.calibrate_exact_prompt(port3, 1024, seed + 2, bench_mod.TG_INSTRUCTION, local_tok)
         for c_level, n_reqs in ((1, 5), (2, 10), (4, 20)):
             print(f'[submit] running batch-c{c_level} ({n_reqs} requests)...', flush=True)
-            cr = bench_mod.run_concurrency_level(port3, p1024_b, 256, c_level, n_reqs, seed, vram_hwm)
+            cr = bench_mod.run_concurrency_workload(port3, p1024_b, 256, c_level, n_reqs, seed, vram_hwm)
             agg = cr['agg_output_tok_s']
             # Store aggregate throughput as median/mean with per-user CV
             results[f'batch-c{c_level}'] = {
