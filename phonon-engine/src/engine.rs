@@ -22,8 +22,10 @@ use crate::loader::{EngineWeights, KvMode, PlacementOpts};
 use crate::moe::{ExpertProjView, eval_w4a4_expert, topk_softmax};
 use crate::moe_gpu::{ExpertSlotLayout, MoeWorkspace};
 use crate::dflash2::{
-    DFLASH2_DEFAULT_BLOCK, DFLASH2_MAX_BLOCK, DFLASH2_MIN_BLOCK, DFlash2Runtime, DFlash2Stats,
-    DFlash2WeightsGpu, SoloDFlashState, speculative_accept_deterministic,
+    DFLASH2_COOLDOWN_INIT, DFLASH2_COOLDOWN_MAX, DFLASH2_COOLDOWN_WARM_TAPS,
+    DFLASH2_DEFAULT_BLOCK, DFLASH2_INITIAL_MIN_AL, DFLASH2_MAX_BLOCK, DFLASH2_MIN_BLOCK,
+    DFlash2Runtime, DFlash2Stats, DFlash2WeightsGpu, SoloDFlashState,
+    speculative_accept_deterministic,
 };
 use crate::mtp::{
     MTP_MAX_DRAFT, MtpRuntime, MtpStats, MtpWeightsGpu, logits_to_top_p_probs, sample_from_probs,
@@ -251,6 +253,10 @@ pub struct Engine {
     dflash: Option<DFlash2Runtime>,
     dflash_last_captured_len: usize,
     dflash_last_captured_end_pos: usize,
+    /// Rolling steady-state T=1 decode step wall-clock time (ms) measured on this engine.
+    dflash_t1_ms_ema: f64,
+    /// Number of T=1 decode steps timed so far (first 2 skipped to avoid CUDA-graph capture noise).
+    dflash_t1_samples: usize,
 }
 
 impl Engine {
@@ -967,6 +973,8 @@ impl Engine {
             dflash: dflash_runtime,
             dflash_last_captured_len: 0,
             dflash_last_captured_end_pos: 0,
+            dflash_t1_ms_ema: 0.0,
+            dflash_t1_samples: 0,
         };
 
         // Optional --calibrate startup pass (prefill-only on ~40 mixed tokens before allocating slabs).
@@ -5274,12 +5282,11 @@ impl Engine {
             let df = self.dflash.as_mut().unwrap();
             df.ingest_taps_from_buf(cap_len, end_pos, &chain.stream)?;
         }
-        Ok(SoloDFlashState {
+        Ok(SoloDFlashState::new(
             slot_id,
-            kv_pos: end_pos,
-            kv_valid_start: end_pos.saturating_sub(cap_len),
-            pending_ctx_len: 0,
-        })
+            end_pos,
+            end_pos.saturating_sub(cap_len),
+        ))
     }
 
     pub fn dflash_solo_decode_step(
@@ -5320,16 +5327,52 @@ impl Engine {
             .saturating_sub(self.slots[slot_id].pos_cursor);
         let q_len = block_cfg.min(max_emit).min(seq_room);
 
-        if q_len <= 1 {
+        if q_len <= 1 || state.cooldown_remaining > 0 {
+            let t1_start = Instant::now();
             let outs = self.decode_batch_step(&[(slot_id, last_emitted)], is_greedy)?;
+            let t1_ms = t1_start.elapsed().as_secs_f64() * 1000.0;
+            self.dflash_t1_samples += 1;
+            if self.dflash_t1_samples >= 3 {
+                if self.dflash_t1_ms_ema == 0.0 {
+                    self.dflash_t1_ms_ema = t1_ms;
+                } else {
+                    self.dflash_t1_ms_ema = 0.8 * self.dflash_t1_ms_ema + 0.2 * t1_ms;
+                }
+            }
             let (tid, lp) =
                 Self::sample_step_out(outs.into_iter().next().unwrap(), sampling, rng_state);
+            let end_pos = self.slots[slot_id].pos_cursor;
             state.pending_ctx_len = 0;
-            state.kv_pos = self.slots[slot_id].pos_cursor;
+            state.kv_pos = end_pos;
+            stats.t1_fallback_steps += 1;
+            stats.total_tokens_emitted += 1;
+
+            if state.cooldown_remaining > 0 {
+                state.cooldown_remaining -= 1;
+                // Warm the drafter KV ring with the last few T=1 taps right before re-probing.
+                if state.cooldown_remaining < DFLASH2_COOLDOWN_WARM_TAPS {
+                    if let (Some(chain), Some(df)) = (self.chain_ws.as_ref(), self.dflash.as_mut())
+                    {
+                        df.ingest_taps_from_buf(1, end_pos, &chain.stream)?;
+                        if state.ctx_ingested_during_cooldown == 0 {
+                            state.kv_valid_start = end_pos.saturating_sub(1);
+                        }
+                        state.ctx_ingested_during_cooldown += 1;
+                    }
+                }
+                if state.cooldown_remaining == 0 {
+                    state.active_steps = 0;
+                    state.ema_spec_ms_per_tok = 0.0;
+                    state.ema_al = 0.0;
+                    state.ctx_ingested_during_cooldown = 0;
+                    state.is_probe = true;
+                }
+            }
             return Ok(vec![(tid, lp, vec![(tid, lp)])]);
         }
 
         let k = q_len - 1;
+        let step_t0 = Instant::now();
         let anchor_emb = self.embed(&[last_emitted])?;
         let vocab_size = self.reg.dims.vocab_size;
 
@@ -5443,10 +5486,61 @@ impl Engine {
         let n_kept = accepted + 1;
         state.pending_ctx_len = n_kept;
 
+        let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+        let n_emit = emitted.len().max(1);
+        let ms_per_tok = step_ms / (n_emit as f64);
+
         stats.draft_steps += 1;
         stats.draft_tokens_proposed += k;
         stats.draft_tokens_accepted += accepted;
         stats.total_tokens_emitted += emitted.len();
+
+        state.active_steps += 1;
+        if state.active_steps == 1 {
+            state.ema_spec_ms_per_tok = ms_per_tok;
+            state.ema_al = n_emit as f64;
+        } else {
+            state.ema_spec_ms_per_tok = 0.65 * state.ema_spec_ms_per_tok + 0.35 * ms_per_tok;
+            state.ema_al = 0.65 * state.ema_al + 0.35 * (n_emit as f64);
+        }
+
+        // Adaptive gating: if drafting is slower than fast T=1 decode, pause and re-probe later.
+        let should_pause = if self.dflash_t1_ms_ema > 0.0 {
+            if state.is_probe && state.active_steps == 1 {
+                // Fast 1-step abort on post-cooldown probes that clearly lose to T=1.
+                ms_per_tok > self.dflash_t1_ms_ema * 1.12
+            } else if state.active_steps == 2 {
+                // Early abort at step 2 only when clearly slower than T=1.
+                state.ema_spec_ms_per_tok > self.dflash_t1_ms_ema * 1.18
+            } else if state.active_steps >= 3 {
+                // Steady-state check with small hysteresis margin so profitable workloads stay on.
+                state.ema_spec_ms_per_tok > self.dflash_t1_ms_ema * 1.06
+            } else {
+                false
+            }
+        } else {
+            // Before any T=1 baseline has been timed on this engine: pause only if AL is clearly low.
+            (state.active_steps == 2 && state.ema_al < 2.35)
+                || (state.active_steps >= 3 && state.ema_al < DFLASH2_INITIAL_MIN_AL)
+        };
+
+        if should_pause {
+            if self.dflash_t1_ms_ema == 0.0 {
+                // First calibration cooldown: 16 T=1 steps measures steady-state T=1 speed.
+                state.cooldown_remaining = 16;
+                state.next_cooldown = DFLASH2_COOLDOWN_INIT;
+            } else {
+                state.cooldown_remaining = state.next_cooldown;
+                state.next_cooldown = (state.next_cooldown * 2).min(DFLASH2_COOLDOWN_MAX);
+            }
+            state.ctx_ingested_during_cooldown = 0;
+            state.pending_ctx_len = 0;
+            state.is_probe = false;
+            stats.adaptive_pauses += 1;
+        } else if state.active_steps >= 4 {
+            state.is_probe = false;
+            state.next_cooldown = DFLASH2_COOLDOWN_INIT;
+        }
 
         Ok(emitted)
     }

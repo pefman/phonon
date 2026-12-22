@@ -32,6 +32,13 @@ pub const DFLASH2_MAX_BLOCK: usize = 8;
 pub const DFLASH2_DEFAULT_BLOCK: usize = 4;
 pub const DFLASH2_CTX_CHUNK: usize = 64;
 
+/// Adaptive DFlash 2 cooldown constants.
+pub const DFLASH2_COOLDOWN_INIT: usize = 32;
+pub const DFLASH2_COOLDOWN_MAX: usize = 128;
+pub const DFLASH2_COOLDOWN_WARM_TAPS: usize = 2;
+/// Fallback AL threshold before any T=1 baseline step has been timed on this engine.
+pub const DFLASH2_INITIAL_MIN_AL: f64 = 2.60;
+
 /// Cumulative statistics for DFlash 2 speculative decoding.
 #[derive(Debug, Clone, Default)]
 pub struct DFlash2Stats {
@@ -39,6 +46,8 @@ pub struct DFlash2Stats {
     pub draft_tokens_proposed: usize,
     pub draft_tokens_accepted: usize,
     pub total_tokens_emitted: usize,
+    pub t1_fallback_steps: usize,
+    pub adaptive_pauses: usize,
     pub draft_ms: f64,
     pub verify_ms: f64,
     pub rollback_ms: f64,
@@ -50,7 +59,7 @@ impl DFlash2Stats {
         if self.draft_steps == 0 {
             0.0
         } else {
-            self.total_tokens_emitted as f64 / self.draft_steps as f64
+            (self.draft_steps + self.draft_tokens_accepted) as f64 / self.draft_steps as f64
         }
     }
 
@@ -178,18 +187,50 @@ impl DFlash2WeightsGpu {
     }
 }
 
-/// Per-solo-slot dynamic DFlash 2 cursor state (used by phonon-server scheduler).
+/// Per-solo-slot dynamic DFlash 2 cursor & adaptive gating state.
 #[derive(Debug, Clone)]
 pub struct SoloDFlashState {
     pub slot_id: usize,
     /// Number of context tokens already ingested into kv_ring.
     pub kv_pos: usize,
     /// Earliest position in kv_ring containing valid K/V for this slot (0 after full prefill,
-    /// or resume position if resumed after a batch pause).
+    /// or resume position if resumed after a batch/adaptive pause).
     pub kv_valid_start: usize,
     /// Number of newly accepted target tokens sitting at taps_dev[0..pending_ctx_len]
     /// waiting to be ingested on the next draft pass.
     pub pending_ctx_len: usize,
+    /// Remaining fast T=1 decode steps before re-probing DFlash 2 (0 = active drafting).
+    pub cooldown_remaining: usize,
+    /// Next cooldown window length on an unprofitable probe (exponential backoff up to DFLASH2_COOLDOWN_MAX).
+    pub next_cooldown: usize,
+    /// Consecutive draft+verify steps in the current active window.
+    pub active_steps: usize,
+    /// Exponential moving average of wall-clock ms per emitted token while drafting.
+    pub ema_spec_ms_per_tok: f64,
+    /// Exponential moving average of tokens emitted per draft+verify step.
+    pub ema_al: f64,
+    /// Count of trailing T=1 taps already ingested into kv_ring to warm the upcoming probe.
+    pub ctx_ingested_during_cooldown: usize,
+    /// True when the current active window is a post-cooldown re-probe (allows 1-step fast abort).
+    pub is_probe: bool,
+}
+
+impl SoloDFlashState {
+    pub fn new(slot_id: usize, kv_pos: usize, kv_valid_start: usize) -> Self {
+        Self {
+            slot_id,
+            kv_pos,
+            kv_valid_start,
+            pending_ctx_len: 0,
+            cooldown_remaining: 0,
+            next_cooldown: DFLASH2_COOLDOWN_INIT,
+            active_steps: 0,
+            ema_spec_ms_per_tok: 0.0,
+            ema_al: 0.0,
+            ctx_ingested_during_cooldown: 0,
+            is_probe: false,
+        }
+    }
 }
 
 /// Full DFlash 2 runtime: weights, 10 MiB KV ring, scratch workspace, and
@@ -222,6 +263,9 @@ pub struct DFlash2Runtime {
     pub selected_scores_dev: DeviceBuf,
     /// Precomputed target embedding of mask_token_id [H].
     pub mask_emb_host: Vec<f32>,
+    /// Reusable pinned host buffers for zero-alloc async H2D anchor upload and D2H draft download.
+    pub anchor_pinned: MappedPinnedBuf,
+    pub selected_ids_pinned: MappedPinnedBuf,
     /// Single pre-verify GDN snapshot per layer (62.8 MiB total across 30 GDN layers).
     pub gdn_snap_conv: Vec<Option<DeviceBuf>>,
     pub gdn_snap_ssm: Vec<Option<DeviceBuf>>,
@@ -279,7 +323,21 @@ impl DFlash2Runtime {
         let taps_tokens = max_taps_tokens.max(max_b);
         let taps_dev = alloc_bytes(taps_tokens * num_taps * h * 4).map_err(map_err)?;
         let taps_sub_dev = alloc_bytes(DFLASH2_CTX_CHUNK * num_taps * h * 4).map_err(map_err)?;
-        let noise_emb_dev = alloc_bytes(max_b * h * 4).map_err(map_err)?;
+        let mut noise_emb_dev = alloc_bytes(max_b * h * 4).map_err(map_err)?;
+        // Pre-fill mask embeddings at slots 1..max_b once so draft_block only uploads slot 0 (anchor).
+        {
+            let mut mask_block = Vec::with_capacity((max_b - 1) * h);
+            for _ in 1..max_b {
+                mask_block.extend_from_slice(&mask_emb_host);
+            }
+            let mask_bytes = unsafe {
+                std::slice::from_raw_parts(mask_block.as_ptr() as *const u8, mask_block.len() * 4)
+            };
+            copy_h2d_async(&mut noise_emb_dev, h * 4, mask_bytes, stream).map_err(map_err)?;
+            stream_sync(stream).map_err(map_err)?;
+        }
+        let anchor_pinned = alloc_pinned_mapped_bytes(h * 4).map_err(map_err)?;
+        let selected_ids_pinned = alloc_pinned_mapped_bytes(max_m * 4).map_err(map_err)?;
         let final_out_dev = alloc_bytes(max_b * h * 4).map_err(map_err)?;
         let mask_hidden_dev = alloc_bytes(max_m * h * 4).map_err(map_err)?;
         let verify_logits_dev = alloc_bytes(max_b * vocab_size * 4).map_err(map_err)?;
@@ -370,6 +428,8 @@ impl DFlash2Runtime {
             selected_ids_dev,
             selected_scores_dev,
             mask_emb_host,
+            anchor_pinned,
+            selected_ids_pinned,
             gdn_snap_conv,
             gdn_snap_ssm,
             gdn_replay_qkv,
@@ -448,15 +508,17 @@ impl DFlash2Runtime {
         let top_k = self.weights.info.selector_top_k;
         let rank = self.weights.info.selector_rank;
 
-        let mut noise_host = Vec::with_capacity(q_len * h);
-        noise_host.extend_from_slice(anchor_emb);
-        for _ in 1..q_len {
-            noise_host.extend_from_slice(&self.mask_emb_host);
-        }
-        let noise_bytes = unsafe {
-            std::slice::from_raw_parts(noise_host.as_ptr() as *const u8, noise_host.len() * 4)
+        let anchor_bytes = unsafe {
+            std::slice::from_raw_parts(anchor_emb.as_ptr() as *const u8, h * 4)
         };
-        copy_h2d_async(&mut self.noise_emb_dev, 0, noise_bytes, stream).map_err(map_err)?;
+        self.anchor_pinned.as_mut_slice()[..h * 4].copy_from_slice(anchor_bytes);
+        copy_h2d_async(
+            &mut self.noise_emb_dev,
+            0,
+            &self.anchor_pinned.as_mut_slice()[..h * 4],
+            stream,
+        )
+        .map_err(map_err)?;
 
         dflash2_forward_block_bounded_dev(
             &self.weights.params,
@@ -541,10 +603,15 @@ impl DFlash2Runtime {
         )
         .map_err(map_err)?;
 
-        let mut raw = vec![0u8; m * 4];
-        copy_d2h_async(&self.selected_ids_dev, 0, &mut raw, stream).map_err(map_err)?;
+        copy_d2h_async(
+            &self.selected_ids_dev,
+            0,
+            &mut self.selected_ids_pinned.as_mut_slice()[..m * 4],
+            stream,
+        )
+        .map_err(map_err)?;
         stream_sync(stream).map_err(map_err)?;
-        let drafts: Vec<u32> = raw
+        let drafts: Vec<u32> = self.selected_ids_pinned.as_mut_slice()[..m * 4]
             .chunks_exact(4)
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as u32)
             .collect();
