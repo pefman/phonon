@@ -10,9 +10,10 @@
 //!   [248320, 256] BF16, 242.5 MiB): BF16 passthrough, placed in host_pinned
 //!   so the runtime maps them into pinned host RAM (0 MiB VRAM).
 //!
-//! Written against the DFlash2SectionSink adapter trait so it plugs directly
-//! into Format v2's PackWriter once feat/format-v2 merges to main, while
-//! also providing StandaloneSectionBuffer for unit and parity testing today.
+//! In Format v2 packs (`drafter` section), tensors are packed back to back with
+//! no padding (all VRAM tensors sorted by upstream name, followed by the two
+//! host-pinned selector codebooks sorted by upstream name). `StandaloneSectionBuffer`
+//! keeps 64-byte alignment (`DFLASH2_TENSOR_ALIGN`) for standalone parity tests.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -84,12 +85,15 @@ struct RawDFlashInner {
     conv_group_size: usize,
     selector_rank: usize,
     selector_top_k: usize,
-    #[serde(default = "default_one")]
+    #[serde(default = "default_output_multiplier")]
     output_multiplier: f32,
 }
 
-fn default_one() -> f32 {
-    1.0
+/// Explicit default for `dflash_config.output_multiplier` when omitted from upstream `config.json`.
+pub const DFLASH2_DEFAULT_OUTPUT_MULTIPLIER: f32 = 1.0;
+
+fn default_output_multiplier() -> f32 {
+    DFLASH2_DEFAULT_OUTPUT_MULTIPLIER
 }
 
 #[derive(Deserialize)]
@@ -627,4 +631,28 @@ pub fn convert_dflash2_dir<S: DFlash2SectionSink>(
         total_payload_bytes,
         max_int8_rel_rms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_multiplier_defaults_explicitly_to_one() {
+        let j = r#"{
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 2048, "intermediate_size": 6144, "vocab_size": 248320,
+            "num_hidden_layers": 5, "num_attention_heads": 16, "num_key_value_heads": 8,
+            "head_dim": 128, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "sliding_window": 2048,
+            "dflash_config": {
+                "block_size": 4, "target_layer_ids": [19,23,27,31,35], "mask_token_id": 248070,
+                "conv_kernel_size": 2, "conv_group_size": 64, "selector_rank": 256, "selector_top_k": 32
+            }
+        }"#;
+        let cfg = DFlash2Config::from_json_str(j).unwrap();
+        assert_eq!(cfg.output_multiplier, DFLASH2_DEFAULT_OUTPUT_MULTIPLIER);
+        let j2 = j.replace("32", "32, \"output_multiplier\": 0.5");
+        let cfg2 = DFlash2Config::from_json_str(&j2).unwrap();
+        assert_eq!(cfg2.output_multiplier, 0.5);
+    }
 }

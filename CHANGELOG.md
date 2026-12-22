@@ -4,6 +4,11 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Changed
+- `phonon convert` now defaults to the Format v2 (`--profile compact`) profile instead of `--profile v1` (`--profile v1` remains available for legacy packs).
+- `phonon verify` now recomputes and checks `pack_id` (BLAKE3-128 over the canonical header JSON) in addition to section dual hashes, bounds, and canonical header serialization.
+- Clarified Format v2 spec (`docs/spec/phonon-format-v2.md`) on drafter codebook host-RAM pinning by tensor name (preserving v2.0.0 pack compatibility) and the explicit `1.0` default for `output_multiplier`.
+
 ### Added
 - **Community benchmark submissions** (`scripts/bench.py --submit`, profile `community-1`, schema `phonon-community-bench/1`): runs the fixed standard + batching benchmark profile plus three output-correctness checks (30 Q2 tasks, 3/3 DFlash on/off identity, and 6-prompt reference prefix check), prints the allowlisted JSON for review, and writes a submission under `benchmarks/community/<gpu-slug>/`.
 - Automated community benchmark PR validation workflow (`.github/workflows/community-bench.yml`), validator (`scripts/community_validate.py`), aggregated table generator (`scripts/community_table.py` -> `benchmarks/community/README.md`), and contributor guide (`CONTRIBUTING.md`).

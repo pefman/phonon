@@ -250,10 +250,87 @@ impl Pack {
             ));
         }
 
+        // 5. Recompute pack_id (BLAKE3-128 over canonical header JSON with pack_id zeroed).
+        //    Accepts both finalized-header pack_id (spec §7, written by 2.1.0+) and
+        //    pre-offset/zero-hash pack_id (written by v2.0.0 packs for compatibility).
+        let mut expected_hdr = self.header.clone();
+        expected_hdr.finalize_pack_id()?;
+        if expected_hdr.pack_id != self.header.pack_id {
+            let mut legacy_hdr = self.header.clone();
+            let zero64 = "0".repeat(64);
+            for s in &mut legacy_hdr.sections {
+                s.offset = 0;
+                s.blake3 = zero64.clone();
+                s.sha256 = zero64.clone();
+            }
+            legacy_hdr.finalize_pack_id()?;
+            if legacy_hdr.pack_id != self.header.pack_id {
+                return Err(PhError::HashMismatch {
+                    section: "header".into(),
+                    which: "pack_id",
+                    expected: self.header.pack_id.clone(),
+                    found: expected_hdr.pack_id,
+                });
+            }
+        }
+
         Ok(VerifyReport {
             sections: self.header.sections.len(),
             tensors: self.header.tensors.len(),
             experts: self.header.experts_layout.len(),
         })
+    }
+}
+
+#[cfg(test)]
+mod pack_id_tests {
+    use super::*;
+    use phonon_core::{Header, ModelInfo, PackWriter};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn verify_rejects_tampered_pack_id() {
+        let tmp =
+            std::env::temp_dir().join(format!("phonon_pack_id_test_{}.phonon", std::process::id()));
+        let hdr = Header {
+            version: 2,
+            pack_id: String::new(),
+            model: ModelInfo {
+                name: "test".into(),
+                arch: "test".into(),
+                license: "Apache-2.0".into(),
+            },
+            codecs: BTreeMap::new(),
+            tensors: BTreeMap::new(),
+            sections: vec![],
+            experts_layout: vec![],
+            ngram: None,
+            drafter: None,
+        };
+        let mut w = PackWriter::create(&tmp, hdr).unwrap();
+        w.finish().unwrap();
+        assert!(Pack::open(&tmp).unwrap().verify().is_ok());
+
+        // Tamper pack_id in-place while preserving canonical JSON length and structure.
+        let mut bytes = std::fs::read(&tmp).unwrap();
+        let pack = Pack::open(&tmp).unwrap();
+        let old_id = pack.header().pack_id.as_bytes().to_vec();
+        drop(pack);
+        let pos = bytes
+            .windows(old_id.len())
+            .position(|w| w == old_id.as_slice())
+            .unwrap();
+        bytes[pos] = if bytes[pos] == b'0' { b'1' } else { b'0' };
+        std::fs::write(&tmp, &bytes).unwrap();
+
+        let err = Pack::open(&tmp).unwrap().verify().unwrap_err();
+        let _ = std::fs::remove_file(&tmp);
+        match err {
+            PhError::HashMismatch { section, which, .. } => {
+                assert_eq!(section, "header");
+                assert_eq!(which, "pack_id");
+            }
+            other => panic!("expected pack_id HashMismatch, got {other:?}"),
+        }
     }
 }

@@ -166,6 +166,12 @@ fn version_2_accepted_and_0_rejected() {
         .position(|w| w == br#""version":1"#)
         .expect("version field present");
     bytes[22 + patched + 10] = b'2';
+    let mut hdr2: phonon_core::Header =
+        serde_json::from_slice(&bytes[22..22 + header_len]).unwrap();
+    hdr2.finalize_pack_id().unwrap();
+    let json2 = hdr2.canonical_json().unwrap();
+    assert_eq!(json2.len(), header_len);
+    bytes[22..22 + header_len].copy_from_slice(&json2);
     fs::write(&p, &bytes).unwrap();
     let pack2 = Pack::open(&p).unwrap();
     assert_eq!(pack2.header().version, 2);

@@ -240,6 +240,7 @@ impl PackWriter {
             s.blake3 = b3;
             s.sha256 = sha;
         }
+        self.header.finalize_pack_id()?;
         let json = self.header.canonical_json()?;
         if json.len() != self.header_json_len {
             return Err(PhError::Config(format!(

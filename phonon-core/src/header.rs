@@ -99,6 +99,7 @@ pub struct DrafterInfo {
     pub conv_group_size: usize,
     pub selector_rank: usize,
     pub selector_top_k: usize,
+    /// Residual output scale from upstream `dflash_config.output_multiplier` (defaults explicitly to `1.0` when absent).
     pub output_multiplier: f32,
 }
 

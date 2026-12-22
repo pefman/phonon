@@ -47,7 +47,7 @@ fn convert_inspect_verify_synthetic() {
 
     let i = run(&["inspect", out.to_str().unwrap()]);
     assert!(i.ok, "inspect failed: {}", i.stderr);
-    for needle in ["dense", "hot", "experts", "warm", "mtp", "cold"] {
+    for needle in ["version: 2", "dense", "hot", "experts", "warm", "ngram"] {
         assert!(
             i.stdout.contains(needle),
             "inspect must mention {needle}: {}",
@@ -184,7 +184,7 @@ fn convert_writes_card_and_card_command() {
         "convert must ship a quality card"
     );
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&js).unwrap()).unwrap();
-    assert_eq!(v["format_version"], 1);
+    assert_eq!(v["format_version"], 2);
     assert_eq!(v["verification"]["section_hashes"], "pass");
     assert_eq!(v["pack_id"].as_str().unwrap().len(), 32);
     assert!(v["tensors"].as_u64().unwrap() > 0);
@@ -210,4 +210,41 @@ fn convert_writes_card_and_card_command() {
 
     let bad = run(&["card", out.to_str().unwrap(), "--bogus"]);
     assert_eq!(bad.code, Some(1));
+}
+
+#[test]
+fn convert_explicit_v1_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model");
+    build_synthetic_model(&model).unwrap();
+    let out = dir.path().join("v1.phonon");
+
+    let c = run(&[
+        "convert",
+        model.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "--profile",
+        "v1",
+    ]);
+    assert!(c.ok, "convert --profile v1 failed: {}", c.stderr);
+
+    let i = run(&["inspect", out.to_str().unwrap()]);
+    assert!(i.ok, "inspect failed: {}", i.stderr);
+    for needle in [
+        "version: 1",
+        "dense",
+        "hot",
+        "experts",
+        "warm",
+        "mtp",
+        "cold",
+    ] {
+        assert!(
+            i.stdout.contains(needle),
+            "inspect v1 must mention {needle}: {}",
+            i.stdout
+        );
+    }
+    let v = run(&["verify", out.to_str().unwrap()]);
+    assert!(v.ok, "verify v1 failed: {}", v.stderr);
 }

@@ -20,7 +20,7 @@ use phonon_mmap::Pack;
 
 mod card;
 
-const USAGE: &str = "usage: phonon convert <source-dir> <out.phonon> [--profile v1|compact] [--drafter <DIR>] [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       phonon inspect <pack.phonon> [--json]\n       phonon verify <pack.phonon> [--sample N]\n       phonon card <pack.phonon> [--verify] [--sample N]\n       phonon --version";
+const USAGE: &str = "usage: phonon convert <source-dir> <out.phonon> [--profile compact|v1] [--drafter <DIR>] [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       phonon inspect <pack.phonon> [--json]\n       phonon verify <pack.phonon> [--sample N]\n       phonon card <pack.phonon> [--verify] [--sample N]\n       phonon --version";
 
 /// Run a pack command; `args[0]` is the command (convert|inspect|verify|card).
 /// Errors go to stderr as one line; the exit code is 1 on error.
@@ -110,7 +110,7 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
     let f = parse_args(args);
     let mut slice = None;
     let mut dense_subset = None;
-    let mut profile = PackProfile::V1;
+    let mut profile = PackProfile::Compact;
     let mut drafter_dir: Option<String> = None;
     for (name, value) in &f.flags {
         match name.as_str() {
@@ -130,7 +130,7 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
                     "compact" | "v2" => PackProfile::Compact,
                     other => {
                         return Err(PhError::Config(format!(
-                            "unknown --profile '{other}' (expected v1 or compact)\n{USAGE}"
+                            "unknown --profile '{other}' (expected compact, v2, or v1)\n{USAGE}"
                         )));
                     }
                 };

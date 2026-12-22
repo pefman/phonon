@@ -123,7 +123,7 @@ Inside `dense`, `ngram` and `drafter`, tensors are packed back to back in write 
 
 ## 5. The `drafter` section and header object
 
-Present only when the pack was converted with a drafter (`phonon convert --profile compact --drafter <dir>`, `v2` is an alias for `compact`; the converter default is `--profile v1`, and a drafter requires the compact profile). Phonon 2.0.0 packs carry the DFlash 2 drafter `RadixArk/Qwen4-35B-A3B-Dflash2` (Apache-2.0).
+Present only when the pack was converted with a drafter (`phonon convert --drafter <dir>`; `--profile compact` / `v2` is the converter default, `--profile v1` selects legacy v1 without a drafter). Phonon 2.0.0 packs carry the DFlash 2 drafter `RadixArk/Qwen4-35B-A3B-Dflash2` (Apache-2.0).
 
 **Tensors.** Every drafter tensor has a record in `tensors` named `"drafter." + <upstream safetensors name>` with `section: "drafter"`. Source tensors must be BF16. Classification (by upstream name):
 
@@ -133,7 +133,7 @@ Present only when the pack was converted with a drafter (`phonon convert --profi
 | `hidden_norm.weight`, `norm.weight`, `candidate_selector.hidden_projection.weight`; `layers.<i>.{attention_conv,mlp_conv}.{base_kernel,kernel_projection.weight}`; `layers.<i>.{input_layernorm,post_attention_layernorm}.weight`; `layers.<i>.self_attn.{q,k}_norm.weight` | 259 BF16 | `BF16` |
 | `candidate_selector.predecessor_codebook`, `candidate_selector.successor_codebook` | 259 BF16 | `BF16` |
 
-Any other name is a conversion error. **Write order:** all tensors of the first two rows sorted by upstream name, then the two codebooks sorted by upstream name (the runtime keeps the codebooks in pinned host RAM rather than VRAM; the format records no placement field, so a reader recognizes them by name). Offsets are packed back to back from 0 with no padding; `section.size` = sum of tensor sizes.
+Any other name is a conversion error. **Write order:** all tensors of the first two rows sorted by upstream name, then the two codebooks sorted by upstream name (**codebook pinning rule:** readers keep `drafter.candidate_selector.predecessor_codebook` and `drafter.candidate_selector.successor_codebook` in pinned host RAM rather than VRAM; because v2.0.0 canonical header verification rejects unknown header fields, placement is defined by tensor name rather than an extra wire field). Offsets are packed back to back from 0 with no padding; `section.size` = sum of tensor sizes.
 
 **Header object `drafter`** (field order = wire order):
 
@@ -158,7 +158,7 @@ conv_kernel_size     usize        |
 conv_group_size      usize        |
 selector_rank        usize        |
 selector_top_k       usize        |
-output_multiplier    f32         /   (defaults to 1.0 if absent from config.json)
+output_multiplier    f32         /   (explicit default `1.0` via `DFLASH2_DEFAULT_OUTPUT_MULTIPLIER` if absent from config.json)
 ```
 
 `target_layer_ids` are the upstream drafter's ids. In Phonon's 0-indexed 40-layer loop, tap `tid` is captured as the input to the attention block of layer `tid + 1`. `block_size` is the drafter's trained block size from its config; the number of tokens the runtime drafts per step is a runtime setting, not part of the format.
@@ -177,7 +177,7 @@ Non-BF16 dense sources keep codec 259 with their source dtype. Experts are NVFP4
 
 - **Per-section dual hash:** BLAKE3 and SHA-256 over each section's bytes (exactly `size` bytes from `offset`), 64 lowercase hex chars each. Empty input: BLAKE3 `af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`, SHA-256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
 - **pack_id:** BLAKE3 truncated to 128 bits (32 hex chars) over the canonical header JSON with `pack_id` set to `"0"` × 32 (section hashes already filled in).
-- **Verify** (`phonon verify`): recompute every section's two hashes, check every tensor lies inside its section and every expert projection inside `experts`, then re-serialize the header and require byte-identical JSON. The reference verifier does not recompute `pack_id` (the v1 text says it does); a strict reader may recompute it per the rule above.
+- **Verify** (`phonon verify`): recompute every section's two hashes, check every tensor lies inside its section and every expert projection inside `experts`, re-serialize the header and require byte-identical canonical JSON, and recompute `pack_id` (BLAKE3-128 over canonical header JSON with `pack_id` zeroed) and require an exact match.
 - **Determinism:** the writer emits zero placeholders for hashes, then rewrites the header in place at finalize. Hash strings are fixed width, so the JSON length and every offset are stable. The header length is resolved by fixed-point iteration (at most 8 rounds). The same source + drafter + converter version gives byte-identical packs.
 
 ## 8. Versioning

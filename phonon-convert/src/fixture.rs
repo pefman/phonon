@@ -128,8 +128,8 @@ pub fn build_synthetic_model(dir: &Path) -> Result<()> {
     entries.push(Entry::new(
         shard_name,
         "F8_E4M3",
-        vec![2, 2],
-        lcg_bytes(2 * 2, name_seed(shard_name)),
+        vec![2, 32],
+        lcg_bytes(2 * 32, name_seed(shard_name)),
     ));
     entries.push(Entry::new(
         "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
