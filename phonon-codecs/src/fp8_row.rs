@@ -56,7 +56,7 @@ pub fn quantize_fp8_row_bf16(bf16_bytes: &[u8], rows: usize, cols: usize) -> Vec
     for r in 0..rows {
         let src = &bf16_bytes[r * cols * 2..(r + 1) * cols * 2];
         let mut max_abs = 0.0f32;
-        for (c, ch) in src.chunks_exact(2).enumerate() {
+        for (c, ch) in src.as_chunks::<2>().0.iter().enumerate() {
             let v = bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
             row_f32[c] = v;
             let a = v.abs();

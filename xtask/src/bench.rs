@@ -731,10 +731,10 @@ fn gpu_and_driver() -> (String, String) {
         let mut fields = line.split(',').map(str::trim);
         let name = fields.next().unwrap_or("?");
         let vram = fields.next().unwrap_or("?");
-        if i == 0 {
-            if let Some(d) = fields.next() {
-                driver = d.to_string();
-            }
+        if i == 0
+            && let Some(d) = fields.next()
+        {
+            driver = d.to_string();
         }
         gpus.push(format!("{name} ({vram})"));
     }

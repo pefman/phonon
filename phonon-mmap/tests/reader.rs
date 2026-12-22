@@ -78,7 +78,7 @@ fn tmp_path(tag: &str) -> PathBuf {
     ))
 }
 
-fn build_pack(path: &PathBuf) -> (Vec<u8>, Vec<u8>) {
+fn build_pack(path: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
     let d = lcg_bytes(1000, 101);
     let g = lcg_bytes(500, 202);
     let mut w = PackWriter::create(path, header_2_sections()).unwrap();

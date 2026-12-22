@@ -28,8 +28,8 @@ fn ngram_lookup_small_table() {
     // Build 2 shards of 4 rows x 2 dims with distinct FP8 values.
     let mut shard0 = vec![0u8; 4 * 2];
     let mut shard1 = vec![0u8; 4 * 2];
-    shard0[1 * 2] = f32_to_e4m3(2.0);
-    shard0[1 * 2 + 1] = f32_to_e4m3(-1.0);
+    shard0[2] = f32_to_e4m3(2.0);
+    shard0[2 + 1] = f32_to_e4m3(-1.0);
     shard1[0] = f32_to_e4m3(4.0);
     shard1[1] = f32_to_e4m3(0.5);
     shard0[2 * 2] = f32_to_e4m3(1.5);

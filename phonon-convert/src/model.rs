@@ -211,10 +211,11 @@ pub fn classify(name: &str) -> Result<(SectionKind, TensorKind)> {
             let _ = layer; // layer index is not needed for classification
             if let Some(t) = tail.strip_prefix("ple.ple_embedding.ngram_embedding.shard_") {
                 // t = "{K}.weight"
-                if let Some((k, suffix)) = split_first_dot(t) {
-                    if suffix == "weight" && k.parse::<u32>().is_ok() {
-                        return Ok((SectionKind::Ngram, TensorKind::MirrorFp8));
-                    }
+                if let Some((k, suffix)) = split_first_dot(t)
+                    && suffix == "weight"
+                    && k.parse::<u32>().is_ok()
+                {
+                    return Ok((SectionKind::Ngram, TensorKind::MirrorFp8));
                 }
                 return Err(unclassified(name));
             }
@@ -223,27 +224,25 @@ pub fn classify(name: &str) -> Result<(SectionKind, TensorKind)> {
             }
             if let Some(t) = tail.strip_prefix("mlp.experts.") {
                 // t = "{E}.{P}_proj.{S}"
-                if let Some((e, rest2)) = split_first_dot(t) {
-                    if let Some((p, s)) = split_first_dot(rest2) {
-                        let expert_ok = e.parse::<u32>().is_ok();
-                        let proj = match p {
-                            "gate_proj" => Some(Proj::Gate),
-                            "up_proj" => Some(Proj::Up),
-                            "down_proj" => Some(Proj::Down),
-                            _ => None,
-                        };
-                        let part = match s {
-                            "weight" => Some(TensorKind::Nvfp4Codes),
-                            "weight_scale" => Some(TensorKind::Nvfp4Scale),
-                            "weight_scale_2" => Some(TensorKind::Nvfp4Scale2),
-                            "input_scale" => Some(TensorKind::Nvfp4InputScale),
-                            _ => None,
-                        };
-                        if expert_ok {
-                            if let (Some(_), Some(kind)) = (proj, part) {
-                                return Ok((SectionKind::Experts, kind));
-                            }
-                        }
+                if let Some((e, rest2)) = split_first_dot(t)
+                    && let Some((p, s)) = split_first_dot(rest2)
+                {
+                    let expert_ok = e.parse::<u32>().is_ok();
+                    let proj = match p {
+                        "gate_proj" => Some(Proj::Gate),
+                        "up_proj" => Some(Proj::Up),
+                        "down_proj" => Some(Proj::Down),
+                        _ => None,
+                    };
+                    let part = match s {
+                        "weight" => Some(TensorKind::Nvfp4Codes),
+                        "weight_scale" => Some(TensorKind::Nvfp4Scale),
+                        "weight_scale_2" => Some(TensorKind::Nvfp4Scale2),
+                        "input_scale" => Some(TensorKind::Nvfp4InputScale),
+                        _ => None,
+                    };
+                    if expert_ok && let (Some(_), Some(kind)) = (proj, part) {
+                        return Ok((SectionKind::Experts, kind));
                     }
                 }
                 return Err(unclassified(name));
@@ -855,7 +854,7 @@ pub fn build_plan_with_options(
             }
         }
         let mut drafter_off = 0usize;
-        for raw_name in vram_names.into_iter().chain(host_names.into_iter()) {
+        for raw_name in vram_names.into_iter().chain(host_names) {
             let meta = &dst.entries()[&raw_name];
             if meta.dtype != "BF16" {
                 return Err(PhError::Config(format!(
@@ -1033,7 +1032,9 @@ fn read_i64_vec(st: &SafetensorsDir, name: &str) -> Result<Vec<i64>> {
         });
     }
     Ok(bytes
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
         .collect())
 }
@@ -1231,7 +1232,7 @@ pub fn convert_plan(st: &SafetensorsDir, plan: &Plan, out: &Path) -> Result<()> 
 
     // Experts: per (layer, expert) in ascending order.
     let mut expert_chunks: Vec<&[u8]> = Vec::new();
-    for (_, chunks) in &plan.expert_chunks {
+    for chunks in plan.expert_chunks.values() {
         expert_chunks.push(&chunks.gate_codes);
         expert_chunks.push(&chunks.up_codes);
         expert_chunks.push(&chunks.gate_scales_tiled);
@@ -1287,7 +1288,7 @@ pub fn convert_plan(st: &SafetensorsDir, plan: &Plan, out: &Path) -> Result<()> 
             let cols = rec.shape[1];
             let out_row_bytes = iq4_nl_row_bytes(cols);
             let mut out_buf = vec![0u8; rows * out_row_bytes];
-            let rows_per_chunk = (rows + n_threads - 1) / n_threads;
+            let rows_per_chunk = rows.div_ceil(n_threads);
             std::thread::scope(|s| {
                 for (t_idx, out_chunk) in out_buf
                     .chunks_mut(rows_per_chunk * out_row_bytes)

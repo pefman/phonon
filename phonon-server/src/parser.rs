@@ -118,10 +118,8 @@ impl OutputParser {
                 }
                 State::Normal => {
                     if self.trim_leading_after_think {
-                        let trimmed_len = self
-                            .buf
-                            .find(|c: char| c != '\n' && c != '\n')
-                            .unwrap_or(self.buf.len());
+                        let trimmed_len =
+                            self.buf.find(|c: char| c != '\n').unwrap_or(self.buf.len());
                         if trimmed_len > 0 {
                             self.buf.drain(..trimmed_len);
                         }
@@ -301,10 +299,10 @@ fn schema_type(schema: Option<&Value>) -> Option<String> {
         }
         if let Some(arr) = direct.as_array() {
             for item in arr {
-                if let Some(s) = item.as_str() {
-                    if s != "null" {
-                        return Some(s.to_ascii_lowercase());
-                    }
+                if let Some(s) = item.as_str()
+                    && s != "null"
+                {
+                    return Some(s.to_ascii_lowercase());
                 }
             }
             return Some("null".to_string());
@@ -313,10 +311,10 @@ fn schema_type(schema: Option<&Value>) -> Option<String> {
     for key in ["anyOf", "oneOf"] {
         if let Some(choices) = obj.get(key).and_then(|v| v.as_array()) {
             for choice in choices {
-                if let Some(t) = schema_type(Some(choice)) {
-                    if t != "null" {
-                        return Some(t);
-                    }
+                if let Some(t) = schema_type(Some(choice))
+                    && t != "null"
+                {
+                    return Some(t);
                 }
             }
         }

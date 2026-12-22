@@ -59,13 +59,13 @@ impl Pack {
         if len < 22 {
             return Err(PhError::Magic);
         }
-        if &mmap[0..10] != MAGIC {
+        if mmap[0..10] != MAGIC {
             return Err(PhError::Magic);
         }
         let version = u32::from_le_bytes(mmap[10..14].try_into().unwrap());
         // Readers accept N and N−1 (plain u32 compare — `as`-cast + `<` in one
         // condition trips a rustc parse quirk; keep it simple).
-        if version < FORMAT_VERSION - 1 || version > FORMAT_VERSION {
+        if !(FORMAT_VERSION - 1..=FORMAT_VERSION).contains(&version) {
             return Err(PhError::Version { found: version });
         }
         let flags = u32::from_le_bytes(mmap[18..22].try_into().unwrap());

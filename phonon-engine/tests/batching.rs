@@ -185,7 +185,7 @@ fn gate_b1_b2_bitwise_batch_invariance_n2_n4() {
         }
         let outs = eng4.decode_batch_step(&items, true).unwrap();
         let mut rng = 1u64;
-        for (&(s, _), out) in items.iter().zip(outs.into_iter()) {
+        for (&(s, _), out) in items.iter().zip(outs) {
             let (tid, _) = Engine::sample_step_out(out, None, &mut rng);
             gen2[s].push(tid);
             last2[s] = tid;
@@ -229,7 +229,7 @@ fn gate_b1_b2_bitwise_batch_invariance_n2_n4() {
         if !items.is_empty() {
             let outs = eng4.decode_batch_step(&items, true).unwrap();
             let mut rng = 1u64;
-            for (&(s, _), out) in items.iter().zip(outs.into_iter()) {
+            for (&(s, _), out) in items.iter().zip(outs) {
                 let (tid, _) = Engine::sample_step_out(out, None, &mut rng);
                 gen4[s].push(tid);
                 last4[s] = tid;
@@ -321,7 +321,7 @@ fn gate_b3_cancel_and_slot_reuse() {
             items.push((1, last1));
         }
         let outs = eng.decode_batch_step(&items, true).unwrap();
-        for (&(s, _), out) in items.iter().zip(outs.into_iter()) {
+        for (&(s, _), out) in items.iter().zip(outs) {
             let tid = Engine::sample_step_out(out, None, &mut rng).0;
             if s == 0 {
                 last0_c = tid;

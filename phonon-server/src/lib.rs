@@ -188,10 +188,10 @@ fn emit_parse_output(
             }],
             usage: None,
         };
-        if let Ok(s) = serde_json::to_string(&chunk) {
-            if tx.send(Event::default().data(s)).is_err() {
-                return false;
-            }
+        if let Ok(s) = serde_json::to_string(&chunk)
+            && tx.send(Event::default().data(s)).is_err()
+        {
+            return false;
         }
     }
 
@@ -211,10 +211,10 @@ fn emit_parse_output(
             }],
             usage: None,
         };
-        if let Ok(s) = serde_json::to_string(&chunk) {
-            if tx.send(Event::default().data(s)).is_err() {
-                return false;
-            }
+        if let Ok(s) = serde_json::to_string(&chunk)
+            && tx.send(Event::default().data(s)).is_err()
+        {
+            return false;
         }
     }
 
@@ -251,10 +251,10 @@ fn emit_parse_output(
             }],
             usage: None,
         };
-        if let Ok(s) = serde_json::to_string(&chunk) {
-            if tx.send(Event::default().data(s)).is_err() {
-                return false;
-            }
+        if let Ok(s) = serde_json::to_string(&chunk)
+            && tx.send(Event::default().data(s)).is_err()
+        {
+            return false;
         }
     }
 
@@ -336,10 +336,10 @@ async fn handle_chat_completions(
 
     let eos_id = state.eos_token_id;
     let mut stop_token_ids = vec![eos_id];
-    if let Some(im_end) = im_end_id {
-        if !stop_token_ids.contains(&im_end) {
-            stop_token_ids.push(im_end);
-        }
+    if let Some(im_end) = im_end_id
+        && !stop_token_ids.contains(&im_end)
+    {
+        stop_token_ids.push(im_end);
     }
 
     if !stream {
@@ -400,14 +400,13 @@ async fn handle_chat_completions(
                         break;
                     }
                     acc_ids.push(tid);
-                    if !stop_seqs.is_empty() {
-                        if let Ok(full) = tok_arc.decode_ids_raw(&acc_ids) {
-                            if stop_seqs.iter().any(|s| !s.is_empty() && full.ends_with(s)) {
-                                hit_stop = true;
-                                cancel_flag.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                        }
+                    if !stop_seqs.is_empty()
+                        && let Ok(full) = tok_arc.decode_ids_raw(&acc_ids)
+                        && stop_seqs.iter().any(|s| !s.is_empty() && full.ends_with(s))
+                    {
+                        hit_stop = true;
+                        cancel_flag.store(true, Ordering::Relaxed);
+                        break;
                     }
                 }
                 TokenEvent::Done => break,
@@ -422,11 +421,11 @@ async fn handle_chat_completions(
             Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("decode: {e}")),
         };
         for s in &stop_seqs {
-            if !s.is_empty() {
-                if let Some(idx) = raw_text.find(s) {
-                    raw_text.truncate(idx);
-                    hit_stop = true;
-                }
+            if !s.is_empty()
+                && let Some(idx) = raw_text.find(s)
+            {
+                raw_text.truncate(idx);
+                hit_stop = true;
             }
         }
 
@@ -565,11 +564,11 @@ async fn handle_chat_completions(
                 }],
                 usage: None,
             };
-            if let Ok(s) = serde_json::to_string(&init_chunk) {
-                if tx.send(Event::default().data(s)).is_err() {
-                    cancel_flag.store(true, Ordering::Relaxed);
-                    return;
-                }
+            if let Ok(s) = serde_json::to_string(&init_chunk)
+                && tx.send(Event::default().data(s)).is_err()
+            {
+                cancel_flag.store(true, Ordering::Relaxed);
+                return;
             }
 
             let mut acc_ids: Vec<u32> = Vec::with_capacity(max_tokens.min(4096));

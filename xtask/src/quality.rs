@@ -20,6 +20,7 @@ const TOP_K_REF: usize = 64;
 /// Inherent model sensitivity floor on Qwen4-35B-A3B:
 ///   - Control A (v1 bf16-KV vs v1 nvfp4-KV): KLD 0.0427, Top-1 94.75%
 ///   - Control B (v1 + 1-ULP flip on one layer-0 tensor): KLD 0.0467, Top-1 95.20%
+///
 /// Limit KLD <= 0.052 = Control B + ~10% margin; Top-1 >= 93.5%; PPL ratio <= 1.010.
 const Q1_MAX_KLD: f64 = 0.052;
 const Q1_MIN_TOP1_PCT: f64 = 93.5;
@@ -342,9 +343,11 @@ fn log_softmax_and_topk(logits: &[f32], k: usize) -> (Vec<f32>, u32, Vec<(u32, f
 }
 
 fn load_engine(pack: &Path, tokenizer: &Path) -> Result<Engine, String> {
-    let mut opts = EngineOpts::default();
-    opts.max_seq_len = 8192;
-    opts.kv_mode = KvMode::Nvfp4;
+    let opts = EngineOpts {
+        max_seq_len: 8192,
+        kv_mode: KvMode::Nvfp4,
+        ..EngineOpts::default()
+    };
     Engine::load(pack, Some(tokenizer), opts).map_err(|e| format!("load {}: {e}", pack.display()))
 }
 
@@ -402,15 +405,15 @@ fn check_exact(output: &str, expected: &str) -> bool {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    if let Some(&first) = lines.first() {
-        if normalize_exact(first) == exp {
-            return true;
-        }
+    if let Some(&first) = lines.first()
+        && normalize_exact(first) == exp
+    {
+        return true;
     }
-    if let Some(&last) = lines.last() {
-        if normalize_exact(last) == exp {
-            return true;
-        }
+    if let Some(&last) = lines.last()
+        && normalize_exact(last) == exp
+    {
+        return true;
     }
     false
 }
@@ -520,7 +523,7 @@ fn run_v1_reference_on_engine(
         out
     };
 
-    for (c, (prompt_ids, cont_ids)) in suite.iter().zip(encoded.into_iter()) {
+    for (c, (prompt_ids, cont_ids)) in suite.iter().zip(encoded) {
         eng.reset_state();
         let mut last_logits = Vec::new();
         for chunk in prompt_ids.chunks(eng.prefill_chunk_size()) {

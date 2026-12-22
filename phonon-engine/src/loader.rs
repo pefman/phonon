@@ -142,17 +142,17 @@ impl EngineWeights {
         let mut mlocked_experts_bytes = 0usize;
         let mut mlocked_ngram_bytes = 0usize;
         if opts.mlock_host {
-            if let Ok(sec) = pack.section("experts") {
-                if !sec.is_empty() {
-                    mlock_slice(sec)?;
-                    mlocked_experts_bytes = sec.len();
-                }
+            if let Ok(sec) = pack.section("experts")
+                && !sec.is_empty()
+            {
+                mlock_slice(sec)?;
+                mlocked_experts_bytes = sec.len();
             }
-            if let Ok(sec) = pack.section("ngram") {
-                if !sec.is_empty() {
-                    mlock_slice(sec)?;
-                    mlocked_ngram_bytes = sec.len();
-                }
+            if let Ok(sec) = pack.section("ngram")
+                && !sec.is_empty()
+            {
+                mlock_slice(sec)?;
+                mlocked_ngram_bytes = sec.len();
             }
         }
 
@@ -241,15 +241,15 @@ impl EngineWeights {
         if self.mlocked_experts_bytes > 0 {
             return;
         }
-        if let Ok(sec) = self.pack.section("experts") {
-            if !sec.is_empty() {
-                unsafe {
-                    libc::madvise(
-                        sec.as_ptr() as *mut libc::c_void,
-                        sec.len(),
-                        libc::MADV_DONTNEED,
-                    );
-                }
+        if let Ok(sec) = self.pack.section("experts")
+            && !sec.is_empty()
+        {
+            unsafe {
+                libc::madvise(
+                    sec.as_ptr() as *mut libc::c_void,
+                    sec.len(),
+                    libc::MADV_DONTNEED,
+                );
             }
         }
     }
@@ -259,15 +259,15 @@ impl EngineWeights {
         if self.mlocked_ngram_bytes > 0 {
             return;
         }
-        if let Ok(sec) = self.pack.section("ngram") {
-            if !sec.is_empty() {
-                unsafe {
-                    libc::madvise(
-                        sec.as_ptr() as *mut libc::c_void,
-                        sec.len(),
-                        libc::MADV_DONTNEED,
-                    );
-                }
+        if let Ok(sec) = self.pack.section("ngram")
+            && !sec.is_empty()
+        {
+            unsafe {
+                libc::madvise(
+                    sec.as_ptr() as *mut libc::c_void,
+                    sec.len(),
+                    libc::MADV_DONTNEED,
+                );
             }
         }
     }
@@ -337,15 +337,15 @@ impl EngineWeights {
 
 impl Drop for EngineWeights {
     fn drop(&mut self) {
-        if self.mlocked_experts_bytes > 0 {
-            if let Ok(sec) = self.pack.section("experts") {
-                let _ = munlock_slice(sec);
-            }
+        if self.mlocked_experts_bytes > 0
+            && let Ok(sec) = self.pack.section("experts")
+        {
+            let _ = munlock_slice(sec);
         }
-        if self.mlocked_ngram_bytes > 0 {
-            if let Ok(sec) = self.pack.section("ngram") {
-                let _ = munlock_slice(sec);
-            }
+        if self.mlocked_ngram_bytes > 0
+            && let Ok(sec) = self.pack.section("ngram")
+        {
+            let _ = munlock_slice(sec);
         }
     }
 }

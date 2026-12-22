@@ -1,4 +1,13 @@
 //! phonon-engine — Qwen4-35B-A3B-NVFP4 inference engine over Phonon format v1 packs.
+// Engine hot paths pass many device buffers/shapes per call and index several
+// parallel arrays per loop; restructuring these would touch numerics-critical code.
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::needless_range_loop
+)]
+// chunks_exact(N) is kept over as_chunks::<N>() to avoid churn in decode/convert paths.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod dense;
 pub mod dflash2;

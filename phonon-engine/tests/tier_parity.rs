@@ -1,3 +1,5 @@
+// Reference loops index several parallel arrays by design.
+#![allow(clippy::needless_range_loop)]
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 

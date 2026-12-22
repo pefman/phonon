@@ -1,6 +1,8 @@
 //! Phonon format v1/v2 importer side: safetensors directory reader, hf_quant_config parser,
 //! model map + classification, plan building, slice conversion, and the
 //! synthetic fixture for tests.
+// Converter helpers mirror tensor layouts and take many shape arguments.
+#![allow(clippy::too_many_arguments)]
 
 pub mod dflash2;
 pub mod fixture;

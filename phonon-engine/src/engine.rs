@@ -152,7 +152,7 @@ pub struct Generation {
     pub dflash_stats: Option<DFlash2Stats>,
 }
 
-/// Cached dense weight: either resident BF16 in VRAM or raw mmap bytes (fallback).
+// Cached dense weight: either resident BF16 in VRAM or raw mmap bytes (fallback).
 // DenseMat is defined in crate::dense.
 
 enum ForwardOut {
@@ -288,50 +288,50 @@ impl Engine {
             ExpertSlotLayout::for_dims(reg.dims.hidden_size, reg.dims.moe_intermediate_size);
 
         // Pre-dense VRAM check: ensure dense BF16 (~4.48 GiB) + slots + reserve + 1024-expert floor fit.
-        if opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
-            if let Ok((pre_free, pre_total)) = phonon_kernels::mem_get_info() {
-                if max_running > 1 {
-                    let effective_total =
-                        opts.tier.max_vram_mib.map(|m| m * MIB).unwrap_or(pre_total);
-                    let ws_est_mib = if effective_total / MIB >= 14 * 1024 {
-                        720
-                    } else {
-                        290
-                    };
-                    let base_est = (4586 + ws_est_mib + 260) * MIB;
-                    let reserve = opts.tier.vram_reserve_mib * MIB;
-                    let avail = if opts.tier.max_vram_mib.is_some() {
-                        effective_total.saturating_sub(base_est + reserve)
-                    } else {
-                        pre_free.saturating_sub(base_est + reserve)
-                    };
-                    let min_experts = 1024usize;
-                    let experts_for = |n: usize| -> usize {
-                        avail.saturating_sub(n * per_slot_total_bytes) / layout_pre.stride_bytes
-                    };
-                    if experts_for(max_running) < min_experts {
-                        let max_fit = (1..max_running)
-                            .rev()
-                            .find(|&n| experts_for(n) >= min_experts)
-                            .unwrap_or(1);
-                        return Err(EngineError::Invalid(format!(
-                            "--max-running {max_running} at --context {} needs {:.1} MiB/slot ({:.1} MiB total), leaving only {} VRAM experts (< {min_experts} floor with {} MiB reserve on {:.2} GiB VRAM); largest --max-running that fits is {max_fit} (or lower --context)",
-                            opts.max_seq_len,
-                            per_slot_total_bytes as f64 / MIB as f64,
-                            (max_running * per_slot_total_bytes) as f64 / MIB as f64,
-                            experts_for(max_running),
-                            opts.tier.vram_reserve_mib,
-                            effective_total as f64 / (1024.0 * 1024.0 * 1024.0),
-                        )));
-                    }
+        if opts.upload_dense_to_vram
+            && phonon_kernels::has_cuda()
+            && let Ok((pre_free, pre_total)) = phonon_kernels::mem_get_info()
+        {
+            if max_running > 1 {
+                let effective_total = opts.tier.max_vram_mib.map(|m| m * MIB).unwrap_or(pre_total);
+                let ws_est_mib = if effective_total / MIB >= 14 * 1024 {
+                    720
+                } else {
+                    290
+                };
+                let base_est = (4586 + ws_est_mib + 260) * MIB;
+                let reserve = opts.tier.vram_reserve_mib * MIB;
+                let avail = if opts.tier.max_vram_mib.is_some() {
+                    effective_total.saturating_sub(base_est + reserve)
+                } else {
+                    pre_free.saturating_sub(base_est + reserve)
+                };
+                let min_experts = 1024usize;
+                let experts_for = |n: usize| -> usize {
+                    avail.saturating_sub(n * per_slot_total_bytes) / layout_pre.stride_bytes
+                };
+                if experts_for(max_running) < min_experts {
+                    let max_fit = (1..max_running)
+                        .rev()
+                        .find(|&n| experts_for(n) >= min_experts)
+                        .unwrap_or(1);
+                    return Err(EngineError::Invalid(format!(
+                        "--max-running {max_running} at --context {} needs {:.1} MiB/slot ({:.1} MiB total), leaving only {} VRAM experts (< {min_experts} floor with {} MiB reserve on {:.2} GiB VRAM); largest --max-running that fits is {max_fit} (or lower --context)",
+                        opts.max_seq_len,
+                        per_slot_total_bytes as f64 / MIB as f64,
+                        (max_running * per_slot_total_bytes) as f64 / MIB as f64,
+                        experts_for(max_running),
+                        opts.tier.vram_reserve_mib,
+                        effective_total as f64 / (1024.0 * 1024.0 * 1024.0),
+                    )));
                 }
-                check_pre_dense_vram(
-                    pre_free,
-                    4586 * MIB,
-                    total_kv_budget + per_slot_state_bytes * max_running.saturating_sub(1),
-                    &opts.tier,
-                )?;
             }
+            check_pre_dense_vram(
+                pre_free,
+                4586 * MIB,
+                total_kv_budget + per_slot_state_bytes * max_running.saturating_sub(1),
+                &opts.tier,
+            )?;
         }
 
         let mut vram_mats = HashMap::new();
@@ -720,6 +720,8 @@ impl Engine {
                     .as_ref()
                     .map(|pg| pg.conv_state.len_bytes())
                     .unwrap_or(0);
+                #[allow(clippy::unnecessary_unwrap)]
+                // guarded by chain_ws.is_some() in the enclosing if
                 let cws_stream = &chain_ws.as_ref().unwrap().stream;
                 let df_rt = DFlash2Runtime::new(
                     df_w,
@@ -1243,10 +1245,6 @@ impl Engine {
         Ok(out)
     }
 
-    /// Run one forward step over `token_ids` (prefill: `t = prompt_len`, decode: `t = 1`).
-    /// Returns the vocab logits `[vocab_size]` for the **last** token in `token_ids`,
-    /// plus optional routed expert IDs `[t][40][8]`.
-
     /// Helper: copy a device f32 buffer to host for HookBus when hooks are enabled.
     fn download_dev_f32_for_hook(
         dev: &DeviceBuf,
@@ -1637,22 +1635,22 @@ impl Engine {
                         &chain.stream,
                     )?;
                 }
-                if let Some(df) = self.dflash.as_mut() {
-                    if let Some(tap_idx) = df.weights.tap_slot_for_layer(li) {
-                        let n_cap = t.min(df.max_taps_tokens);
-                        let src_off = t - n_cap;
-                        phonon_kernels::dflash2::dflash2_scatter_tap_dev(
-                            &chain.block_in_dev,
-                            &mut df.taps_dev,
-                            src_off,
-                            n_cap,
-                            h,
-                            tap_idx,
-                            df.weights.params.num_tap_layers,
-                            &chain.stream,
-                        )
-                        .map_err(map_err)?;
-                    }
+                if let Some(df) = self.dflash.as_mut()
+                    && let Some(tap_idx) = df.weights.tap_slot_for_layer(li)
+                {
+                    let n_cap = t.min(df.max_taps_tokens);
+                    let src_off = t - n_cap;
+                    phonon_kernels::dflash2::dflash2_scatter_tap_dev(
+                        &chain.block_in_dev,
+                        &mut df.taps_dev,
+                        src_off,
+                        n_cap,
+                        h,
+                        tap_idx,
+                        df.weights.params.num_tap_layers,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
                 }
                 if hooks.is_enabled()
                     && matches!(li, 19 | 20 | 23 | 24 | 27 | 28 | 31 | 32 | 35 | 36)
@@ -2795,18 +2793,18 @@ impl Engine {
         let mut last_out = ForwardOut::Logits(Vec::new());
         let chunks: Vec<&[u32]> = prompt_ids.chunks(self.prefill_chunk).collect();
         for (ci, chunk) in chunks.iter().enumerate() {
-            if let Some(ref cf) = self.cancel_flag {
-                if cf.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Ok(Generation {
-                        token_ids: Vec::new(),
-                        logprobs: Vec::new(),
-                        top5: Vec::new(),
-                        routed_experts: Vec::new(),
-                        prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                        decode_ms: 0.0,
-                        dflash_stats: None,
-                    });
-                }
+            if let Some(ref cf) = self.cancel_flag
+                && cf.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(Generation {
+                    token_ids: Vec::new(),
+                    logprobs: Vec::new(),
+                    top5: Vec::new(),
+                    routed_experts: Vec::new(),
+                    prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    decode_ms: 0.0,
+                    dflash_stats: None,
+                });
             }
             let is_last = ci + 1 == chunks.len();
             if use_fast_greedy {
@@ -2902,8 +2900,6 @@ impl Engine {
         })
     }
 }
-
-/// Compute exact log_softmax over `logits` and return `(argmax_id, rank1_logprob, top5)`.
 
 /// Output of a single prefill-end or decode step for one sequence slot.
 #[derive(Debug, Clone)]
@@ -3669,8 +3665,6 @@ pub struct IsolatedGoldenProbes {
 }
 
 impl Engine {
-    /// Run isolated single-layer golden probes (G1b, G1d, G1e) without mutating engine state.
-
     fn generate_streaming_dflash<F>(
         &mut self,
         prompt_ids: &[u32],
@@ -3692,18 +3686,18 @@ impl Engine {
         let mut last_out = ForwardOut::Logits(Vec::new());
         let chunks: Vec<&[u32]> = prompt_ids.chunks(self.prefill_chunk).collect();
         for (ci, chunk) in chunks.iter().enumerate() {
-            if let Some(ref cf) = self.cancel_flag {
-                if cf.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Ok(Generation {
-                        token_ids: Vec::new(),
-                        logprobs: Vec::new(),
-                        top5: Vec::new(),
-                        routed_experts: Vec::new(),
-                        prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                        decode_ms: 0.0,
-                        dflash_stats: Some(stats),
-                    });
-                }
+            if let Some(ref cf) = self.cancel_flag
+                && cf.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(Generation {
+                    token_ids: Vec::new(),
+                    logprobs: Vec::new(),
+                    top5: Vec::new(),
+                    routed_experts: Vec::new(),
+                    prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    decode_ms: 0.0,
+                    dflash_stats: Some(stats),
+                });
             }
             let is_last = ci + 1 == chunks.len();
             let (out, _) =
@@ -3756,10 +3750,10 @@ impl Engine {
         while token_ids.len() < gen_opts.max_tokens
             && self.slots[0].pos_cursor < self.opts.max_seq_len
         {
-            if let Some(ref cf) = self.cancel_flag {
-                if cf.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
+            if let Some(ref cf) = self.cancel_flag
+                && cf.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                break;
             }
             let remaining = gen_opts.max_tokens - token_ids.len();
             let step_emitted = self.dflash_solo_decode_step_ex(
@@ -3886,15 +3880,14 @@ impl Engine {
             if state.cooldown_remaining > 0 {
                 state.cooldown_remaining -= 1;
                 // Warm the drafter KV ring with the last few T=1 taps right before re-probing.
-                if state.cooldown_remaining < DFLASH2_COOLDOWN_WARM_TAPS {
-                    if let (Some(chain), Some(df)) = (self.chain_ws.as_ref(), self.dflash.as_mut())
-                    {
-                        df.ingest_taps_from_buf(1, end_pos, &chain.stream)?;
-                        if state.ctx_ingested_during_cooldown == 0 {
-                            state.kv_valid_start = end_pos.saturating_sub(1);
-                        }
-                        state.ctx_ingested_during_cooldown += 1;
+                if state.cooldown_remaining < DFLASH2_COOLDOWN_WARM_TAPS
+                    && let (Some(chain), Some(df)) = (self.chain_ws.as_ref(), self.dflash.as_mut())
+                {
+                    df.ingest_taps_from_buf(1, end_pos, &chain.stream)?;
+                    if state.ctx_ingested_during_cooldown == 0 {
+                        state.kv_valid_start = end_pos.saturating_sub(1);
                     }
+                    state.ctx_ingested_during_cooldown += 1;
                 }
                 if state.cooldown_remaining == 0 {
                     state.active_steps = 0;

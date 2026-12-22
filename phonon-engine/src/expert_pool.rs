@@ -395,19 +395,19 @@ impl ExpertPool {
                             continue;
                         }
                         let slab_bytes = chunk.len() * stride;
-                        if let Ok((free_now, _)) = mem_get_info() {
-                            if free_now.saturating_sub(slab_bytes) < plan.vram_reserve_bytes {
-                                warnings.push(format!(
+                        if let Ok((free_now, _)) = mem_get_info()
+                            && free_now.saturating_sub(slab_bytes) < plan.vram_reserve_bytes
+                        {
+                            warnings.push(format!(
                                     "VRAM reserve hit during slab load (free {} MiB, slab {} MiB, reserve {} MiB); demoting {} experts to RAM/SSD",
                                     free_now / MIB,
                                     slab_bytes / MIB,
                                     plan.vram_reserve_bytes / MIB,
                                     plan.vram_order.len().saturating_sub(stats.n_vram),
                                 ));
-                                vram_oom = true;
-                                demoted_from_vram.extend_from_slice(chunk);
-                                continue;
-                            }
+                            vram_oom = true;
+                            demoted_from_vram.extend_from_slice(chunk);
+                            continue;
                         }
                         let mut slab = match alloc_bytes(slab_bytes) {
                             Ok(buf) => buf,
@@ -430,25 +430,23 @@ impl ExpertPool {
                         // If LRU mirror is enabled (!ram_capped), pack directly into a retained
                         // pinned RAM slab and H2D from it (0 extra pack work, enables 100% VRAM LRU!).
                         let mut mirrored = false;
-                        if enable_lru_mirror {
-                            if let Ok(mut mirror_slab) = alloc_pinned_bytes(slab_bytes) {
-                                pack_batch_parallel(
-                                    weights,
-                                    chunk,
-                                    &layout,
-                                    mirror_slab.as_mut_slice(),
-                                    vram_threads,
-                                )?;
-                                copy_h2d_async(&mut slab, 0, mirror_slab.as_slice(), &copy_stream)
-                                    .map_err(|e| {
-                                        EngineError::Cuda(format!("vram slab h2d: {e}"))
-                                    })?;
-                                stream_sync(&copy_stream).map_err(|e| {
-                                    EngineError::Cuda(format!("vram slab mirror sync: {e}"))
-                                })?;
-                                vram_mirror_slabs.push((mirror_slab, chunk.to_vec()));
-                                mirrored = true;
-                            }
+                        if enable_lru_mirror
+                            && let Ok(mut mirror_slab) = alloc_pinned_bytes(slab_bytes)
+                        {
+                            pack_batch_parallel(
+                                weights,
+                                chunk,
+                                &layout,
+                                mirror_slab.as_mut_slice(),
+                                vram_threads,
+                            )?;
+                            copy_h2d_async(&mut slab, 0, mirror_slab.as_slice(), &copy_stream)
+                                .map_err(|e| EngineError::Cuda(format!("vram slab h2d: {e}")))?;
+                            stream_sync(&copy_stream).map_err(|e| {
+                                EngineError::Cuda(format!("vram slab mirror sync: {e}"))
+                            })?;
+                            vram_mirror_slabs.push((mirror_slab, chunk.to_vec()));
+                            mirrored = true;
                         }
                         if !mirrored {
                             // Double-buffered pack + async H2D upload into slab.
@@ -611,17 +609,16 @@ impl ExpertPool {
                     byte_off,
                     ptr,
                 } = locs[l][e]
+                    && ram_backing[l][e].is_some()
                 {
-                    if ram_backing[l][e].is_some() {
-                        lru_slots[l].push(LruSlot {
-                            slab,
-                            byte_off,
-                            ptr: ptr as usize,
-                            expert: e,
-                            last_used: 0,
-                        });
-                        total_lru_slots += 1;
-                    }
+                    lru_slots[l].push(LruSlot {
+                        slab,
+                        byte_off,
+                        ptr: ptr as usize,
+                        expert: e,
+                        last_used: 0,
+                    });
+                    total_lru_slots += 1;
                 }
             }
         }

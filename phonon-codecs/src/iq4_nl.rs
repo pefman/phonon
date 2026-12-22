@@ -3,7 +3,8 @@
 //! Block layout (32 elements -> 18 bytes = 4.5 bits/weight):
 //!   - bytes 0..2:  IEEE-754 binary16 (FP16) little-endian signed scale d
 //!   - bytes 2..18: 16 packed bytes holding 32 4-bit codebook indices:
-//!                  byte 2 + j has low nibble = element 2*j, high nibble = element 2*j + 1.
+//!     byte 2 + j has low nibble = element 2*j, high nibble = element 2*j + 1.
+//!
 //! Dequantization: out[i] = f16_to_f32(d) * (IQ4_NL_KVALUES[idx[i]] as f32).
 
 use crate::e4m3::e4m3_to_f32;

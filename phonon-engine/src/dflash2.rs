@@ -498,7 +498,7 @@ impl DFlash2Runtime {
         stream: &CudaStream,
     ) -> EngineResult<Vec<u32>> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        debug_assert!(q_len >= 2 && q_len <= DFLASH2_MAX_BLOCK);
+        debug_assert!((2..=DFLASH2_MAX_BLOCK).contains(&q_len));
         debug_assert!(ctx_len <= DFLASH2_CTX_CHUNK);
         let h = self.weights.params.hidden_size;
         let m = q_len - 1;
@@ -617,6 +617,7 @@ impl DFlash2Runtime {
 /// against any target distribution p at T > 0:
 /// - Accept draft_tok with probability p[draft_tok].
 /// - On reject, sample from p with p[draft_tok] = 0 renormalized by 1 - p[draft_tok].
+///
 /// Preserves the exact target distribution p for every token x.
 pub fn speculative_accept_deterministic(
     p: &[f32],

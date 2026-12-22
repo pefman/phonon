@@ -252,11 +252,10 @@ impl KvCache {
     }
 
     pub fn num_compressed_indexer_blocks(&self) -> usize {
-        if self.indexer_head_dim == 0 {
-            0
-        } else {
-            self.compressed_idx_k_fp8.len() / self.indexer_head_dim
-        }
+        self.compressed_idx_k_fp8
+            .len()
+            .checked_div(self.indexer_head_dim)
+            .unwrap_or(0)
     }
 }
 

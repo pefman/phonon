@@ -3,6 +3,8 @@
 //! Build rules (AGENTS.md): hot-path kernels are hand-written CUDA compiled by
 //! `build.rs` with nvcc for sm_120 / sm_120a; cuBLAS is a correctness reference only.
 //! Machines without nvcc build host-only under `phonon_no_cuda`.
+// CUDA FFI wrappers mirror the kernel signatures, which take many arguments.
+#![allow(clippy::too_many_arguments)]
 
 pub mod dflash2;
 
@@ -1231,8 +1233,6 @@ mod cuda {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-
     /// Single-row (t=1) in-place PLE dilated conv on row row_idx of a batched [B, ch] tensor.
     #[allow(clippy::too_many_arguments)]
     pub fn ple_dilated_conv_row_dev(
@@ -1835,7 +1835,6 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn hc_mix_bf16_dev(
         hyper_in_dev: &DeviceBuf,
         hc_norm_bf16_dev: &DeviceBuf,
@@ -2107,6 +2106,9 @@ mod cuda {
         })
     }
 
+    /// # Safety
+    /// The caller must pass device buffers and metadata pointers that match the
+    /// kernel's shapes and stay valid until the work on 'stream' completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn nvfp4_fused_gate_up_silu_quant_decode_meta_ptr(
         act_gate_codes_dev: &DeviceBuf,
@@ -2144,6 +2146,9 @@ mod cuda {
         })
     }
 
+    /// # Safety
+    /// The caller must pass device buffers and metadata pointers that match the
+    /// kernel's shapes and stay valid until the work on 'stream' completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn nvfp4_grouped_gemm_decode_direct_meta_ptr(
         act_codes_dev: &DeviceBuf,
@@ -2173,6 +2178,9 @@ mod cuda {
         })
     }
 
+    /// # Safety
+    /// The caller must pass device buffers and metadata pointers that match the
+    /// kernel's shapes and stay valid until the work on 'stream' completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr(
         act_codes_dev: &DeviceBuf,
@@ -2206,6 +2214,9 @@ mod cuda {
         })
     }
 
+    /// # Safety
+    /// The caller must pass device buffers and metadata pointers that match the
+    /// kernel's shapes and stay valid until the work on 'stream' completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn nvfp4_grouped_gemm_prefill_bm32_meta_ptr(
         act_codes_dev: &DeviceBuf,
@@ -2517,7 +2528,6 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn linear_int8_row_dev_async(
         a_dev: &DeviceBuf,
         weight_blob_dev: &DeviceBuf,
@@ -2762,7 +2772,7 @@ mod cuda {
             phonon_argmax_top5_row_dev(
                 logits_dev.as_ptr() as *const f32,
                 logits_row_offset,
-                scratch_dev.as_mut_ptr() as *mut c_void,
+                scratch_dev.as_mut_ptr(),
                 out_ids_dev.as_mut_ptr() as *mut u32,
                 out_offset,
                 out_lps_dev.as_mut_ptr() as *mut f32,

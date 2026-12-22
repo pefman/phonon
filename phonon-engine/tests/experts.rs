@@ -1,3 +1,5 @@
+// Reference loops index several parallel arrays by design.
+#![allow(clippy::needless_range_loop)]
 use phonon_codecs::{e2m1, e4m3_to_f32, tile_scales};
 use phonon_engine::experts::{
     ActQuant, f32_to_e2m1, f32_to_e4m3, quantize_activation, w4a4_expert_cpu, w4a4_expert_gpu,

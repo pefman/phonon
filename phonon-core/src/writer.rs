@@ -236,7 +236,7 @@ impl PackWriter {
             )));
         }
         for (s, p) in self.header.sections.iter_mut().zip(self.plans.iter_mut()) {
-            let (b3, sha) = std::mem::replace(&mut p.hasher, DualHasher::new()).finish();
+            let (b3, sha) = std::mem::take(&mut p.hasher).finish();
             s.blake3 = b3;
             s.sha256 = sha;
         }

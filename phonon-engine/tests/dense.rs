@@ -49,7 +49,7 @@ fn dense_rope_partial_mrope_hand_computed() {
         assert_eq!(x[8 + i], orig[8 + i]);
     }
     // pos 1: pair 0 (idx 0 & 2): inv_freq[0] = 1.0 -> cos(1), sin(1)
-    assert!((x[8 + 0] - 1.0f32.cos()).abs() < 1e-5);
+    assert!((x[8] - 1.0f32.cos()).abs() < 1e-5);
     assert!((x[8 + 2] - 1.0f32.sin()).abs() < 1e-5);
 }
 
@@ -260,7 +260,9 @@ fn router_topk_softmax_and_chaining_ops_gpu_match_cpu() {
     let mut ids_gpu = vec![0u8; t * tk * 4];
     phonon_kernels::download_bytes(&ids_dev, &mut ids_gpu).unwrap();
     let ids_u32: Vec<u32> = ids_gpu
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let mut w_gpu = vec![0.0f32; t * tk];

@@ -344,10 +344,10 @@ pub fn render_qwen4_prompt(
                 out.push_str(reasoning);
                 out.push_str("</think>");
                 out.push_str(content);
-                if let Some(tcs) = m.tool_calls.as_deref() {
-                    if !tcs.is_empty() {
-                        out.push_str(&render_tool_calls_block(tcs));
-                    }
+                if let Some(tcs) = m.tool_calls.as_deref()
+                    && !tcs.is_empty()
+                {
+                    out.push_str(&render_tool_calls_block(tcs));
                 }
                 out.push_str("<|im_end|>\n");
             }

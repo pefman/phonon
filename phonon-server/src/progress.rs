@@ -276,11 +276,7 @@ impl Drop for RequestProgress {
 }
 
 fn bar(done: usize, total: usize, width: usize) -> String {
-    let filled = if total == 0 {
-        0
-    } else {
-        (done.min(total) * width) / total
-    };
+    let filled = (done.min(total) * width).checked_div(total).unwrap_or(0);
     format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
 }
 
@@ -320,11 +316,9 @@ pub fn format_live(s: &Snapshot) -> String {
 
     let secs = s.elapsed.as_secs_f64();
     if s.decode_elapsed.is_none() {
-        let pct = if s.prompt_total == 0 {
-            0
-        } else {
-            s.prefill_done.min(s.prompt_total) * 100 / s.prompt_total
-        };
+        let pct = (s.prefill_done.min(s.prompt_total) * 100)
+            .checked_div(s.prompt_total)
+            .unwrap_or(0);
         format!(
             "phonon: prefill [{}] {}/{} tok {:>3}%  {:.1}s{}",
             bar(s.prefill_done, s.prompt_total, BAR_WIDTH),

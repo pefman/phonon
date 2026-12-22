@@ -404,9 +404,6 @@ impl QsaGpuWorkspace {
         Ok(out_slice.to_vec())
     }
 
-    /// Device-to-device QSA forward on caller-supplied stream (zero H2D/D2H/sync).
-    #[allow(clippy::too_many_arguments)]
-
     /// Single-row (t=1) QSA decode step on row row_idx of batched [B, ...] tensors.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_step_row_dev(

@@ -143,10 +143,7 @@ fn scheduler_loop_solo(
                     cancel_flag.store(true, Ordering::Relaxed);
                     return false;
                 }
-                if stop_ids.contains(&tid) {
-                    return false;
-                }
-                true
+                !stop_ids.contains(&tid)
             },
         );
 
@@ -209,10 +206,7 @@ impl ActiveSlot {
             self.cancel_flag.store(true, Ordering::Relaxed);
             return false;
         }
-        if self.gen_opts.stop_on_eos && self.stop_token_ids.contains(&token_id) {
-            return false;
-        }
-        true
+        !(self.gen_opts.stop_on_eos && self.stop_token_ids.contains(&token_id))
     }
 }
 
@@ -433,10 +427,10 @@ fn scheduler_loop_batched(
 
         // Dynamic DFlash 2 path: active when exactly 1 slot is running and DFlash 2 is enabled.
         // Drop stale dflash_state if its slot is no longer active.
-        if let Some(ref ds) = dflash_state {
-            if !active.iter().any(|s| s.slot_id == ds.slot_id) {
-                dflash_state = None;
-            }
+        if let Some(ref ds) = dflash_state
+            && !active.iter().any(|s| s.slot_id == ds.slot_id)
+        {
+            dflash_state = None;
         }
 
         if active.len() == 1 && decoding_indices.len() == 1 && engine.dflash_enabled() {
@@ -633,7 +627,7 @@ fn scheduler_loop_batched(
         match engine.decode_batch_step(&items, all_greedy) {
             Ok(outs) => {
                 let mut to_finish: Vec<usize> = Vec::new();
-                for (&idx, step_out) in decoding_indices.iter().zip(outs.into_iter()) {
+                for (&idx, step_out) in decoding_indices.iter().zip(outs) {
                     let sampling = active[idx].gen_opts.sampling;
                     let (tok_id, lp) =
                         Engine::sample_step_out(step_out, sampling, &mut active[idx].rng_state);

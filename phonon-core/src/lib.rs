@@ -19,7 +19,7 @@ pub use writer::PackWriter;
 
 /// Round x up to the next multiple of a (a must be a power of two).
 pub fn align_up(x: usize, a: usize) -> usize {
-    (x + a - 1) / a * a
+    x.div_ceil(a) * a
 }
 
 /// Pack file magic, bytes 0..10. Owner-approved name "PHONONPKG1" is 10 bytes,

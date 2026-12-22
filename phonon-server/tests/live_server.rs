@@ -120,11 +120,11 @@ async fn live_server_health_models_json_and_sse() {
             if rest == "[DONE]" {
                 continue;
             }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(rest) {
-                if let Some(c) = val["choices"][0]["delta"]["content"].as_str() {
-                    assembled.push_str(c);
-                    chunk_count += 1;
-                }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
+                && let Some(c) = val["choices"][0]["delta"]["content"].as_str()
+            {
+                assembled.push_str(c);
+                chunk_count += 1;
             }
         }
     }

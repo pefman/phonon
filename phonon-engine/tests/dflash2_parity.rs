@@ -1,5 +1,6 @@
 //! GPU parity tests for the DFlash 2 drafter CUDA kernels against the PyTorch
 //! reference trace (scripts/dflash2_ref.py -> models/source/dflash2/parity_fixture.bin).
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 use std::collections::HashMap;
 use std::fs::File;

@@ -1,6 +1,8 @@
 //! Capture real Qwen4-35B-A3B auxiliary hidden states (attn_in at layers
 //! 19,20,23,24,27,28,31,32,35,36) from the v1 pack to empirically verify
 //! the exact DFlash 2 tap point against scripts/dflash2_ref.py --verify-taps.
+// Reference loops index several parallel arrays by design.
+#![allow(clippy::needless_range_loop)]
 
 use std::fs::File;
 use std::io::Write;

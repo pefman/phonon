@@ -166,58 +166,58 @@ impl TierOpts {
     /// Load tiering defaults overlaid with PHONON_* environment variables.
     pub fn from_env() -> EngineResult<Self> {
         let mut opts = Self::default();
-        if let Ok(v) = std::env::var("PHONON_VRAM_RESERVE") {
-            if !v.is_empty() {
-                opts.vram_reserve_mib = parse_size_env("PHONON_VRAM_RESERVE", &v)?;
-            }
+        if let Ok(v) = std::env::var("PHONON_VRAM_RESERVE")
+            && !v.is_empty()
+        {
+            opts.vram_reserve_mib = parse_size_env("PHONON_VRAM_RESERVE", &v)?;
         }
-        if let Ok(v) = std::env::var("PHONON_MAX_VRAM") {
-            if !v.is_empty() {
-                opts.max_vram_mib = Some(parse_size_env("PHONON_MAX_VRAM", &v)?);
-            }
+        if let Ok(v) = std::env::var("PHONON_MAX_VRAM")
+            && !v.is_empty()
+        {
+            opts.max_vram_mib = Some(parse_size_env("PHONON_MAX_VRAM", &v)?);
         }
-        if let Ok(v) = std::env::var("PHONON_RAM_RESERVE") {
-            if !v.is_empty() {
-                opts.ram_reserve_mib = Some(parse_size_env("PHONON_RAM_RESERVE", &v)?);
-            }
+        if let Ok(v) = std::env::var("PHONON_RAM_RESERVE")
+            && !v.is_empty()
+        {
+            opts.ram_reserve_mib = Some(parse_size_env("PHONON_RAM_RESERVE", &v)?);
         }
-        if let Ok(v) = std::env::var("PHONON_MAX_RAM") {
-            if !v.is_empty() {
-                opts.max_ram_mib = Some(parse_size_env("PHONON_MAX_RAM", &v)?);
-            }
+        if let Ok(v) = std::env::var("PHONON_MAX_RAM")
+            && !v.is_empty()
+        {
+            opts.max_ram_mib = Some(parse_size_env("PHONON_MAX_RAM", &v)?);
         }
-        if let Ok(v) = std::env::var("PHONON_VRAM_EXPERTS") {
-            if !v.is_empty() {
-                opts.vram_experts = Some(parse_usize_env("PHONON_VRAM_EXPERTS", &v)?);
-            }
+        if let Ok(v) = std::env::var("PHONON_VRAM_EXPERTS")
+            && !v.is_empty()
+        {
+            opts.vram_experts = Some(parse_usize_env("PHONON_VRAM_EXPERTS", &v)?);
         }
-        if let Ok(v) = std::env::var("PHONON_RAM_EXPERTS") {
-            if !v.is_empty() {
-                opts.ram_experts = Some(parse_usize_env("PHONON_RAM_EXPERTS", &v)?);
-            }
+        if let Ok(v) = std::env::var("PHONON_RAM_EXPERTS")
+            && !v.is_empty()
+        {
+            opts.ram_experts = Some(parse_usize_env("PHONON_RAM_EXPERTS", &v)?);
         }
-        if let Ok(v) = std::env::var("PHONON_NGRAM_LOCATION") {
-            if !v.is_empty() {
-                opts.ngram_mode = NgramModeOpt::parse(&v)?;
-            }
+        if let Ok(v) = std::env::var("PHONON_NGRAM_LOCATION")
+            && !v.is_empty()
+        {
+            opts.ngram_mode = NgramModeOpt::parse(&v)?;
         }
-        if let Ok(v) = std::env::var("PHONON_NGRAM_CACHE") {
-            if !v.is_empty() {
-                opts.ngram_cache_mib = parse_size_env("PHONON_NGRAM_CACHE", &v)?;
-            }
+        if let Ok(v) = std::env::var("PHONON_NGRAM_CACHE")
+            && !v.is_empty()
+        {
+            opts.ngram_cache_mib = parse_size_env("PHONON_NGRAM_CACHE", &v)?;
         }
-        if let Ok(v) = std::env::var("PHONON_EXPERT_PROFILE") {
-            if !v.is_empty() {
-                opts.expert_profile = Some(PathBuf::from(v));
-            }
+        if let Ok(v) = std::env::var("PHONON_EXPERT_PROFILE")
+            && !v.is_empty()
+        {
+            opts.expert_profile = Some(PathBuf::from(v));
         }
-        if let Ok(v) = std::env::var("PHONON_CALIBRATE") {
-            if !v.is_empty() {
-                opts.calibrate = matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                );
-            }
+        if let Ok(v) = std::env::var("PHONON_CALIBRATE")
+            && !v.is_empty()
+        {
+            opts.calibrate = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
         }
         Ok(opts)
     }
@@ -365,10 +365,10 @@ impl ExpertProfile {
     }
 
     pub fn record(&mut self, layer: usize, expert: usize, delta: u64) {
-        if let Some(row) = self.counts.get_mut(layer) {
-            if let Some(slot) = row.get_mut(expert) {
-                *slot = slot.saturating_add(delta);
-            }
+        if let Some(row) = self.counts.get_mut(layer)
+            && let Some(slot) = row.get_mut(expert)
+        {
+            *slot = slot.saturating_add(delta);
         }
     }
 
@@ -408,10 +408,10 @@ impl ExpertProfile {
     }
 
     pub fn save(&self, path: &Path) -> EngineResult<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
         std::fs::write(path, json)?;
@@ -550,11 +550,9 @@ pub fn plan_tiers(
     }
 
     let vram_for_experts = effective_free_vram.saturating_sub(min_vram_after_dense);
-    let auto_vram_experts = if dims.expert_stride_bytes > 0 {
-        (vram_for_experts / dims.expert_stride_bytes).min(total_experts)
-    } else {
-        0
-    };
+    let auto_vram_experts = vram_for_experts
+        .checked_div(dims.expert_stride_bytes)
+        .map_or(0, |n| n.min(total_experts));
     let n_vram_experts = opts
         .vram_experts
         .map(|n| n.min(total_experts))
@@ -606,11 +604,9 @@ pub fn plan_tiers(
     }
 
     let remaining_after_vram = total_experts.saturating_sub(n_vram_experts);
-    let auto_ram_experts = if dims.expert_stride_bytes > 0 {
-        (ram_for_experts / dims.expert_stride_bytes).min(remaining_after_vram)
-    } else {
-        0
-    };
+    let auto_ram_experts = ram_for_experts
+        .checked_div(dims.expert_stride_bytes)
+        .map_or(0, |n| n.min(remaining_after_vram));
     let n_ram_experts = opts
         .ram_experts
         .map(|n| n.min(remaining_after_vram))

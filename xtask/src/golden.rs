@@ -332,7 +332,7 @@ fn read_f32_sidecar(path: &Path) -> Result<Vec<f32>, String> {
         ));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4);
-    for ch in bytes.chunks_exact(4) {
+    for ch in bytes.as_chunks::<4>().0 {
         out.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
     }
     Ok(out)

@@ -79,7 +79,7 @@ fn tmp_path(tag: &str) -> PathBuf {
     ))
 }
 
-fn write_pack(path: &PathBuf, dense: &[u8], experts: &[u8], ngram: &[u8]) {
+fn write_pack(path: &std::path::Path, dense: &[u8], experts: &[u8], ngram: &[u8]) {
     let mut w = PackWriter::create(path, header_3_sections()).unwrap();
     // dense in two chunks — exercises multi-chunk hashing order.
     let split = dense.len() / 2;
@@ -148,7 +148,7 @@ fn sections_2mib_aligned_and_header_padded() {
     let padded = align_up(header_len, HEADER_ALIGN);
     let first = align_up(22 + padded, SECTION_ALIGN);
     assert_eq!(h.sections[0].offset, first, "first section offset");
-    assert!(first % SECTION_ALIGN == 0);
+    assert!(first.is_multiple_of(SECTION_ALIGN));
 
     // Sizes match the plan; offsets chain with 2 MiB alignment.
     assert_eq!(h.sections[0].size, 100_000);

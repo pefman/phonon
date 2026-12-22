@@ -178,8 +178,6 @@ impl ExpertSlotLayout {
     }
 }
 
-/// Persistent GPU + pinned-RAM workspace for grouped NVFP4 MoE layers.
-
 /// Lightweight persistent thread pool for parallel mmap -> pinned-RAM expert copies.
 /// Zero external dependencies and zero per-call allocations.
 struct CopyJob {
@@ -1221,14 +1219,14 @@ impl MoeWorkspace {
         };
 
         let max_m_e = buckets.iter().map(|b| b.m_e).max().unwrap_or(0);
-        let dims_aligned = (k16_in % 4 == 0) && (k16_mid % 4 == 0);
+        let dims_aligned = k16_in.is_multiple_of(4) && k16_mid.is_multiple_of(4);
 
         if (max_m_e <= 8
             || (max_m_e <= 16
                 && buckets.iter().map(|b| b.m_e as usize).sum::<usize>() <= 16 * self.top_k))
             && dims_aligned
-            && (self.inter % 16 == 0)
-            && (self.hidden % 32 == 0)
+            && self.inter.is_multiple_of(16)
+            && self.hidden.is_multiple_of(32)
         {
             // Decode fast path (P4): fused gate+up+SiLU+NVFP4-quant (BM_N=16, BN_M=8, 2 warps/CTA,
             // zero-smem K-loop) + direct-register down GEMM (BM_N=32, BN_M=8, 2 warps/CTA).
@@ -1313,8 +1311,8 @@ impl MoeWorkspace {
         if max_m_e > 8
             && all_gate_up_same
             && dims_aligned
-            && (self.inter % 32 == 0)
-            && (self.hidden % 64 == 0)
+            && self.inter.is_multiple_of(32)
+            && self.hidden.is_multiple_of(64)
         {
             // Prefill fast path (P4): fused gate+up+SiLU+NVFP4-quant (BM_N=32, BN_M=32, 2-stage cp.async)
             // + BN_M=32 2-stage cp.async down GEMM (4x weight reuse & 4x smaller tile list).
@@ -1522,7 +1520,7 @@ impl MoeWorkspace {
                 event_record(&self.lru_h2d_done, &self.copy_stream).map_err(map_err)?;
                 lru_waited = true;
             }
-            for ((eid, pairs), loc) in entries.into_iter().zip(locs.into_iter()) {
+            for ((eid, pairs), loc) in entries.into_iter().zip(locs) {
                 match loc {
                     ExpertLoc::Vram { ptr, .. } => vram_entries.push((eid, ptr, pairs)),
                     ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => {
@@ -1534,7 +1532,7 @@ impl MoeWorkspace {
             let entries: Vec<(u32, Vec<(usize, usize)>)> = by_exp.into_iter().collect();
             let active_ids: Vec<usize> = entries.iter().map(|(eid, _)| *eid as usize).collect();
             let locs = pool.locs_for_experts(layer_idx, &active_ids);
-            for ((eid, pairs), loc) in entries.into_iter().zip(locs.into_iter()) {
+            for ((eid, pairs), loc) in entries.into_iter().zip(locs) {
                 match loc {
                     ExpertLoc::Vram { ptr, .. } => vram_entries.push((eid, ptr, pairs)),
                     ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => {
@@ -1621,28 +1619,26 @@ impl MoeWorkspace {
         let mut pf_ptrs: Vec<*const u8> = Vec::new();
         let mut pf_pairs: usize = 0;
 
-        if t > 4 {
-            if let Some((pf_layer, pf_slot, pf_eids)) = active_prefetch {
-                if pf_layer == layer_idx && !pf_eids.is_empty() {
-                    let stride = self.layout.stride_bytes;
-                    let vram_base = self.vram_slots[pf_slot].as_ptr() as *const u8;
-                    let mut rem_stream = Vec::with_capacity(stream_buckets.len());
-                    for (b, loc) in stream_buckets.into_iter() {
-                        if let Some(&(_, sub_idx)) =
-                            pf_eids.iter().find(|&&(eid, _)| eid == b.expert_id)
-                        {
-                            pf_pairs += b.m_e as usize;
-                            pf_buckets.push(b);
-                            pf_ptrs.push(unsafe { vram_base.add(sub_idx * stride) });
-                        } else {
-                            rem_stream.push((b, loc));
-                        }
-                    }
-                    stream_buckets = rem_stream;
-                    if !pf_buckets.is_empty() {
-                        pf_slot_opt = Some(pf_slot);
-                    }
+        if t > 4
+            && let Some((pf_layer, pf_slot, pf_eids)) = active_prefetch
+            && pf_layer == layer_idx
+            && !pf_eids.is_empty()
+        {
+            let stride = self.layout.stride_bytes;
+            let vram_base = self.vram_slots[pf_slot].as_ptr() as *const u8;
+            let mut rem_stream = Vec::with_capacity(stream_buckets.len());
+            for (b, loc) in stream_buckets.into_iter() {
+                if let Some(&(_, sub_idx)) = pf_eids.iter().find(|&&(eid, _)| eid == b.expert_id) {
+                    pf_pairs += b.m_e as usize;
+                    pf_buckets.push(b);
+                    pf_ptrs.push(unsafe { vram_base.add(sub_idx * stride) });
+                } else {
+                    rem_stream.push((b, loc));
                 }
+            }
+            stream_buckets = rem_stream;
+            if !pf_buckets.is_empty() {
+                pf_slot_opt = Some(pf_slot);
             }
         }
 

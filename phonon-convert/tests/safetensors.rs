@@ -17,7 +17,7 @@ const SHARD: &str = "model-00001-of-00001.safetensors";
 /// Returns the raw data bytes each tensor should decode to.
 fn build_synthetic_dir(dir: &Path) -> (Vec<u8>, Vec<u8>) {
     let t1_data: Vec<u8> = (0..8u8).collect(); // 4×2 U8
-    let t2_data: Vec<u8> = (0..12u8).map(|i| (i * 7) as u8).collect(); // 3×2 BF16 = 12 B
+    let t2_data: Vec<u8> = (0..12u8).map(|i| i * 7).collect(); // 3×2 BF16 = 12 B
 
     let header = serde_json::json!({
         "t1": { "dtype": "U8", "shape": [4, 2], "data_offsets": [0, 8] },

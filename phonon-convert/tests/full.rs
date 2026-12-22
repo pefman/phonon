@@ -41,7 +41,9 @@ fn i64_vec(st: &SafetensorsDir, name: &str) -> Vec<i64> {
     let bytes = st.tensor_bytes(name).unwrap();
     assert_eq!(bytes.len() % 8, 0, "{name}: I64 length not a multiple of 8");
     bytes
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
         .collect()
 }

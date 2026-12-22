@@ -1,3 +1,5 @@
+// Tests start from defaults and override a few fields for readability.
+#![allow(clippy::field_reassign_with_default)]
 use phonon_engine::EngineError;
 use phonon_engine::loader::KvMode;
 use phonon_engine::tiering::{
