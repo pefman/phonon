@@ -29,7 +29,7 @@ use crate::{EngineError, EngineResult};
 
 pub const DFLASH2_MIN_BLOCK: usize = 4;
 pub const DFLASH2_MAX_BLOCK: usize = 8;
-pub const DFLASH2_DEFAULT_BLOCK: usize = 8;
+pub const DFLASH2_DEFAULT_BLOCK: usize = 4;
 pub const DFLASH2_CTX_CHUNK: usize = 64;
 
 /// Cumulative statistics for DFlash 2 speculative decoding.

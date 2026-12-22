@@ -199,3 +199,68 @@ fn dflash2_greedy_exactness_and_speed() {
     }
 }
 
+
+
+
+#[test]
+#[ignore = "measures DFlash 2 acceptance length and speed across block=4..8 on tg128, chat-1k, code, json"]
+fn dflash2_block_sweep_workloads() {
+    let pack = v2_pack_path().expect("v2 pack not found");
+    let tok = tok_dir_path().expect("tokenizer dir not found");
+
+    let chat_wrap = |user: &str| -> String {
+        format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    };
+    let chat_1k_filler = "In distributed systems, consensus protocols like Raft and Paxos ensure replicated state machines agree on a log of commands even when nodes crash or network partitions occur. Leader election, log replication, and safety invariants work together so committed entries are never lost. ".repeat(16);
+    let workloads: [(&str, String, usize); 4] = [
+        ("tg128", chat_wrap("Write a clear, detailed technical explanation of how modern GPU memory hierarchies work, covering HBM, L2 cache, shared memory, and register files."), 128),
+        ("chat-1k", chat_wrap(&format!("{chat_1k_filler}\nSummarize the three key properties of Raft consensus in bullet points with concrete examples.")), 128),
+        ("code", chat_wrap("Implement a complete, self-contained thread-safe LRU cache in Rust using std::collections::HashMap and std::sync::Mutex, with get, put, len, and unit tests."), 128),
+        ("json", chat_wrap("Generate a valid JSON object containing an array of 10 fictional European cities with fields: id, name, country, population, latitude, longitude, and a list of 3 landmarks."), 128),
+    ];
+
+    let mut base_tps: Vec<f64> = Vec::new();
+    let mut base_tokens: Vec<Vec<u32>> = Vec::new();
+    {
+        let mut eng = Engine::load(&pack, Some(&tok), make_opts(Some(false), 4, 1)).expect("load OFF");
+        let mut hooks = HookBus::disabled();
+        for (name, prompt, max_tok) in &workloads {
+            let ids = eng.tokenizer().expect("tok").encode_ids(prompt).expect("encode");
+            let gen_opts = GenerateOpts {
+                max_tokens: *max_tok,
+                stop_on_eos: true,
+                record_routed_experts: false,
+                sampling: None,
+            };
+            let g = eng.generate(&ids, gen_opts, &mut hooks).expect("gen OFF");
+            let tps = (g.token_ids.len().saturating_sub(1)) as f64 / (g.decode_ms / 1000.0).max(1e-6);
+            println!("[OFF] {:8} ({:4} prompt tok): {:3} gen tok, {:6.1} tok/s", name, ids.len(), g.token_ids.len(), tps);
+            base_tps.push(tps);
+            base_tokens.push(g.token_ids);
+        }
+    }
+
+    for blk in 4..=8 {
+        let mut eng = Engine::load(&pack, Some(&tok), make_opts(Some(true), blk, 1)).expect("load DFlash");
+        let mut hooks = HookBus::disabled();
+        for (idx, (name, prompt, max_tok)) in workloads.iter().enumerate() {
+            let ids = eng.tokenizer().expect("tok").encode_ids(prompt).expect("encode");
+            let gen_opts = GenerateOpts {
+                max_tokens: *max_tok,
+                stop_on_eos: true,
+                record_routed_experts: false,
+                sampling: None,
+            };
+            let g = eng.generate(&ids, gen_opts, &mut hooks).expect("gen DFlash");
+            if g.token_ids != base_tokens[idx] { let pos = g.token_ids.iter().zip(&base_tokens[idx]).position(|(a,b)| a != b).unwrap_or(0); println!("  [MISMATCH] {name} b={blk} first_diff_pos={pos}: got={} base={} top5={:?}", g.token_ids[pos], base_tokens[idx][pos], g.top5.get(pos)); }
+            let tps = (g.token_ids.len().saturating_sub(1)) as f64 / (g.decode_ms / 1000.0).max(1e-6);
+            let st = g.dflash_stats.expect("stats");
+            let al = st.mean_accept_len();
+            let acc = st.accept_rate() * 100.0;
+            println!(
+                "[b={}] {:8}: {:6.1} tok/s ({:.2}x), AL={:.2}/{}, acc={:5.1}%, draft={:5.1}ms verify={:6.1}ms rb={:4.1}ms",
+                blk, name, tps, tps / base_tps[idx], al, blk, acc, st.draft_ms, st.verify_ms, st.rollback_ms
+            );
+        }
+    }
+}
