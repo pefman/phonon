@@ -70,7 +70,30 @@ def http_sse(path: str, payload: dict, timeout: int = 120) -> tuple[str, str, di
     return "".join(reasoning_parts), "".join(content_parts), usage
 
 
-def start_server(thinking: str, log_file: Path) -> subprocess.Popen:
+def make_server_log_path(run_label: str) -> Path:
+    log_dir = Path(os.environ.get('PHONON_SERVER_LOG_DIR', str(REPO_ROOT / 'logs' / 'server')))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    safe = ''.join(c if (c.isalnum() or c in '._-') else '-' for c in run_label).strip('-') or 'harness'
+    ts = time.strftime('%Y-%m-%d_%H%M%S')
+    return log_dir / f'{ts}-{safe}.log'
+
+
+def start_server(thinking: str, log_file: Path | None = None) -> subprocess.Popen:
+    import threading
+    if log_file is None:
+        log_file = make_server_log_path(f'harness-thinking-{thinking}')
+    try:
+        display_log = str(log_file.resolve().relative_to(REPO_ROOT.resolve()))
+    except ValueError:
+        display_log = str(log_file)
+    manifest = os.environ.get('PHONON_SERVER_LOG_MANIFEST')
+    if manifest:
+        try:
+            with open(manifest, 'a', encoding='utf-8') as mf:
+                mf.write(display_log + '\n')
+        except OSError:
+            pass
+    print(f'[harness] server log: {display_log}', flush=True)
     cmd = [
         str(SERVER_BIN),
         *SERVER_ARGS,
@@ -80,8 +103,20 @@ def start_server(thinking: str, log_file: Path) -> subprocess.Popen:
         "--context", str(CONTEXT),
         "--thinking", thinking,
     ]
-    lf = open(log_file, "wb")
-    proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
+    lf = open(log_file, 'a', encoding='utf-8', buffering=1)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+
+    def _drain() -> None:
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                ts = time.strftime('%H:%M:%S')
+                lf.write(f'[{ts}] {line.rstrip()}\n')
+                lf.flush()
+        finally:
+            lf.close()
+
+    threading.Thread(target=_drain, daemon=True).start()
     deadline = time.time() + 90
     while time.time() < deadline:
         if proc.poll() is not None:

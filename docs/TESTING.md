@@ -14,6 +14,11 @@ cargo test --workspace --locked
 - Hermetic unit and integration tests must pass with zero skips on every commit (local gate). A basic build-only GitHub CI (no GPU) also checks formatting, the release build with the CUDA kernels, and the tests that need no GPU or model pack on every push and pull request; GPU and model tests run only on the local gate.
 - Real-pack and full-model GPU tests are marked `#[ignore]` so the default workspace gate stays fast and safe in any terminal.
 
+## 1b. Test and server logging
+
+- **Test logs:** Wrap GPU test and benchmark runs with `scripts/logrun.sh "<title>" <cmd...>`, which writes timestamped test harness output to `logs/test-runs.log` (gitignored).
+- **Separate server logs:** Whenever `scripts/bench.py` or `tests/harness/run_harness.py` launches `phonon serve`, it writes the server stdout and stderr (merged, line-buffered with `[HH:MM:SS]` timestamps so `tail -f` works live) to a separate file under `logs/server/<YYYY-MM-DD_HHMMSS>-<run-label>.log`. Server output is never mixed into `logs/test-runs.log`; `scripts/logrun.sh` records a single `server log: <path>` pointer line per launched server.
+
 ## 2. Real-pack and GPU test rules (GPU machine)
 
 The reference test machine is an RTX 5080 16 GB with an i7-14700K and 64 GB RAM. Where `systemd-oomd` watches `app.slice` (common on systemd desktops), graphical terminals can be killed at >60% memory PSI for 10s; run heavy tests from a TTY or SSH session.

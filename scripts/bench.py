@@ -610,28 +610,66 @@ def run_golden_legacy(
     }
 
 
+def make_server_log_path(run_label: str) -> Path:
+    """Return logs/server/<YYYY-MM-DD_HHMMSS>-<run-label>.log under the repo root."""
+    log_dir = Path(os.environ.get('PHONON_SERVER_LOG_DIR', str(REPO_ROOT / 'logs' / 'server')))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    safe_label = re.sub(r'[^A-Za-z0-9._-]+', '-', run_label).strip('-') or 'server'
+    ts = time.strftime('%Y-%m-%d_%H%M%S')
+    return log_dir / f'{ts}-{safe_label}.log'
+
+
+def record_server_log_path(log_path: Path) -> str:
+    """Return display path and append it to $PHONON_SERVER_LOG_MANIFEST if set."""
+    try:
+        display = str(log_path.resolve().relative_to(REPO_ROOT.resolve()))
+    except ValueError:
+        display = str(log_path)
+    manifest = os.environ.get('PHONON_SERVER_LOG_MANIFEST')
+    if manifest:
+        try:
+            with open(manifest, 'a', encoding='utf-8') as mf:
+                mf.write(display + '\n')
+        except OSError:
+            pass
+    return display
+
+
 def start_server(
     cmd: list[str],
     port: int,
     extra_env: dict[str, str],
+    run_label: str = 'bench',
 ) -> tuple[subprocess.Popen[str], list[str], float]:
-    """Spawn server, wait for /health, return (proc, stderr_lines, launch_ts)."""
+    """Spawn server, log timestamped stdout+stderr line-buffered to logs/server/, wait for /health."""
     env = os.environ.copy()
     env.update(extra_env)
     stderr_lines: list[str] = []
+    log_path = make_server_log_path(run_label)
+    display_log = record_server_log_path(log_path)
+    print(f'[bench] server log: {display_log}', flush=True)
+    log_file = open(log_path, 'a', encoding='utf-8', buffering=1)
     t_launch = time.perf_counter()
     proc = subprocess.Popen(
         cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
+        bufsize=1,
         env=env,
     )
 
     def _drain() -> None:
-        assert proc.stderr is not None
-        for line in proc.stderr:
-            stderr_lines.append(line.rstrip())
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                stripped = line.rstrip('\r\n')
+                stderr_lines.append(stripped)
+                ts = time.strftime('%H:%M:%S')
+                log_file.write(f'[{ts}] {stripped}\n')
+                log_file.flush()
+        finally:
+            log_file.close()
 
     t = threading.Thread(target=_drain, daemon=True)
     t.start()
@@ -877,7 +915,7 @@ def main(argv: list[str] | None = None) -> int:
     vram_hwm = [query_vram_used_mib()]
 
     print(f"[bench] launching ({style}): {' '.join(server_cmd)}", flush=True)
-    proc, stderr_lines, t_launch = start_server(server_cmd, port, extra_env)
+    proc, stderr_lines, t_launch = start_server(server_cmd, port, extra_env, run_label=args.label)
     proc_ram_hwm = 0.0
 
     try:
