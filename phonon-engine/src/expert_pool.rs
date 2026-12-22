@@ -8,8 +8,9 @@ use std::sync::Mutex;
 
 use phonon_core::header::ExpertRecord;
 use phonon_kernels::{
-    DeviceBuf, PinnedBuf, alloc_bytes, alloc_pinned_bytes, alloc_pinned_thp_bytes, copy_h2d_async,
-    create_stream, has_cuda, mem_get_info, stream_sync,
+    DeviceBuf, Nvfp4ExpertMeta, PinnedBuf, alloc_bytes, alloc_pinned_bytes, alloc_pinned_thp_bytes,
+    copy_h2d_async, create_stream, has_cuda, mem_get_info, pinned_host_device_ptr, stream_sync,
+    upload_bytes,
 };
 
 use crate::loader::EngineWeights;
@@ -236,6 +237,15 @@ pub struct ExpertPool {
     lru: Mutex<LruState>,
     lru_active: bool,
     advise_dontneed_ssd: bool,
+    /// Device-side per-(layer, expert) base pointer table [num_layers * experts_per_layer] u64.
+    /// Non-zero for VRAM experts (device ptr) or mapped pinned RAM experts (mapped dev ptr); 0 for SSD/CPU-routed.
+    expert_ptrs_dev: Option<DeviceBuf>,
+    /// Device-side per-(layer, expert) NVFP4 scale metadata [num_layers * experts_per_layer].
+    expert_meta_dev: Option<DeviceBuf>,
+    /// Device-side per-(layer, expert) routing frequency counters [num_layers * experts_per_layer] u32.
+    hit_counts_dev: Option<DeviceBuf>,
+    /// Cached GPU-accessible mapped device pointers for each RAM slab.
+    ram_slab_dev_ptrs: Vec<usize>,
     stats: PoolStats,
     warnings: Vec<String>,
 }
@@ -281,6 +291,10 @@ impl ExpertPool {
             }),
             lru_active: false,
             advise_dontneed_ssd,
+            expert_ptrs_dev: None,
+            expert_meta_dev: None,
+            hit_counts_dev: None,
+            ram_slab_dev_ptrs: Vec::new(),
             stats: PoolStats {
                 n_ssd,
                 ..Default::default()
@@ -755,6 +769,69 @@ impl ExpertPool {
         // Release OS page cache for the experts mmap section now that VRAM & pinned RAM slabs are filled.
         weights.advise_dontneed_experts();
 
+        // Build device-side expert pointer + metadata tables for zero-sync GPU MoE planning
+        // whenever all experts fit in VRAM + mapped pinned RAM (n_ssd == 0).
+        let mut ram_slab_dev_ptrs: Vec<usize> = Vec::with_capacity(ram_slabs.len());
+        let mut all_ram_mapped = has_cuda() && stats.n_ssd == 0;
+        if all_ram_mapped {
+            for slab in &ram_slabs {
+                match pinned_host_device_ptr(slab) {
+                    Ok(p) if !p.is_null() => ram_slab_dev_ptrs.push(p as usize),
+                    _ => {
+                        all_ram_mapped = false;
+                        break;
+                    }
+                }
+            }
+        }
+        let (expert_ptrs_dev, expert_meta_dev, hit_counts_dev) = if all_ram_mapped {
+            let total = plan.num_layers * plan.experts_per_layer;
+            let mut ptrs_u64 = vec![0u64; total];
+            let mut metas = vec![Nvfp4ExpertMeta::default(); total];
+            for l in 0..plan.num_layers {
+                for e in 0..plan.experts_per_layer {
+                    let idx = l * plan.experts_per_layer + e;
+                    ptrs_u64[idx] = match locs[l][e] {
+                        ExpertLoc::Vram { ptr, .. } => ptr as usize as u64,
+                        ExpertLoc::PinnedRam { slab, byte_off } => {
+                            (ram_slab_dev_ptrs[slab] + byte_off) as u64
+                        }
+                        ExpertLoc::Ssd { .. } => 0u64,
+                    };
+                    if let Some(erec) = weights.expert_record(l, e) {
+                        metas[idx] = Nvfp4ExpertMeta {
+                            gate_in_scale: erec.gate.input_scale,
+                            gate_alpha: erec.gate.input_scale * erec.gate.scale2,
+                            up_in_scale: erec.up.input_scale,
+                            up_alpha: erec.up.input_scale * erec.up.scale2,
+                            down_in_scale: erec.down.input_scale,
+                            down_alpha: erec.down.input_scale * erec.down.scale2,
+                        };
+                    }
+                }
+            }
+            let ptrs_bytes = unsafe {
+                std::slice::from_raw_parts(ptrs_u64.as_ptr() as *const u8, total * 8)
+            };
+            let metas_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    metas.as_ptr() as *const u8,
+                    total * std::mem::size_of::<Nvfp4ExpertMeta>(),
+                )
+            };
+            let zeros_u8 = vec![0u8; total * 4];
+            let p_buf = upload_bytes(ptrs_bytes).ok();
+            let m_buf = upload_bytes(metas_bytes).ok();
+            let h_buf = upload_bytes(&zeros_u8).ok();
+            if p_buf.is_some() && m_buf.is_some() {
+                (p_buf, m_buf, h_buf)
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
+
         Ok(Self {
             layout,
             num_layers: plan.num_layers,
@@ -771,6 +848,10 @@ impl ExpertPool {
             }),
             lru_active,
             advise_dontneed_ssd: plan.ram_capped,
+            expert_ptrs_dev,
+            expert_meta_dev,
+            hit_counts_dev,
+            ram_slab_dev_ptrs,
             stats,
             warnings,
         })
@@ -808,6 +889,25 @@ impl ExpertPool {
     pub fn lru_stats(&self) -> (u64, u64) {
         let st = self.lru.lock().unwrap();
         (st.hits, st.misses)
+    }
+
+    #[inline]
+    pub fn can_device_plan(&self) -> bool {
+        self.stats.n_ssd == 0
+            && self.expert_ptrs_dev.is_some()
+            && self.expert_meta_dev.is_some()
+    }
+
+    pub fn device_plan_tables(&self) -> Option<(&DeviceBuf, &DeviceBuf, Option<&DeviceBuf>)> {
+        Some((
+            self.expert_ptrs_dev.as_ref()?,
+            self.expert_meta_dev.as_ref()?,
+            self.hit_counts_dev.as_ref(),
+        ))
+    }
+
+    pub fn ram_slab_dev_ptrs(&self) -> &[usize] {
+        &self.ram_slab_dev_ptrs
     }
 
     #[inline]

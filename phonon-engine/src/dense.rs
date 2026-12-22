@@ -1012,6 +1012,7 @@ pub struct ChainWorkspace {
     pub argmax_lps_dev: phonon_kernels::DeviceBuf,
     // Pinned host staging buffers
     pub pinned_io: phonon_kernels::PinnedBuf,
+    pub pinned_ple_io: phonon_kernels::PinnedBuf,
     pub pinned_router_ids: phonon_kernels::MappedPinnedBuf,
     pub pinned_router_weights: phonon_kernels::MappedPinnedBuf,
     pub pinned_top5: phonon_kernels::PinnedBuf,
@@ -1021,6 +1022,7 @@ pub struct ChainWorkspace {
     pub router_done_ev: phonon_kernels::CudaEvent,
     // Stage 4 / Phase 2 W6: per-layer T=1 and T=4 verify CUDA graphs (PHONON_CUDA_GRAPHS=0 disables).
     pub cuda_graphs_enabled: bool,
+    pub dev_moe_enabled: bool,
     pub decode_gdn_pre_router: Vec<Option<phonon_kernels::CudaGraphExec>>,
     pub decode_shared: Vec<Option<phonon_kernels::CudaGraphExec>>,
     pub decode_post_moe: Vec<Option<phonon_kernels::CudaGraphExec>>,
@@ -1080,6 +1082,7 @@ impl ChainWorkspace {
             argmax_ids_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
             argmax_lps_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
             pinned_io: phonon_kernels::alloc_pinned_bytes(io_bytes).map_err(map_err)?,
+            pinned_ple_io: phonon_kernels::alloc_pinned_bytes(8 * hidden * 4).map_err(map_err)?,
             pinned_router_ids: phonon_kernels::alloc_pinned_mapped_cached_bytes(t * top_k * 4)
                 .map_err(map_err)?,
             pinned_router_weights: phonon_kernels::alloc_pinned_mapped_cached_bytes(t * top_k * 4)
@@ -1090,6 +1093,7 @@ impl ChainWorkspace {
             pinned_pos: phonon_kernels::alloc_pinned_bytes(16).map_err(map_err)?,
             router_done_ev: phonon_kernels::create_event().map_err(map_err)?,
             cuda_graphs_enabled: std::env::var("PHONON_CUDA_GRAPHS").ok().as_deref() != Some("0"),
+            dev_moe_enabled: std::env::var("PHONON_NO_DEV_MOE").ok().as_deref() != Some("1"),
             decode_gdn_pre_router: Vec::new(),
             decode_shared: Vec::new(),
             decode_post_moe: Vec::new(),

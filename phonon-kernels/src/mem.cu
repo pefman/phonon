@@ -19,7 +19,7 @@ extern "C" int phonon_cuda_malloc_host(void** out, size_t bytes) {
     if (out == nullptr) return 1;
     *out = nullptr;
     if (bytes == 0) return 0;
-    return static_cast<int>(cudaMallocHost(out, bytes));
+    return static_cast<int>(cudaHostAlloc(out, bytes, cudaHostAllocMapped));
 }
 
 extern "C" int phonon_cuda_malloc_host_wc(void** out, size_t bytes) {
@@ -70,7 +70,10 @@ extern "C" int phonon_cuda_malloc_host_thp(void** out, size_t bytes) {
 #ifdef MADV_HUGEPAGE
     (void)madvise(ptr, bytes, MADV_HUGEPAGE);
 #endif
-    cudaError_t err = cudaHostRegister(ptr, bytes, cudaHostRegisterDefault);
+    cudaError_t err = cudaHostRegister(ptr, bytes, cudaHostRegisterMapped);
+    if (err != cudaSuccess) {
+        err = cudaHostRegister(ptr, bytes, cudaHostRegisterDefault);
+    }
     if (err != cudaSuccess) {
         munmap(ptr, bytes);
         return static_cast<int>(err);
@@ -230,4 +233,10 @@ extern "C" int phonon_cuda_graph_destroy(void* graph) {
 extern "C" int phonon_cuda_graph_exec_destroy(void* exec) {
     if (exec == nullptr) return 0;
     return static_cast<int>(cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(exec)));
+}
+
+extern "C" int phonon_cuda_host_get_device_pointer(void** dev_ptr, void* host_ptr) {
+    if (dev_ptr == nullptr || host_ptr == nullptr) return 1;
+    *dev_ptr = nullptr;
+    return static_cast<int>(cudaHostGetDevicePointer(dev_ptr, host_ptr, 0));
 }

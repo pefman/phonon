@@ -181,6 +181,8 @@ pub struct SeqSlot {
     pub(crate) decode_gdn_pre_router: Vec<Option<phonon_kernels::CudaGraphExec>>,
     /// Per-slot CUDA graph execs for T=4 DFlash verify (all 40 layers: GDN + QSA).
     pub(crate) verify_pre_router: HashMap<usize, Vec<Option<phonon_kernels::CudaGraphExec>>>,
+    /// Full-model CUDA graphs keyed by (is_dflash_verify, fast_greedy, t) -> (exec, end_cur_is_a).
+    pub(crate) full_decode_graphs: HashMap<(bool, bool, usize), (phonon_kernels::CudaGraphExec, bool)>,
 }
 
 /// Loaded Qwen4-35B-A3B-NVFP4 inference engine.
@@ -632,6 +634,7 @@ impl Engine {
                 pos_cursor: 0,
                 decode_gdn_pre_router: Vec::new(),
                 verify_pre_router: HashMap::new(),
+                full_decode_graphs: HashMap::new(),
             });
         }
         if let Some(ref ws) = gdn_ws {
@@ -1344,6 +1347,839 @@ impl Engine {
                 _ => Err(EngineError::Invalid(format!("missing VRAM mat {name}"))),
             }
         };
+
+        // Fast path: device-side MoE routing + 0 per-layer host syncs + full-model CUDA graph (T = 1..=8).
+        let use_dev_moe = t <= 8
+            && !hooks.is_enabled()
+            && !record_routed
+            && chain.dev_moe_enabled
+            && pool.can_device_plan()
+            && (!is_dflash_verify || self.dflash.is_some());
+        if use_dev_moe {
+            // Upload token embeddings H2D
+            let emb_bytes = t * h * 4;
+            let emb_u8 = unsafe { std::slice::from_raw_parts(emb.as_ptr() as *const u8, emb_bytes) };
+            chain.pinned_io.as_mut_slice()[..emb_bytes].copy_from_slice(emb_u8);
+            phonon_kernels::copy_h2d_async(
+                &mut chain.emb_dev,
+                0,
+                &chain.pinned_io.as_slice()[..emb_bytes],
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+
+            // Pre-compute PLE n-gram lookup on CPU and upload H2D before graph launch
+            let mut has_ple_layer = false;
+            for layer in &self.reg.layers {
+                if let Some(ple) = &layer.ple {
+                    has_ple_layer = true;
+                    let ngram_info = self
+                        .weights
+                        .ngram_info()
+                        .ok_or_else(|| EngineError::Invalid("missing ngram header info".into()))?
+                        .clone();
+                    let ids = compute_ngram_ids(
+                        token_ids,
+                        &slot.ple_state.ngram_context,
+                        self.reg.dims.eos_token_id,
+                        self.reg.dims.heads_per_ngram,
+                        &ngram_info.layer_multipliers,
+                        &ngram_info.heads_vocab_sizes,
+                        &ngram_info.heads_offsets,
+                    );
+                    let num_heads = (self.reg.dims.ngram_size - 1) * self.reg.dims.heads_per_ngram;
+                    let shard_rows = ngram_info.shard_shape[0];
+                    let head_dim = ngram_info.shard_shape[1];
+                    let ple_emb = self.ngram_store.lookup(
+                        &ids,
+                        num_heads,
+                        shard_rows,
+                        head_dim,
+                        ngram_info.embedding_weight_scale,
+                        &self.weights,
+                        &ple.ngram_shards,
+                    )?;
+                    let ple_bytes = t * h * 4;
+                    let ple_u8 = unsafe {
+                        std::slice::from_raw_parts(ple_emb.as_ptr() as *const u8, ple_bytes)
+                    };
+                    chain.pinned_ple_io.as_mut_slice()[..ple_bytes].copy_from_slice(ple_u8);
+                    phonon_kernels::copy_h2d_async(
+                        &mut chain.ple_emb_dev,
+                        0,
+                        &chain.pinned_ple_io.as_slice()[..ple_bytes],
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    break;
+                }
+            }
+
+            // Upload pos_cursor to pos_dev
+            let pos_i32 = slot.pos_cursor as i32;
+            chain.pinned_pos.as_mut_slice()[..4].copy_from_slice(&pos_i32.to_ne_bytes());
+            phonon_kernels::copy_h2d_async(
+                &mut chain.pos_dev,
+                0,
+                &chain.pinned_pos.as_slice()[..4],
+                &chain.stream,
+            )
+            .map_err(map_err)?;
+
+            let graph_key = (is_dflash_verify, fast_greedy, t);
+            let can_capture_full = chain.cuda_graphs_enabled;
+
+            let end_cur_is_a = if can_capture_full && slot.full_decode_graphs.contains_key(&graph_key) {
+                for li in 0..num_layers {
+                    if self.reg.layers[li].kind == LayerKind::Qsa {
+                        let kv = slot.kv_caches_gpu[li].as_mut().unwrap();
+                        if slot.pos_cursor + t > kv.max_seq_len {
+                            return Err(EngineError::Invalid(format!(
+                                "QSA KV cache overflow: pos {} + {} > max_seq_len {}",
+                                slot.pos_cursor, t, kv.max_seq_len
+                            )));
+                        }
+                        kv.seq_len = slot.pos_cursor + t;
+                    }
+                }
+                let (exec, end_a) = slot.full_decode_graphs.get(&graph_key).unwrap();
+                phonon_kernels::graph_launch(exec, &chain.stream).map_err(map_err)?;
+                *end_a
+            } else {
+                if can_capture_full {
+                    phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+                    phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
+                }
+
+                phonon_kernels::embed_repeat_hc_dev(
+                    &chain.emb_dev,
+                    &mut chain.hidden_a_dev,
+                    t,
+                    hc,
+                    h,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+                let mut cur_is_a = true;
+
+                if is_dflash_verify {
+                    let df = self.dflash.as_mut().unwrap();
+                    for li in 0..num_layers {
+                        if let (Some(st), Some(sc), Some(ss)) = (
+                            slot.gdn_states_gpu[li].as_ref(),
+                            df.gdn_snap_conv[li].as_mut(),
+                            df.gdn_snap_ssm[li].as_mut(),
+                        ) {
+                            phonon_kernels::copy_d2d_async(
+                                sc,
+                                0,
+                                &st.conv_state,
+                                0,
+                                st.conv_state.len_bytes(),
+                                &chain.stream,
+                            )
+                            .map_err(map_err)?;
+                            phonon_kernels::copy_d2d_async(
+                                ss,
+                                0,
+                                &st.ssm_state,
+                                0,
+                                st.ssm_state.len_bytes(),
+                                &chain.stream,
+                            )
+                            .map_err(map_err)?;
+                        }
+                    }
+                }
+
+                for li in 0..num_layers {
+                    let layer = &self.reg.layers[li];
+
+                    if let Some(ple) = &layer.ple {
+                        get_mat(&ple.key_proj)?.linear_dev_async(
+                            &chain.ple_emb_dev,
+                            &mut chain.ple_key_dev,
+                            t,
+                            hdim,
+                            h,
+                            &chain.stream,
+                        )?;
+                        get_mat(&ple.value_proj)?.linear_dev_async(
+                            &chain.ple_emb_dev,
+                            &mut chain.ple_val_dev,
+                            t,
+                            h,
+                            h,
+                            &chain.stream,
+                        )?;
+                        let (h_cur, h_nxt) = if cur_is_a {
+                            (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
+                        } else {
+                            (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
+                        };
+                        phonon_kernels::ple_gate_dev(
+                            &chain.ple_key_dev,
+                            &chain.ple_val_dev,
+                            h_cur,
+                            &ple_w.norm_key_w,
+                            &ple_w.norm_query_w,
+                            &ple_w.norm_conv_w,
+                            &mut chain.ple_gated_dev,
+                            &mut chain.ple_conv_in_dev,
+                            t,
+                            hc,
+                            h,
+                            eps,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        if is_dflash_verify {
+                            let df = self.dflash.as_mut().unwrap();
+                            for tok in 0..t {
+                                if tok == 0 {
+                                    phonon_kernels::ple_dilated_conv_step_dev(
+                                        &ple_gpu.conv_state,
+                                        &mut df.ple_snaps[0],
+                                        &chain.ple_conv_in_dev,
+                                        &ple_w.conv1d_weight,
+                                        &chain.ple_gated_dev,
+                                        h_cur,
+                                        h_nxt,
+                                        0,
+                                        ple_gpu.hc_hidden_size,
+                                        ple_gpu.conv_kernel,
+                                        ple_gpu.dilation,
+                                        ple_gpu.conv_state_len,
+                                        &chain.stream,
+                                    )
+                                    .map_err(map_err)?;
+                                } else {
+                                    let (left, right) = df.ple_snaps.split_at_mut(tok);
+                                    phonon_kernels::ple_dilated_conv_step_dev(
+                                        &left[tok - 1],
+                                        &mut right[0],
+                                        &chain.ple_conv_in_dev,
+                                        &ple_w.conv1d_weight,
+                                        &chain.ple_gated_dev,
+                                        h_cur,
+                                        h_nxt,
+                                        tok,
+                                        ple_gpu.hc_hidden_size,
+                                        ple_gpu.conv_kernel,
+                                        ple_gpu.dilation,
+                                        ple_gpu.conv_state_len,
+                                        &chain.stream,
+                                    )
+                                    .map_err(map_err)?;
+                                }
+                            }
+                            let last_bytes = ple_gpu.conv_state.len_bytes();
+                            phonon_kernels::copy_d2d_async(
+                                &mut ple_gpu.conv_state,
+                                0,
+                                &df.ple_snaps[t - 1],
+                                0,
+                                last_bytes,
+                                &chain.stream,
+                            )
+                            .map_err(map_err)?;
+                        } else {
+                            phonon_kernels::ple_dilated_conv_dev(
+                                &mut ple_gpu.conv_state,
+                                &chain.ple_conv_in_dev,
+                                &ple_w.conv1d_weight,
+                                &chain.ple_gated_dev,
+                                h_cur,
+                                h_nxt,
+                                t,
+                                ple_gpu.hc_hidden_size,
+                                ple_gpu.conv_kernel,
+                                ple_gpu.dilation,
+                                ple_gpu.conv_state_len,
+                                &chain.stream,
+                            )
+                            .map_err(map_err)?;
+                        }
+                        cur_is_a = !cur_is_a;
+                    }
+
+                    // Attention HC mix
+                    {
+                        let h_cur = if cur_is_a {
+                            &chain.hidden_a_dev
+                        } else {
+                            &chain.hidden_b_dev
+                        };
+                        hc_ws.hc_mix_mat_dev(
+                            h_cur,
+                            get_mat(&layer.attn_hc.hc_norm)?,
+                            get_mat(&layer.attn_hc.input_mix_weight_down)?,
+                            get_mat(&layer.attn_hc.input_mix_weight_up)?,
+                            &mut chain.normed_dev,
+                            &mut chain.block_in_dev,
+                            t,
+                            eps,
+                            &chain.stream,
+                        )?;
+                    }
+
+                    if let Some(df) = self.dflash.as_mut()
+                        && let Some(tap_idx) = df.weights.tap_slot_for_layer(li)
+                    {
+                        let n_cap = t.min(df.max_taps_tokens);
+                        let src_off = t - n_cap;
+                        phonon_kernels::dflash2::dflash2_scatter_tap_dev(
+                            &chain.block_in_dev,
+                            &mut df.taps_dev,
+                            src_off,
+                            n_cap,
+                            h,
+                            tap_idx,
+                            df.weights.params.num_tap_layers,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                    }
+
+                    // Attention block: GDN or QSA
+                    match layer.kind {
+                        LayerKind::Gdn => {
+                            let g = layer.gdn.as_ref().unwrap();
+                            crate::dense::linear_fused4_dev_async(
+                                &chain.block_in_dev,
+                                (get_mat(&g.in_proj_qkv)?, &mut chain.attn_qkv_dev, 8192),
+                                (get_mat(&g.in_proj_a)?, &mut chain.attn_a_dev, 32),
+                                (get_mat(&g.in_proj_b)?, &mut chain.attn_b_dev, 32),
+                                (get_mat(&g.in_proj_z)?, &mut chain.attn_z_dev, 4096),
+                                t,
+                                h,
+                                &chain.stream,
+                            )?;
+                            if is_dflash_verify {
+                                if t > 1 {
+                                    let df = self.dflash.as_mut().unwrap();
+                                    let n_save = t - 1;
+                                    let qkv_dim =
+                                        slot.gdn_states_gpu[li].as_ref().unwrap().cfg.qkv_dim();
+                                    let nv = slot.gdn_states_gpu[li].as_ref().unwrap().cfg.num_v_heads;
+                                    phonon_kernels::copy_d2d_async(
+                                        df.gdn_replay_qkv[li].as_mut().unwrap(),
+                                        0,
+                                        &chain.attn_qkv_dev,
+                                        0,
+                                        n_save * qkv_dim * 4,
+                                        &chain.stream,
+                                    )
+                                    .map_err(map_err)?;
+                                    phonon_kernels::copy_d2d_async(
+                                        df.gdn_replay_a[li].as_mut().unwrap(),
+                                        0,
+                                        &chain.attn_a_dev,
+                                        0,
+                                        n_save * nv * 4,
+                                        &chain.stream,
+                                    )
+                                    .map_err(map_err)?;
+                                    phonon_kernels::copy_d2d_async(
+                                        df.gdn_replay_b[li].as_mut().unwrap(),
+                                        0,
+                                        &chain.attn_b_dev,
+                                        0,
+                                        n_save * nv * 4,
+                                        &chain.stream,
+                                    )
+                                    .map_err(map_err)?;
+                                }
+                                gdn_ws.forward_seq_exact_dev(
+                                    slot.gdn_states_gpu[li].as_mut().unwrap(),
+                                    self.gdn_weights_gpu[li].as_ref().unwrap(),
+                                    &chain.attn_qkv_dev,
+                                    &chain.attn_a_dev,
+                                    &chain.attn_b_dev,
+                                    &chain.attn_z_dev,
+                                    &mut chain.attn_core_dev,
+                                    t,
+                                    &chain.stream,
+                                )?;
+                            } else {
+                                gdn_ws.forward_seq_dev(
+                                    slot.gdn_states_gpu[li].as_mut().unwrap(),
+                                    self.gdn_weights_gpu[li].as_ref().unwrap(),
+                                    &chain.attn_qkv_dev,
+                                    &chain.attn_a_dev,
+                                    &chain.attn_b_dev,
+                                    &chain.attn_z_dev,
+                                    &mut chain.attn_core_dev,
+                                    t,
+                                    &chain.stream,
+                                )?;
+                            }
+                            get_mat(&g.out_proj)?.linear_dev_async(
+                                &chain.attn_core_dev,
+                                &mut chain.block_out_dev,
+                                t,
+                                h,
+                                4096,
+                                &chain.stream,
+                            )?;
+                        }
+                        LayerKind::Qsa => {
+                            let q = layer.qsa.as_ref().unwrap();
+                            crate::dense::linear_fused3_dev_async(
+                                &chain.block_in_dev,
+                                (get_mat(&q.q_proj)?, &mut chain.attn_qkv_dev, 8192),
+                                (get_mat(&q.k_proj)?, &mut chain.attn_a_dev, 512),
+                                (get_mat(&q.v_proj)?, &mut chain.attn_b_dev, 512),
+                                t,
+                                h,
+                                &chain.stream,
+                            )?;
+                            qsa_ws.forward_chunk_pos_dev(
+                                &qsa_cfg,
+                                slot.kv_caches_gpu[li].as_mut().unwrap(),
+                                self.qsa_weights_gpu[li].as_ref().unwrap(),
+                                &chain.attn_qkv_dev,
+                                &chain.attn_a_dev,
+                                &chain.attn_b_dev,
+                                &mut chain.attn_core_dev,
+                                &chain.pos_dev,
+                                slot.pos_cursor,
+                                t,
+                                &chain.stream,
+                            )?;
+                            get_mat(&q.o_proj)?.linear_dev_async(
+                                &chain.attn_core_dev,
+                                &mut chain.block_out_dev,
+                                t,
+                                h,
+                                4096,
+                                &chain.stream,
+                            )?;
+                        }
+                    }
+
+                    // Attention HC combine
+                    {
+                        let (h_cur, h_nxt) = if cur_is_a {
+                            (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
+                        } else {
+                            (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
+                        };
+                        hc_ws.hc_combine_mat_dev(
+                            h_cur,
+                            &chain.normed_dev,
+                            &chain.block_out_dev,
+                            get_mat(layer.attn_hc.block_inject_weight.as_ref().unwrap())?,
+                            h_nxt,
+                            t,
+                            &chain.stream,
+                        )?;
+                        cur_is_a = !cur_is_a;
+                    }
+
+                    // MLP HC mix
+                    {
+                        let h_cur = if cur_is_a {
+                            &chain.hidden_a_dev
+                        } else {
+                            &chain.hidden_b_dev
+                        };
+                        hc_ws.hc_mix_mat_dev(
+                            h_cur,
+                            get_mat(&layer.mlp_hc.hc_norm)?,
+                            get_mat(&layer.mlp_hc.input_mix_weight_down)?,
+                            get_mat(&layer.mlp_hc.input_mix_weight_up)?,
+                            &mut chain.normed_dev,
+                            &mut chain.block_in_dev,
+                            t,
+                            eps,
+                            &chain.stream,
+                        )?;
+                    }
+
+                    // Router gate + device-only topk_softmax (0 host syncs)
+                    get_mat(&layer.moe_dense.router_gate)?.linear_dev_async(
+                        &chain.block_in_dev,
+                        &mut chain.router_logits_dev,
+                        t,
+                        num_experts,
+                        h,
+                        &chain.stream,
+                    )?;
+                    phonon_kernels::router_topk_softmax_dev(
+                        &chain.router_logits_dev,
+                        &mut chain.routed_ids_dev,
+                        &mut chain.routed_weights_dev,
+                        t,
+                        num_experts,
+                        top_k,
+                        true,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+
+                    // Shared expert
+                    if (h & 7) == 0 {
+                        shared_expert_gate_up_silu_sgate_mat_dev(
+                            &chain.block_in_dev,
+                            get_mat(&layer.moe_dense.shared_gate_proj)?,
+                            get_mat(&layer.moe_dense.shared_up_proj)?,
+                            get_mat(&layer.moe_dense.shared_expert_gate)?,
+                            &mut chain.shared_mid_dev,
+                            &mut chain.shared_sgate_dev,
+                            t,
+                            sh_inter,
+                            h,
+                            &chain.stream,
+                        )?;
+                        get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
+                            &chain.shared_mid_dev,
+                            &mut chain.shared_down_dev,
+                            t,
+                            h,
+                            sh_inter,
+                            &chain.stream,
+                        )?;
+                    } else {
+                        get_mat(&layer.moe_dense.shared_gate_proj)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut chain.shared_gate_dev,
+                            t,
+                            sh_inter,
+                            h,
+                            &chain.stream,
+                        )?;
+                        get_mat(&layer.moe_dense.shared_up_proj)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut chain.shared_up_dev,
+                            t,
+                            sh_inter,
+                            h,
+                            &chain.stream,
+                        )?;
+                        phonon_kernels::silu_mul_dev(
+                            &chain.shared_gate_dev,
+                            &chain.shared_up_dev,
+                            &mut chain.shared_mid_dev,
+                            t * sh_inter,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
+                            &chain.shared_mid_dev,
+                            &mut chain.shared_down_dev,
+                            t,
+                            h,
+                            sh_inter,
+                            &chain.stream,
+                        )?;
+                        get_mat(&layer.moe_dense.shared_expert_gate)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut chain.shared_sgate_dev,
+                            t,
+                            1,
+                            h,
+                            &chain.stream,
+                        )?;
+                    }
+
+                    // Device-planned NVFP4 routed MoE (0 host syncs)
+                    moe_ws.forward_layer_device_planned_dev(
+                        pool,
+                        li,
+                        &chain.block_in_dev,
+                        &chain.routed_ids_dev,
+                        &chain.routed_weights_dev,
+                        std::ptr::null(),
+                        &mut chain.block_out_dev,
+                        t,
+                        &chain.stream,
+                    )?;
+
+                    // Fused shared_expert_add + MLP HC combine
+                    {
+                        let (h_cur, h_nxt) = if cur_is_a {
+                            (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
+                        } else {
+                            (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
+                        };
+                        hc_ws.shared_add_hc_combine_mat_dev(
+                            h_cur,
+                            &chain.normed_dev,
+                            &mut chain.block_out_dev,
+                            &chain.shared_down_dev,
+                            &chain.shared_sgate_dev,
+                            get_mat(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?,
+                            h_nxt,
+                            t,
+                            &chain.stream,
+                        )?;
+                        cur_is_a = !cur_is_a;
+                    }
+                }
+
+                // Final HC mix + LM head + output D2H inside the same full-model graph
+                let h_cur = if cur_is_a {
+                    &chain.hidden_a_dev
+                } else {
+                    &chain.hidden_b_dev
+                };
+                if is_dflash_verify {
+                    let df = self.dflash.as_mut().unwrap();
+                    hc_ws.hc_mix_mat_dev(
+                        h_cur,
+                        get_mat(&self.reg.final_hc_mixer.hc_norm)?,
+                        get_mat(&self.reg.final_hc_mixer.input_mix_weight_down)?,
+                        get_mat(&self.reg.final_hc_mixer.input_mix_weight_up)?,
+                        &mut chain.normed_dev,
+                        &mut chain.block_in_dev,
+                        t,
+                        eps,
+                        &chain.stream,
+                    )?;
+                    if fast_greedy {
+                        let lm_mat = get_mat(&self.reg.lm_head)?;
+                        if let DenseMat::VramInt8Row { buf, scales_off } = lm_mat
+                            && (h & 15) == 0
+                        {
+                            phonon_kernels::lm_head_int8_row_argmax_top5_dev(
+                                &chain.block_in_dev,
+                                buf,
+                                *scales_off,
+                                &mut chain.argmax_scratch_dev,
+                                &mut df.verify_ids_dev,
+                                &mut df.verify_lps_dev,
+                                t,
+                                vocab_size,
+                                h,
+                                &chain.stream,
+                            )
+                            .map_err(map_err)?;
+                        } else {
+                            lm_mat.linear_dev_async(
+                                &chain.block_in_dev,
+                                &mut df.verify_logits_dev,
+                                t,
+                                vocab_size,
+                                h,
+                                &chain.stream,
+                            )?;
+                            for tok in 0..t {
+                                phonon_kernels::argmax_top5_row_dev(
+                                    &df.verify_logits_dev,
+                                    tok * vocab_size,
+                                    &mut chain.argmax_scratch_dev,
+                                    &mut df.verify_ids_dev,
+                                    tok * 5,
+                                    &mut df.verify_lps_dev,
+                                    vocab_size,
+                                    &chain.stream,
+                                )
+                                .map_err(map_err)?;
+                            }
+                        }
+                        let ids_bytes = t * 5 * 4;
+                        let lps_bytes = t * 5 * 4;
+                        phonon_kernels::copy_d2h_async(
+                            &df.verify_ids_dev,
+                            0,
+                            &mut chain.pinned_verify_top5.as_mut_slice()[..ids_bytes],
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        phonon_kernels::copy_d2h_async(
+                            &df.verify_lps_dev,
+                            0,
+                            &mut chain.pinned_verify_top5.as_mut_slice()[ids_bytes..ids_bytes + lps_bytes],
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                    } else {
+                        get_mat(&self.reg.lm_head)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut df.verify_logits_dev,
+                            t,
+                            vocab_size,
+                            h,
+                            &chain.stream,
+                        )?;
+                    }
+                } else {
+                    hc_ws.hc_mix_mat_offset_dev(
+                        h_cur,
+                        (t - 1) * hdim,
+                        get_mat(&self.reg.final_hc_mixer.hc_norm)?,
+                        get_mat(&self.reg.final_hc_mixer.input_mix_weight_down)?,
+                        get_mat(&self.reg.final_hc_mixer.input_mix_weight_up)?,
+                        &mut chain.normed_dev,
+                        &mut chain.block_in_dev,
+                        1,
+                        eps,
+                        &chain.stream,
+                    )?;
+                    if fast_greedy {
+                        let lm_mat = get_mat(&self.reg.lm_head)?;
+                        if let DenseMat::VramInt8Row { buf, scales_off } = lm_mat && (h & 15) == 0 {
+                            phonon_kernels::lm_head_int8_row_argmax_top5_dev(
+                                &chain.block_in_dev,
+                                buf,
+                                *scales_off,
+                                &mut chain.argmax_scratch_dev,
+                                &mut chain.argmax_ids_dev,
+                                &mut chain.argmax_lps_dev,
+                                1,
+                                vocab_size,
+                                h,
+                                &chain.stream,
+                            )
+                            .map_err(map_err)?;
+                        } else {
+                            lm_mat.linear_dev_async(
+                                &chain.block_in_dev,
+                                &mut chain.logits_dev,
+                                1,
+                                vocab_size,
+                                h,
+                                &chain.stream,
+                            )?;
+                            phonon_kernels::argmax_top5_dev(
+                                &chain.logits_dev,
+                                &mut chain.argmax_scratch_dev,
+                                &mut chain.argmax_ids_dev,
+                                &mut chain.argmax_lps_dev,
+                                vocab_size,
+                                &chain.stream,
+                            )
+                            .map_err(map_err)?;
+                        }
+                        phonon_kernels::copy_d2h_async(
+                            &chain.argmax_ids_dev,
+                            0,
+                            &mut chain.pinned_top5.as_mut_slice()[..20],
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        phonon_kernels::copy_d2h_async(
+                            &chain.argmax_lps_dev,
+                            0,
+                            &mut chain.pinned_top5.as_mut_slice()[20..40],
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                    } else {
+                        get_mat(&self.reg.lm_head)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut chain.logits_dev,
+                            1,
+                            vocab_size,
+                            h,
+                            &chain.stream,
+                        )?;
+                        let logits_bytes = vocab_size * 4;
+                        phonon_kernels::copy_d2h_async(
+                            &chain.logits_dev,
+                            0,
+                            &mut chain.pinned_io.as_mut_slice()[..logits_bytes],
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                    }
+                }
+
+                if can_capture_full {
+                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
+                        .map_err(map_err)?;
+                    phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
+                    slot.full_decode_graphs.insert(graph_key, (exec, cur_is_a));
+                }
+                cur_is_a
+            };
+
+            self.last_chain_cur_is_a = end_cur_is_a;
+            if let Some(df) = self.dflash.as_ref() {
+                self.dflash_last_captured_len = t.min(df.max_taps_tokens);
+                self.dflash_last_captured_end_pos = slot.pos_cursor + t;
+            }
+
+            if is_dflash_verify {
+                if fast_greedy {
+                    phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
+                        .map_err(map_err)?;
+                    let ids_bytes = t * 5 * 4;
+                    let ids_u32 = unsafe {
+                        std::slice::from_raw_parts(
+                            chain.pinned_verify_top5.as_ptr() as *const u32,
+                            t * 5,
+                        )
+                    };
+                    let lps_f32 = unsafe {
+                        std::slice::from_raw_parts(
+                            chain.pinned_verify_top5.as_ptr().add(ids_bytes) as *const f32,
+                            t * 5,
+                        )
+                    };
+                    let mut out_rows = Vec::with_capacity(t);
+                    for tok in 0..t {
+                        let base = tok * 5;
+                        let top5: Vec<(u32, f32)> = (0..5)
+                            .map(|i| (ids_u32[base + i], lps_f32[base + i]))
+                            .collect();
+                        out_rows.push((ids_u32[base], lps_f32[base], top5));
+                    }
+                    return Ok((ForwardOut::VerifyGreedy(out_rows), routed_chunk));
+                } else {
+                    let df = self.dflash.as_ref().unwrap();
+                    let mut all_logits = vec![0.0f32; t * vocab_size];
+                    let dst_u8 = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            all_logits.as_mut_ptr() as *mut u8,
+                            t * vocab_size * 4,
+                        )
+                    };
+                    phonon_kernels::copy_d2h_async(
+                        &df.verify_logits_dev,
+                        0,
+                        dst_u8,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+                    let mut rows = Vec::with_capacity(t);
+                    for tok in 0..t {
+                        rows.push(all_logits[tok * vocab_size..(tok + 1) * vocab_size].to_vec());
+                    }
+                    return Ok((ForwardOut::VerifyLogits(rows), routed_chunk));
+                }
+            } else {
+                if has_ple_layer {
+                    slot.ple_state.advance_ngram_context(token_ids);
+                }
+                slot.pos_cursor += t;
+                phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
+                    .map_err(map_err)?;
+                if fast_greedy {
+                    let ids = unsafe {
+                        std::slice::from_raw_parts(chain.pinned_top5.as_ptr() as *const u32, 5)
+                    };
+                    let lps = unsafe {
+                        std::slice::from_raw_parts(
+                            chain.pinned_top5.as_ptr().add(20) as *const f32,
+                            5,
+                        )
+                    };
+                    let top5: Vec<(u32, f32)> = (0..5).map(|i| (ids[i], lps[i])).collect();
+                    return Ok((ForwardOut::GreedyTop5(ids[0], lps[0], top5), routed_chunk));
+                } else {
+                    let logits_f32 = unsafe {
+                        std::slice::from_raw_parts(
+                            chain.pinned_io.as_ptr() as *const f32,
+                            vocab_size,
+                        )
+                    };
+                    return Ok((ForwardOut::Logits(logits_f32.to_vec()), routed_chunk));
+                }
+            }
+        }
 
         // 1. Upload emb [t, h] once via pinned_io -> repeat x4 across HC streams into hidden_a_dev
         let emb_bytes = t * h * 4;

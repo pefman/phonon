@@ -1497,3 +1497,661 @@ extern "C" int phonon_nvfp4_grouped_gemm_prefill_bm32_dev(
     );
     return static_cast<int>(cudaGetLastError());
 }
+
+// ============================================================================
+// Device-side MoE decode planner + indirect decode kernels (T <= 8, 0 syncs)
+// ============================================================================
+
+struct Nvfp4ExpertMeta {
+    float gate_in_scale;
+    float gate_alpha;
+    float up_in_scale;
+    float up_alpha;
+    float down_in_scale;
+    float down_alpha;
+};
+
+struct Nvfp4SlotOffsets {
+    uint32_t gate_codes_off;
+    uint32_t gate_scales_off;
+    uint32_t up_codes_off;
+    uint32_t up_scales_off;
+    uint32_t down_codes_off;
+    uint32_t down_scales_off;
+};
+
+namespace {
+
+__global__ void moe_plan_decode_kernel(
+    const uint32_t* __restrict__ routed_ids,         // [num_tokens, top_k]
+    const uint64_t* __restrict__ expert_ptrs,        // [num_experts] (0 = off-GPU / skipped)
+    const Nvfp4ExpertMeta* __restrict__ expert_meta, // [num_experts]
+    Nvfp4SlotOffsets offs,
+    uint32_t* __restrict__ hit_counts,               // optional [num_experts]
+    uint32_t* __restrict__ num_groups_out,           // [1]
+    uint32_t* __restrict__ num_pairs_out,            // [1]
+    Nvfp4GateUpDesc* __restrict__ gate_up_descs,     // [max_pairs]
+    Nvfp4GroupDesc* __restrict__ down_descs,         // [max_pairs]
+    uint32_t* __restrict__ pair_tok_idx,             // [max_pairs]
+    float* __restrict__ pair_gate_in_scale,          // [max_pairs]
+    float* __restrict__ pair_up_in_scale,            // [max_pairs]
+    float* __restrict__ pair_down_in_scale,          // [max_pairs]
+    uint32_t* __restrict__ tok_pair_slots,           // [num_tokens * top_k]
+    int num_tokens,
+    int top_k,
+    int num_experts
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+
+    const int total_pairs = num_tokens * top_k;
+    int group_eid[64];
+    int group_count[64];
+    int pair_group[64];
+    int pair_pos_in_group[64];
+    int n_groups = 0;
+
+    for (int p = 0; p < total_pairs; ++p) {
+        const uint32_t eid = routed_ids[p];
+        if (hit_counts != nullptr && eid < static_cast<uint32_t>(num_experts)) {
+            atomicAdd(&hit_counts[eid], 1u);
+        }
+        const uint64_t base_u64 = (eid < static_cast<uint32_t>(num_experts)) ? expert_ptrs[eid] : 0ull;
+        if (base_u64 == 0ull) {
+            pair_group[p] = -1;
+            tok_pair_slots[p] = 0xFFFFFFFFu;
+            continue;
+        }
+        int g = -1;
+        for (int i = 0; i < n_groups; ++i) {
+            if (group_eid[i] == static_cast<int>(eid)) {
+                g = i;
+                break;
+            }
+        }
+        if (g < 0) {
+            g = n_groups++;
+            group_eid[g] = static_cast<int>(eid);
+            group_count[g] = 0;
+        }
+        pair_group[p] = g;
+        pair_pos_in_group[p] = group_count[g]++;
+    }
+
+    int group_off[64];
+    int cur = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        group_off[g] = cur;
+        const int eid = group_eid[g];
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(expert_ptrs[eid]));
+        const Nvfp4ExpertMeta m = expert_meta[eid];
+
+        Nvfp4GateUpDesc gd;
+        gd.gate_codes  = base + offs.gate_codes_off;
+        gd.gate_scales = base + offs.gate_scales_off;
+        gd.up_codes    = base + offs.up_codes_off;
+        gd.up_scales   = base + offs.up_scales_off;
+        gd.x_offset    = static_cast<uint32_t>(cur);
+        gd.m_e         = static_cast<uint32_t>(group_count[g]);
+        gd.alpha_gate  = m.gate_alpha;
+        gd.alpha_up    = m.up_alpha;
+        gate_up_descs[g] = gd;
+
+        Nvfp4GroupDesc dd;
+        dd.w_codes  = base + offs.down_codes_off;
+        dd.w_scales = base + offs.down_scales_off;
+        dd.x_offset = static_cast<uint32_t>(cur);
+        dd.m_e      = static_cast<uint32_t>(group_count[g]);
+        dd.alpha    = m.down_alpha;
+        dd._pad     = 0;
+        down_descs[g] = dd;
+
+        cur += group_count[g];
+    }
+
+    for (int p = 0; p < total_pairs; ++p) {
+        const int g = pair_group[p];
+        if (g < 0) continue;
+        const int dst = group_off[g] + pair_pos_in_group[p];
+        const int tok = p / top_k;
+        const int eid = group_eid[g];
+        const Nvfp4ExpertMeta m = expert_meta[eid];
+        pair_tok_idx[dst] = static_cast<uint32_t>(tok);
+        pair_gate_in_scale[dst] = m.gate_in_scale;
+        pair_up_in_scale[dst]   = m.up_in_scale;
+        pair_down_in_scale[dst] = m.down_in_scale;
+        tok_pair_slots[p] = static_cast<uint32_t>(dst);
+    }
+
+    *num_groups_out = static_cast<uint32_t>(n_groups);
+    *num_pairs_out  = static_cast<uint32_t>(cur);
+}
+
+__global__ void nvfp4_quant_grouped_act_pair_indirect_kernel(
+    const float* __restrict__ x_tok,
+    const uint32_t* __restrict__ pair_tok_idx,
+    const float* __restrict__ pair_gate_in_scale,
+    const float* __restrict__ pair_up_in_scale,
+    const uint32_t* __restrict__ num_pairs_dev,
+    uint8_t* __restrict__ gate_codes,
+    uint8_t* __restrict__ gate_scales,
+    uint8_t* __restrict__ up_codes,
+    uint8_t* __restrict__ up_scales,
+    int k16
+) {
+    const int num_pairs = static_cast<int>(*num_pairs_dev);
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total_groups = num_pairs * k16;
+    if (idx >= total_groups) return;
+
+    const int pair = idx / k16;
+    const int g = idx % k16;
+    const uint32_t tok = pair_tok_idx[pair];
+
+    const float4* src4 = reinterpret_cast<const float4*>(x_tok + (static_cast<size_t>(tok) * k16 + g) * 16);
+    float4 v0 = src4[0], v1 = src4[1], v2 = src4[2], v3 = src4[3];
+    float vals[16] = {
+        v0.x, v0.y, v0.z, v0.w,
+        v1.x, v1.y, v1.z, v1.w,
+        v2.x, v2.y, v2.z, v2.w,
+        v3.x, v3.y, v3.z, v3.w
+    };
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        amax = fmaxf(amax, fabsf(vals[i]));
+    }
+
+    const size_t dst_off = static_cast<size_t>(pair) * k16 + g;
+
+    // Gate quantization
+    const float g_in_scale = pair_gate_in_scale[pair];
+    const float g_gs = (g_in_scale > 0.0f) ? (1.0f / g_in_scale) : 1.0f;
+    const uint8_t gs_byte = d_f32_to_e4m3(fminf(fmaxf(g_gs * (amax / 6.0f), -448.0f), 448.0f));
+    gate_scales[dst_off] = gs_byte;
+    const float g_denom = d_e4m3_to_f32(gs_byte) * g_in_scale;
+    const float g_inv = (g_denom != 0.0f) ? (1.0f / g_denom) : 0.0f;
+
+    uint8_t gp[8];
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        gp[b] = d_f32x2_to_e2m1x2(
+            fminf(fmaxf(vals[2 * b] * g_inv, -6.0f), 6.0f),
+            fminf(fmaxf(vals[2 * b + 1] * g_inv, -6.0f), 6.0f)
+        );
+    }
+    uint2 gout8;
+    gout8.x = static_cast<uint32_t>(gp[0]) | (static_cast<uint32_t>(gp[1]) << 8)
+            | (static_cast<uint32_t>(gp[2]) << 16) | (static_cast<uint32_t>(gp[3]) << 24);
+    gout8.y = static_cast<uint32_t>(gp[4]) | (static_cast<uint32_t>(gp[5]) << 8)
+            | (static_cast<uint32_t>(gp[6]) << 16) | (static_cast<uint32_t>(gp[7]) << 24);
+    *reinterpret_cast<uint2*>(gate_codes + dst_off * 8) = gout8;
+
+    // Up quantization (fast-path reuse when input scales match)
+    const float u_in_scale = pair_up_in_scale[pair];
+    if (u_in_scale == g_in_scale) {
+        up_scales[dst_off] = gs_byte;
+        *reinterpret_cast<uint2*>(up_codes + dst_off * 8) = gout8;
+    } else {
+        const float u_gs = (u_in_scale > 0.0f) ? (1.0f / u_in_scale) : 1.0f;
+        const uint8_t us_byte = d_f32_to_e4m3(fminf(fmaxf(u_gs * (amax / 6.0f), -448.0f), 448.0f));
+        up_scales[dst_off] = us_byte;
+        const float u_denom = d_e4m3_to_f32(us_byte) * u_in_scale;
+        const float u_inv = (u_denom != 0.0f) ? (1.0f / u_denom) : 0.0f;
+
+        uint8_t up[8];
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            up[b] = d_f32x2_to_e2m1x2(
+                fminf(fmaxf(vals[2 * b] * u_inv, -6.0f), 6.0f),
+                fminf(fmaxf(vals[2 * b + 1] * u_inv, -6.0f), 6.0f)
+            );
+        }
+        uint2 uout8;
+        uout8.x = static_cast<uint32_t>(up[0]) | (static_cast<uint32_t>(up[1]) << 8)
+                | (static_cast<uint32_t>(up[2]) << 16) | (static_cast<uint32_t>(up[3]) << 24);
+        uout8.y = static_cast<uint32_t>(up[4]) | (static_cast<uint32_t>(up[5]) << 8)
+                | (static_cast<uint32_t>(up[6]) << 16) | (static_cast<uint32_t>(up[7]) << 24);
+        *reinterpret_cast<uint2*>(up_codes + dst_off * 8) = uout8;
+    }
+}
+
+__global__ void __launch_bounds__(128) nvfp4_fused_gate_up_silu_quant_decode_indirect_kernel(
+    const uint8_t* __restrict__ act_gate_codes,
+    const uint8_t* __restrict__ act_gate_scales,
+    const uint8_t* __restrict__ act_up_codes,
+    const uint8_t* __restrict__ act_up_scales,
+    const Nvfp4GateUpDesc* __restrict__ groups,
+    const uint32_t* __restrict__ num_groups_dev,
+    const float* __restrict__ pair_down_scale,
+    uint8_t* __restrict__ mid_codes,
+    uint8_t* __restrict__ mid_scales,
+    int inter,
+    int k16_in,
+    int out_cols_in,
+    int n_tiles
+) {
+    const int g_idx = blockIdx.x / n_tiles;
+    if (g_idx >= static_cast<int>(*num_groups_dev)) return;
+    const int n_tile = blockIdx.x % n_tiles;
+
+    const Nvfp4GateUpDesc desc = groups[g_idx];
+    const int n_base = n_tile * 16;
+    const int m_valid = min(8, static_cast<int>(desc.m_e));
+    if (m_valid <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int is_up = warp_id >> 1;
+    const int k_split = warp_id & 1;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int lane_t = lane & 3;
+
+    const uint8_t* w_codes = (is_up == 0) ? desc.gate_codes : desc.up_codes;
+    const uint8_t* w_scales = (is_up == 0) ? desc.gate_scales : desc.up_scales;
+    const uint8_t* act_c = (is_up == 0) ? act_gate_codes : act_up_codes;
+    const uint8_t* act_s = (is_up == 0) ? act_gate_scales : act_up_scales;
+
+    const int k2 = k16_in * 8;
+    const int k_tiles = k16_in >> 2;
+    const int k_half = k_tiles >> 1;
+    const int kt_begin = (k_split == 0) ? 0 : k_half;
+    const int kt_end = (k_split == 0) ? k_half : k_tiles;
+
+    const uint8_t* w0_base = w_codes + static_cast<size_t>(n_base + group_id) * k2;
+    const uint8_t* w1_base = w_codes + static_cast<size_t>(n_base + group_id + 8) * k2;
+    const uint8_t* ws_base = w_scales + static_cast<size_t>(n_base + group_id + (lane & 1) * 8) * out_cols_in;
+
+    const bool x_valid = (group_id < m_valid);
+    const size_t x_pair = static_cast<size_t>(desc.x_offset) + (x_valid ? group_id : 0);
+    const uint8_t* x_base = act_c + x_pair * k2;
+    const uint8_t* xs_base = act_s + x_pair * k16_in;
+
+    const bool can_vec128 = ((k2 & 15) == 0) && (((kt_end - kt_begin) & 1) == 0) && (kt_begin < kt_end);
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    if (can_vec128) {
+        for (int kt = kt_begin; kt < kt_end; kt += 2) {
+            const uint4 w0q = reinterpret_cast<const uint4*>(w0_base + kt * 32)[lane_t];
+            const uint4 w1q = reinterpret_cast<const uint4*>(w1_base + kt * 32)[lane_t];
+            uint32_t a0_0, a2_0, a0_1, a2_1;
+            uint32_t a1_0, a3_0, a1_1, a3_1;
+            transpose_4x4_quad(w0q, lane_t, a0_0, a2_0, a0_1, a2_1);
+            transpose_4x4_quad(w1q, lane_t, a1_0, a3_0, a1_1, a3_1);
+
+            const uint2 ws2 = *reinterpret_cast<const uint2*>(ws_base + kt * 4);
+
+            const uint4 xq = x_valid
+                ? reinterpret_cast<const uint4*>(x_base + kt * 32)[lane_t]
+                : make_uint4(0u, 0u, 0u, 0u);
+            uint32_t b0_0, b1_0, b0_1, b1_1;
+            transpose_4x4_quad(xq, lane_t, b0_0, b1_0, b0_1, b1_1);
+            uint32_t sfb_0 = 0u, sfb_1 = 0u;
+            if (x_valid) {
+                const uint2 xs2 = *reinterpret_cast<const uint2*>(xs_base + kt * 4);
+                sfb_0 = xs2.x;
+                sfb_1 = xs2.y;
+            }
+            mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, ws2.x, sfb_0);
+            mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, ws2.y, sfb_1);
+        }
+    } else {
+        for (int kt = kt_begin; kt < kt_end; ++kt) {
+            const uint32_t* w0_32 = reinterpret_cast<const uint32_t*>(w0_base + kt * 32);
+            const uint32_t* w1_32 = reinterpret_cast<const uint32_t*>(w1_base + kt * 32);
+            const uint32_t a0 = w0_32[lane_t];
+            const uint32_t a1 = w1_32[lane_t];
+            const uint32_t a2 = w0_32[4 + lane_t];
+            const uint32_t a3 = w1_32[4 + lane_t];
+            const uint32_t sfa = *reinterpret_cast<const uint32_t*>(ws_base + kt * 4);
+
+            uint32_t b0 = 0u, b1 = 0u, sfb = 0u;
+            if (x_valid) {
+                const uint32_t* x32 = reinterpret_cast<const uint32_t*>(x_base + kt * 32);
+                b0 = x32[lane_t];
+                b1 = x32[4 + lane_t];
+                sfb = *reinterpret_cast<const uint32_t*>(xs_base + kt * 4);
+            }
+            mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+        }
+    }
+
+    const float alpha = (is_up == 0) ? desc.alpha_gate : desc.alpha_up;
+    d0 *= alpha; d1 *= alpha; d2 *= alpha; d3 *= alpha;
+
+    __shared__ float smem[2][2][8][16];
+    const int n0 = group_id;
+    const int n1 = group_id + 8;
+    const int m0 = lane_t * 2;
+    const int m1 = m0 + 1;
+    if (m0 < m_valid) {
+        smem[is_up][k_split][m0][n0] = d0;
+        smem[is_up][k_split][m0][n1] = d2;
+    }
+    if (m1 < m_valid) {
+        smem[is_up][k_split][m1][n0] = d1;
+        smem[is_up][k_split][m1][n1] = d3;
+    }
+    __syncthreads();
+
+    if (tid < m_valid) {
+        const int m = tid;
+        float g16[16], u16[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            g16[i] = smem[0][0][m][i] + smem[0][1][m][i];
+            u16[i] = smem[1][0][m][i] + smem[1][1][m][i];
+        }
+        const size_t pair_idx = static_cast<size_t>(desc.x_offset) + m;
+        const int k16_mid = inter >> 4;
+        const size_t grp_off = pair_idx * k16_mid + n_tile;
+        quantize_silu_mul_16(
+            g16, u16,
+            pair_down_scale[pair_idx],
+            mid_codes + grp_off * 8,
+            mid_scales + grp_off
+        );
+    }
+}
+
+__global__ void __launch_bounds__(64) nvfp4_grouped_gemm_decode_direct_indirect_kernel(
+    const uint8_t* __restrict__ act_codes,
+    const uint8_t* __restrict__ act_scales,
+    const Nvfp4GroupDesc* __restrict__ groups,
+    const uint32_t* __restrict__ num_groups_dev,
+    float* __restrict__ out,
+    int n,
+    int k16,
+    int out_cols,
+    int n_tiles
+) {
+    const int g_idx = blockIdx.x / n_tiles;
+    if (g_idx >= static_cast<int>(*num_groups_dev)) return;
+    const int n_tile = blockIdx.x % n_tiles;
+
+    const Nvfp4GroupDesc desc = groups[g_idx];
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int lane_t = lane & 3;
+
+    const int n_base = n_tile * 32 + warp_id * 16;
+    const bool n_active = (n_base < n);
+    const int m_valid = min(8, static_cast<int>(desc.m_e));
+    if (m_valid <= 0) return;
+
+    const int k2 = k16 * 8;
+    const int k_tiles = k16 >> 2;
+
+    const uint8_t* w0_base = desc.w_codes + static_cast<size_t>(n_base + group_id) * k2;
+    const uint8_t* w1_base = desc.w_codes + static_cast<size_t>(n_base + group_id + 8) * k2;
+    const uint8_t* ws_base = desc.w_scales + static_cast<size_t>(n_base + group_id + (lane & 1) * 8) * out_cols;
+
+    const bool x_valid = (group_id < m_valid);
+    const size_t x_pair = static_cast<size_t>(desc.x_offset) + (x_valid ? group_id : 0);
+    const uint8_t* x_base = act_codes + x_pair * k2;
+    const uint8_t* xs_base = act_scales + x_pair * k16;
+
+    const bool can_vec128 = n_active && ((k2 & 15) == 0) && ((k_tiles & 1) == 0) && (k_tiles > 0);
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    if (can_vec128) {
+        for (int kt = 0; kt < k_tiles; kt += 2) {
+            const uint4 w0q = reinterpret_cast<const uint4*>(w0_base + kt * 32)[lane_t];
+            const uint4 w1q = reinterpret_cast<const uint4*>(w1_base + kt * 32)[lane_t];
+            uint32_t a0_0, a2_0, a0_1, a2_1;
+            uint32_t a1_0, a3_0, a1_1, a3_1;
+            transpose_4x4_quad(w0q, lane_t, a0_0, a2_0, a0_1, a2_1);
+            transpose_4x4_quad(w1q, lane_t, a1_0, a3_0, a1_1, a3_1);
+
+            const uint2 ws2 = *reinterpret_cast<const uint2*>(ws_base + kt * 4);
+
+            const uint4 xq = x_valid
+                ? reinterpret_cast<const uint4*>(x_base + kt * 32)[lane_t]
+                : make_uint4(0u, 0u, 0u, 0u);
+            uint32_t b0_0, b1_0, b0_1, b1_1;
+            transpose_4x4_quad(xq, lane_t, b0_0, b1_0, b0_1, b1_1);
+            uint32_t sfb_0 = 0u, sfb_1 = 0u;
+            if (x_valid) {
+                const uint2 xs2 = *reinterpret_cast<const uint2*>(xs_base + kt * 4);
+                sfb_0 = xs2.x;
+                sfb_1 = xs2.y;
+            }
+            mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0, ws2.x, sfb_0);
+            mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1, ws2.y, sfb_1);
+        }
+    } else if (n_active) {
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            const uint32_t* w0_32 = reinterpret_cast<const uint32_t*>(w0_base + kt * 32);
+            const uint32_t* w1_32 = reinterpret_cast<const uint32_t*>(w1_base + kt * 32);
+            const uint32_t a0 = w0_32[lane_t];
+            const uint32_t a1 = w1_32[lane_t];
+            const uint32_t a2 = w0_32[4 + lane_t];
+            const uint32_t a3 = w1_32[4 + lane_t];
+            const uint32_t sfa = *reinterpret_cast<const uint32_t*>(ws_base + kt * 4);
+
+            uint32_t b0 = 0u, b1 = 0u, sfb = 0u;
+            if (x_valid) {
+                const uint32_t* x32 = reinterpret_cast<const uint32_t*>(x_base + kt * 32);
+                b0 = x32[lane_t];
+                b1 = x32[4 + lane_t];
+                sfb = *reinterpret_cast<const uint32_t*>(xs_base + kt * 4);
+            }
+            mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+        }
+    }
+
+    if (n_active) {
+        const float alpha = desc.alpha;
+        const int n0 = n_base + group_id;
+        const int n1 = n_base + group_id + 8;
+        const int m0 = lane_t * 2;
+        const int m1 = m0 + 1;
+        if (m0 < m_valid) {
+            const size_t pair_idx = static_cast<size_t>(desc.x_offset) + m0;
+            if (n0 < n) out[pair_idx * n + n0] = d0 * alpha;
+            if (n1 < n) out[pair_idx * n + n1] = d2 * alpha;
+        }
+        if (m1 < m_valid) {
+            const size_t pair_idx = static_cast<size_t>(desc.x_offset) + m1;
+            if (n0 < n) out[pair_idx * n + n0] = d1 * alpha;
+            if (n1 < n) out[pair_idx * n + n1] = d3 * alpha;
+        }
+    }
+}
+
+__global__ void moe_weighted_reduce_indirect_kernel(
+    const float* __restrict__ down_out,
+    const uint32_t* __restrict__ tok_pair_slots,
+    const float* __restrict__ tok_weights,
+    const float* __restrict__ cpu_y_miss, // optional [num_tokens, hidden]
+    float* __restrict__ mlp_out,
+    int num_tokens,
+    int top_k,
+    int hidden
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((hidden & 3) == 0) {
+        const int h4 = hidden >> 2;
+        const int total4 = num_tokens * h4;
+        if (idx >= total4) return;
+        const int tok = idx / h4;
+        const int h = idx % h4;
+        float4 acc = (cpu_y_miss != nullptr)
+            ? reinterpret_cast<const float4*>(cpu_y_miss + static_cast<size_t>(tok) * hidden)[h]
+            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const int slot_base = tok * top_k;
+        for (int s = 0; s < top_k; ++s) {
+            const uint32_t pair = tok_pair_slots[slot_base + s];
+            if (pair == 0xFFFFFFFFu) continue;
+            const float w = tok_weights[slot_base + s];
+            const float4 v = reinterpret_cast<const float4*>(down_out + static_cast<size_t>(pair) * hidden)[h];
+            acc.x = fmaf(w, v.x, acc.x);
+            acc.y = fmaf(w, v.y, acc.y);
+            acc.z = fmaf(w, v.z, acc.z);
+            acc.w = fmaf(w, v.w, acc.w);
+        }
+        reinterpret_cast<float4*>(mlp_out + static_cast<size_t>(tok) * hidden)[h] = acc;
+        return;
+    }
+    const int total = num_tokens * hidden;
+    if (idx >= total) return;
+    const int tok = idx / hidden;
+    const int h = idx % hidden;
+    float acc = (cpu_y_miss != nullptr) ? cpu_y_miss[static_cast<size_t>(tok) * hidden + h] : 0.0f;
+    const int slot_base = tok * top_k;
+    for (int s = 0; s < top_k; ++s) {
+        const uint32_t pair = tok_pair_slots[slot_base + s];
+        if (pair == 0xFFFFFFFFu) continue;
+        const float w = tok_weights[slot_base + s];
+        acc += w * down_out[static_cast<size_t>(pair) * hidden + h];
+    }
+    mlp_out[static_cast<size_t>(tok) * hidden + h] = acc;
+}
+
+} // namespace
+
+extern "C" int phonon_moe_plan_decode_dev(
+    const uint32_t* routed_ids,
+    const uint64_t* expert_ptrs,
+    const void* expert_meta,
+    const Nvfp4SlotOffsets* offs,
+    uint32_t* hit_counts,
+    uint32_t* num_groups_out,
+    uint32_t* num_pairs_out,
+    void* gate_up_descs,
+    void* down_descs,
+    uint32_t* pair_tok_idx,
+    float* pair_gate_in_scale,
+    float* pair_up_in_scale,
+    float* pair_down_in_scale,
+    uint32_t* tok_pair_slots,
+    int num_tokens,
+    int top_k,
+    int num_experts,
+    void* stream_raw
+) {
+    if (num_tokens <= 0 || top_k <= 0 || num_tokens * top_k > 64 || offs == nullptr) return 1;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    moe_plan_decode_kernel<<<1, 32, 0, stream>>>(
+        routed_ids,
+        expert_ptrs,
+        static_cast<const Nvfp4ExpertMeta*>(expert_meta),
+        *offs,
+        hit_counts,
+        num_groups_out,
+        num_pairs_out,
+        static_cast<Nvfp4GateUpDesc*>(gate_up_descs),
+        static_cast<Nvfp4GroupDesc*>(down_descs),
+        pair_tok_idx,
+        pair_gate_in_scale,
+        pair_up_in_scale,
+        pair_down_in_scale,
+        tok_pair_slots,
+        num_tokens,
+        top_k,
+        num_experts
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_nvfp4_quant_grouped_act_pair_indirect_dev(
+    const float* x_tok,
+    const uint32_t* pair_tok_idx,
+    const float* pair_gate_in_scale,
+    const float* pair_up_in_scale,
+    const uint32_t* num_pairs_dev,
+    uint8_t* gate_codes,
+    uint8_t* gate_scales,
+    uint8_t* up_codes,
+    uint8_t* up_scales,
+    int max_pairs,
+    int k16,
+    void* stream_raw
+) {
+    if (max_pairs <= 0 || k16 <= 0) return 0;
+    const int threads = 256;
+    const int blocks = (max_pairs * k16 + threads - 1) / threads;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    nvfp4_quant_grouped_act_pair_indirect_kernel<<<blocks, threads, 0, stream>>>(
+        x_tok, pair_tok_idx, pair_gate_in_scale, pair_up_in_scale, num_pairs_dev,
+        gate_codes, gate_scales, up_codes, up_scales, k16
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_nvfp4_fused_gate_up_silu_quant_decode_indirect_dev(
+    const uint8_t* act_gate_codes,
+    const uint8_t* act_gate_scales,
+    const uint8_t* act_up_codes,
+    const uint8_t* act_up_scales,
+    const void* groups,
+    const uint32_t* num_groups_dev,
+    const float* pair_down_scale,
+    uint8_t* mid_codes,
+    uint8_t* mid_scales,
+    int max_groups,
+    int inter,
+    int k16_in,
+    int out_cols_in,
+    void* stream_raw
+) {
+    if (max_groups <= 0 || inter <= 0) return 0;
+    const int n_tiles = (inter + 15) / 16;
+    const int blocks = max_groups * n_tiles;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    nvfp4_fused_gate_up_silu_quant_decode_indirect_kernel<<<blocks, 128, 0, stream>>>(
+        act_gate_codes, act_gate_scales, act_up_codes, act_up_scales,
+        static_cast<const Nvfp4GateUpDesc*>(groups), num_groups_dev,
+        pair_down_scale, mid_codes, mid_scales, inter, k16_in, out_cols_in, n_tiles
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_nvfp4_grouped_gemm_decode_direct_indirect_dev(
+    const uint8_t* act_codes,
+    const uint8_t* act_scales,
+    const void* groups,
+    const uint32_t* num_groups_dev,
+    float* out,
+    int max_groups,
+    int n,
+    int k16,
+    int out_cols,
+    void* stream_raw
+) {
+    if (max_groups <= 0 || n <= 0) return 0;
+    const int n_tiles = (n + 31) / 32;
+    const int blocks = max_groups * n_tiles;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    nvfp4_grouped_gemm_decode_direct_indirect_kernel<<<blocks, 64, 0, stream>>>(
+        act_codes, act_scales, static_cast<const Nvfp4GroupDesc*>(groups), num_groups_dev,
+        out, n, k16, out_cols, n_tiles
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_moe_weighted_reduce_indirect_dev(
+    const float* down_out,
+    const uint32_t* tok_pair_slots,
+    const float* tok_weights,
+    const float* cpu_y_miss,
+    float* mlp_out,
+    int num_tokens,
+    int top_k,
+    int hidden,
+    void* stream_raw
+) {
+    if (num_tokens <= 0 || hidden <= 0) return 0;
+    const int total = ((hidden & 3) == 0) ? (num_tokens * (hidden >> 2)) : (num_tokens * hidden);
+    const int threads = 256;
+    const int blocks = (total + threads - 1) / threads;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    moe_weighted_reduce_indirect_kernel<<<blocks, threads, 0, stream>>>(
+        down_out, tok_pair_slots, tok_weights, cpu_y_miss, mlp_out, num_tokens, top_k, hidden
+    );
+    return static_cast<int>(cudaGetLastError());
+}

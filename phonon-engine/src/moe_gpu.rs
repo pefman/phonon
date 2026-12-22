@@ -343,6 +343,10 @@ pub struct MoeWorkspace {
     pinned_io: PinnedBuf,
     pinned_meta: MappedPinnedBuf,
     copy_pool: CopyPool,
+    // Tiny device-side planning buffers for zero-sync decode/verify (T <= 8, max 64 pairs/groups).
+    plan_num_groups_dev: DeviceBuf,
+    plan_num_pairs_dev: DeviceBuf,
+    plan_gate_up_descs_dev: DeviceBuf,
     /// Cross-layer prefill prefetch state: (target_layer, vram_slot_idx, vec of (expert_id, sub_idx)).
     prefetched: Option<(usize, usize, Vec<(u32, usize)>)>,
 }
@@ -469,6 +473,10 @@ impl MoeWorkspace {
             pinned_io,
             pinned_meta,
             copy_pool,
+            plan_num_groups_dev: alloc_bytes(4).map_err(map_err)?,
+            plan_num_pairs_dev: alloc_bytes(4).map_err(map_err)?,
+            plan_gate_up_descs_dev: alloc_bytes(64 * std::mem::size_of::<Nvfp4GateUpDesc>())
+                .map_err(map_err)?,
             prefetched: None,
         })
     }
@@ -1474,6 +1482,134 @@ impl MoeWorkspace {
     /// Orders VRAM buckets contiguously first (launched in 1 single grouped GEMM batch),
     /// then streams RAM/SSD experts via double-buffered copy_stream with exact-range silu_mul_quant.
     #[allow(clippy::too_many_arguments)]
+    /// Zero-host-sync device-planned NVFP4 MoE forward for T <= 8 (decode & DFlash verify).
+    /// Entirely graph-capture-safe: fixed launch grids read active group/pair counts from device memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer_device_planned_dev(
+        &mut self,
+        pool: &ExpertPool,
+        layer_idx: usize,
+        mlp_in_dev: &DeviceBuf,
+        routed_ids_dev: &DeviceBuf,
+        routed_weights_dev: &DeviceBuf,
+        cpu_y_miss_dev_ptr: *const f32,
+        mlp_out_dev: &mut DeviceBuf,
+        t: usize,
+        compute_stream: &CudaStream,
+    ) -> EngineResult<()> {
+        debug_assert!(t <= 8 && t * self.top_k <= 64);
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let (ptrs_dev, meta_dev, _hit_counts_dev) = pool
+            .device_plan_tables()
+            .ok_or_else(|| EngineError::Invalid("ExpertPool device plan tables unavailable".into()))?;
+
+        let num_experts = pool.experts_per_layer();
+        let max_pairs = t * self.top_k;
+        let k16_in = self.hidden / 16;
+        let k16_mid = self.inter / 16;
+        let out_cols_in = k16_in.div_ceil(4) * 4;
+        let out_cols_mid = k16_mid.div_ceil(4) * 4;
+
+        let ptrs_byte_off = layer_idx * num_experts * 8;
+        let meta_byte_off =
+            layer_idx * num_experts * std::mem::size_of::<phonon_kernels::Nvfp4ExpertMeta>();
+        let offs = phonon_kernels::Nvfp4SlotOffsets {
+            gate_codes_off: self.layout.gate_codes_off as u32,
+            gate_scales_off: self.layout.gate_scales_off as u32,
+            up_codes_off: self.layout.up_codes_off as u32,
+            up_scales_off: self.layout.up_scales_off as u32,
+            down_codes_off: self.layout.down_codes_off as u32,
+            down_scales_off: self.layout.down_scales_off as u32,
+        };
+
+        phonon_kernels::moe_plan_decode_dev(
+            routed_ids_dev,
+            ptrs_dev,
+            ptrs_byte_off,
+            meta_dev,
+            meta_byte_off,
+            &offs,
+            None,
+            &mut self.plan_num_groups_dev,
+            &mut self.plan_num_pairs_dev,
+            &mut self.plan_gate_up_descs_dev,
+            &mut self.groups_down_dev,
+            &mut self.pair_tok_idx_dev,
+            &mut self.pair_gate_scale_dev,
+            &mut self.pair_up_scale_dev,
+            &mut self.pair_down_scale_dev,
+            &mut self.tok_pair_slots_dev,
+            t,
+            self.top_k,
+            num_experts,
+            compute_stream,
+        )
+        .map_err(map_err)?;
+
+        phonon_kernels::nvfp4_quant_grouped_act_pair_indirect_dev(
+            mlp_in_dev,
+            &self.pair_tok_idx_dev,
+            &self.pair_gate_scale_dev,
+            &self.pair_up_scale_dev,
+            &self.plan_num_pairs_dev,
+            &mut self.act_gate_codes_dev,
+            &mut self.act_gate_scales_dev,
+            &mut self.act_up_codes_dev,
+            &mut self.act_up_scales_dev,
+            max_pairs,
+            k16_in,
+            compute_stream,
+        )
+        .map_err(map_err)?;
+
+        phonon_kernels::nvfp4_fused_gate_up_silu_quant_decode_indirect_dev(
+            &self.act_gate_codes_dev,
+            &self.act_gate_scales_dev,
+            &self.act_up_codes_dev,
+            &self.act_up_scales_dev,
+            &self.plan_gate_up_descs_dev,
+            &self.plan_num_groups_dev,
+            &self.pair_down_scale_dev,
+            &mut self.mid_codes_dev,
+            &mut self.mid_scales_dev,
+            max_pairs,
+            self.inter,
+            k16_in,
+            out_cols_in,
+            compute_stream,
+        )
+        .map_err(map_err)?;
+
+        phonon_kernels::nvfp4_grouped_gemm_decode_direct_indirect_dev(
+            &self.mid_codes_dev,
+            &self.mid_scales_dev,
+            &self.groups_down_dev,
+            &self.plan_num_groups_dev,
+            &mut self.down_out_dev,
+            max_pairs,
+            self.hidden,
+            k16_mid,
+            out_cols_mid,
+            compute_stream,
+        )
+        .map_err(map_err)?;
+
+        phonon_kernels::moe_weighted_reduce_indirect_dev(
+            &self.down_out_dev,
+            &self.tok_pair_slots_dev,
+            routed_weights_dev,
+            cpu_y_miss_dev_ptr,
+            mlp_out_dev,
+            t,
+            self.top_k,
+            self.hidden,
+            compute_stream,
+        )
+        .map_err(map_err)?;
+
+        Ok(())
+    }
+
     pub fn forward_layer_tiered_dev(
         &mut self,
         weights: &EngineWeights,
