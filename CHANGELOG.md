@@ -4,6 +4,11 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- **Community benchmark submissions** (`scripts/bench.py --submit`, profile `community-1`, schema `phonon-community-bench/1`): runs the fixed standard + batching benchmark profile plus three output-correctness checks (30 Q2 tasks, 3/3 DFlash on/off identity, and 6-prompt reference prefix check), prints the allowlisted JSON for review, and writes a submission under `benchmarks/community/<gpu-slug>/`.
+- Automated community benchmark PR validation workflow (`.github/workflows/community-bench.yml`), validator (`scripts/community_validate.py`), aggregated table generator (`scripts/community_table.py` -> `benchmarks/community/README.md`), and contributor guide (`CONTRIBUTING.md`).
+- Separate timestamped server logs under `logs/server/` for test and benchmark runs (`scripts/logrun.sh`, `scripts/bench.py`, `tests/harness/run_harness.py`), keeping server output out of `logs/test-runs.log`.
+
 ## [2.0.0] - 2026-12-22
 
 ### Breaking
