@@ -1231,25 +1231,15 @@ extern "C" int phonon_gdn_recurrence_gated_norm_dev(
     if (head_k_dim != 128 || head_v_dim != 128) return 1;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
 
-    if (T <= 8) {
+    if (T == 1) {
         dim3 grid(num_v_heads, 8);
-        const size_t qkv_dim = static_cast<size_t>(2 * num_k_heads + num_v_heads) * 128;
-        const size_t v_dim = static_cast<size_t>(num_v_heads) * 128;
-        for (int tok = 0; tok < T; ++tok) {
-            gdn_decode_split_kernel_128<<<grid, 256, 0, st>>>(
-                qkv_act + static_cast<size_t>(tok) * qkv_dim,
-                a_in + static_cast<size_t>(tok) * num_v_heads,
-                b_in + static_cast<size_t>(tok) * num_v_heads,
-                a_log, dt_bias, ssm_state,
-                out + static_cast<size_t>(tok) * v_dim,
-                num_k_heads, num_v_heads
-            );
-            gdn_gated_rmsnorm_128_kernel<<<num_v_heads, 128, 0, st>>>(
-                out + static_cast<size_t>(tok) * v_dim,
-                z_in + static_cast<size_t>(tok) * v_dim,
-                norm_w, num_v_heads, eps
-            );
-        }
+        gdn_decode_split_kernel_128<<<grid, 256, 0, st>>>(
+            qkv_act, a_in, b_in, a_log, dt_bias, ssm_state, out,
+            num_k_heads, num_v_heads
+        );
+        gdn_gated_rmsnorm_128_kernel<<<num_v_heads, 128, 0, st>>>(
+            out, z_in, norm_w, num_v_heads, eps
+        );
         return static_cast<int>(cudaGetLastError());
     }
 
@@ -1513,5 +1503,47 @@ extern "C" int phonon_gdn_decode_split_step_dev(
         num_v_heads,
         eps
     );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_gdn_recurrence_gated_norm_exact_dev(
+    const float* qkv_act,
+    const float* a_in,
+    const float* b_in,
+    const float* z_in,
+    const float* a_log,
+    const float* dt_bias,
+    const float* norm_w,
+    float* ssm_state,
+    float* out,
+    int T,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    float eps,
+    void* stream
+) {
+    if (T <= 0) return 0;
+    if (head_k_dim != 128 || head_v_dim != 128) return 1;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    dim3 grid(num_v_heads, 8);
+    const size_t qkv_dim = static_cast<size_t>(2 * num_k_heads + num_v_heads) * 128;
+    const size_t v_dim = static_cast<size_t>(num_v_heads) * 128;
+    for (int tok = 0; tok < T; ++tok) {
+        gdn_decode_split_kernel_128<<<grid, 256, 0, st>>>(
+            qkv_act + static_cast<size_t>(tok) * qkv_dim,
+            a_in + static_cast<size_t>(tok) * num_v_heads,
+            b_in + static_cast<size_t>(tok) * num_v_heads,
+            a_log, dt_bias, ssm_state,
+            out + static_cast<size_t>(tok) * v_dim,
+            num_k_heads, num_v_heads
+        );
+        gdn_gated_rmsnorm_128_kernel<<<num_v_heads, 128, 0, st>>>(
+            out + static_cast<size_t>(tok) * v_dim,
+            z_in + static_cast<size_t>(tok) * v_dim,
+            norm_w, num_v_heads, eps
+        );
+    }
     return static_cast<int>(cudaGetLastError());
 }

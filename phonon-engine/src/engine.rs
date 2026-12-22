@@ -1926,7 +1926,7 @@ impl Engine {
                                 )
                                 .map_err(map_err)?;
                             }
-                            gdn_ws.forward_seq_dev(
+                            gdn_ws.forward_seq_exact_dev(
                                 slot.gdn_states_gpu[li].as_mut().unwrap(),
                                 self.gdn_weights_gpu[li].as_ref().unwrap(),
                                 &chain.attn_qkv_dev,
@@ -2679,7 +2679,7 @@ impl Engine {
                     &chain.stream,
                 )
                 .map_err(map_err)?;
-                gdn_ws.forward_seq_dev(
+                gdn_ws.forward_seq_exact_dev(
                     st,
                     self.gdn_weights_gpu[li].as_ref().unwrap(),
                     rqkv,

@@ -375,6 +375,24 @@ mod cuda {
             eps: f32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_gdn_recurrence_gated_norm_exact_dev(
+            qkv_act: *const f32,
+            a_in: *const f32,
+            b_in: *const f32,
+            z_in: *const f32,
+            a_log: *const f32,
+            dt_bias: *const f32,
+            norm_w: *const f32,
+            ssm_state: *mut f32,
+            out: *mut f32,
+            t: i32,
+            num_k_heads: i32,
+            num_v_heads: i32,
+            head_k_dim: i32,
+            head_v_dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_cuda_stream_create(out: *mut *mut c_void) -> i32;
         fn phonon_cuda_stream_destroy(stream: *mut c_void) -> i32;
         fn phonon_cuda_stream_sync(stream: *mut c_void) -> i32;
@@ -1180,6 +1198,46 @@ mod cuda {
     ) -> Result<(), CudaError> {
         check(unsafe {
             phonon_gdn_recurrence_gated_norm_dev(
+                qkv_act.as_ptr() as *const f32,
+                a_in.as_ptr() as *const f32,
+                b_in.as_ptr() as *const f32,
+                z_in.as_ptr() as *const f32,
+                a_log.as_ptr() as *const f32,
+                dt_bias.as_ptr() as *const f32,
+                norm_w.as_ptr() as *const f32,
+                ssm_state.as_mut_ptr() as *mut f32,
+                out.as_mut_ptr() as *mut f32,
+                t as i32,
+                num_k_heads as i32,
+                num_v_heads as i32,
+                head_k_dim as i32,
+                head_v_dim as i32,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_recurrence_gated_norm_exact_dev(
+        qkv_act: &DeviceBuf,
+        a_in: &DeviceBuf,
+        b_in: &DeviceBuf,
+        z_in: &DeviceBuf,
+        a_log: &DeviceBuf,
+        dt_bias: &DeviceBuf,
+        norm_w: &DeviceBuf,
+        ssm_state: &mut DeviceBuf,
+        out: &mut DeviceBuf,
+        t: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        head_k_dim: usize,
+        head_v_dim: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_gdn_recurrence_gated_norm_exact_dev(
                 qkv_act.as_ptr() as *const f32,
                 a_in.as_ptr() as *const f32,
                 b_in.as_ptr() as *const f32,
@@ -3131,6 +3189,27 @@ mod cuda {
     ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_recurrence_gated_norm_exact_dev(
+        _qa: &DeviceBuf,
+        _a: &DeviceBuf,
+        _b: &DeviceBuf,
+        _z: &DeviceBuf,
+        _al: &DeviceBuf,
+        _dt: &DeviceBuf,
+        _nw: &DeviceBuf,
+        _st: &mut DeviceBuf,
+        _o: &mut DeviceBuf,
+        _t: usize,
+        _nk: usize,
+        _nv: usize,
+        _dk: usize,
+        _dv: usize,
+        _e: f32,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     pub fn hello_inplace(_buf: &mut [f32]) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
@@ -3693,7 +3772,7 @@ pub use cuda::{
     alloc_pinned_wc_bytes, argmax_top5_dev, argmax_top5_row_dev, copy_d2d_async, copy_d2h_async,
     copy_h2d_async, create_event, create_stream, download_bytes, download_f32, embed_repeat_hc_dev,
     event_record, gdn_conv1d_silu_dev, gdn_conv1d_silu_row_dev, gdn_conv1d_silu_step_dev,
-    gdn_decode_split_step_dev, gdn_recurrence_gated_norm_dev, gdn_recurrence_gated_norm_row_dev,
+    gdn_decode_split_step_dev, gdn_recurrence_gated_norm_dev, gdn_recurrence_gated_norm_exact_dev, gdn_recurrence_gated_norm_row_dev,
     gemm_f32_host, gemma_rmsnorm_dev, gemma_rmsnorm_host, graph_launch, hc_add_broadcast_dev,
     hc_combine_bf16_dev, hc_combine_fp8_row_dev, hc_mix_bf16_dev, hc_mix_bf16_offset_dev,
     hc_mix_fp8_row_dev, hc_mix_fp8_row_offset_dev, hello_inplace, linear_bf16_w_dev,

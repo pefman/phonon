@@ -1400,7 +1400,7 @@ extern "C" int phonon_qsa_gqa_dev(
     const bool use_warp_gqa = (group >= 1 && group <= 8);
     const bool use_flash_gqa = (group == 1 || group == 2 || group == 4 || group == 8);
 
-    if (T <= 8) {
+    if (T <= 4 || (T <= 8 && start_pos > 0)) {
         const size_t tok_stride = static_cast<size_t>(nh) * 256;
         for (int tok = 0; tok < T; ++tok) {
             const float* q_tok = q_in + static_cast<size_t>(tok) * tok_stride;

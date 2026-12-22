@@ -272,7 +272,7 @@ pub fn gdn_core_seq(
 
 use phonon_kernels::{
     CudaStream, DeviceBuf, PinnedBuf, alloc_bytes, alloc_pinned_bytes, copy_d2h_async,
-    copy_h2d_async, create_stream, gdn_conv1d_silu_dev, gdn_recurrence_gated_norm_dev,
+    copy_h2d_async, create_stream, gdn_conv1d_silu_dev, gdn_recurrence_gated_norm_dev, gdn_recurrence_gated_norm_exact_dev,
     memset_zero_async, stream_sync, upload_f32,
 };
 
@@ -575,6 +575,59 @@ impl GdnGpuWorkspace {
         .map_err(map_err)?;
 
         gdn_recurrence_gated_norm_dev(
+            &self.qkv_act_dev,
+            a_dev,
+            b_dev,
+            z_dev,
+            &w.a_log,
+            &w.dt_bias,
+            &w.norm_weight,
+            &mut state.ssm_state,
+            out_dev,
+            t,
+            cfg.num_k_heads,
+            cfg.num_v_heads,
+            cfg.head_k_dim,
+            cfg.head_v_dim,
+            cfg.rms_norm_eps,
+            stream,
+        )
+        .map_err(map_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+
+    pub fn forward_seq_exact_dev(
+        &mut self,
+        state: &mut GdnStateGpu,
+        w: &GdnWeightsGpu,
+        qkv_dev: &DeviceBuf,
+        a_dev: &DeviceBuf,
+        b_dev: &DeviceBuf,
+        z_dev: &DeviceBuf,
+        out_dev: &mut DeviceBuf,
+        t: usize,
+        stream: &CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let cfg = state.cfg;
+        assert!(
+            t <= self.max_chunk_tokens,
+            "GDN chunk {t} > max {}",
+            self.max_chunk_tokens
+        );
+        gdn_conv1d_silu_dev(
+            qkv_dev,
+            &mut state.conv_state,
+            &w.conv1d_weight,
+            &mut self.qkv_act_dev,
+            t,
+            cfg.qkv_dim(),
+            stream,
+        )
+        .map_err(map_err)?;
+
+        gdn_recurrence_gated_norm_exact_dev(
             &self.qkv_act_dev,
             a_dev,
             b_dev,
