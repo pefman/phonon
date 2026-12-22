@@ -1,0 +1,12 @@
+{
+  "schema": "phonon-known-packs/1",
+  "releases": {
+    "2.0.0": [
+      {
+        "name": "qwen4-35b-a3b-nvfp4-v2",
+        "format_version": 2,
+        "file_sha256": "9f6780266b5b418bf4feb8e601216a574b8bcfa93b18bf13563aaeb5b9cc5590"
+      }
+    ]
+  }
+}

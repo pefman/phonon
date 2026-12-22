@@ -370,6 +370,7 @@ def stream_chat_request(
         raise RuntimeError(f"HTTP {resp.status}: {body[:400]}")
 
     tok_times: list[float] = []
+    content_parts: list[str] = []
     prompt_tokens = 0
     completion_tokens = 0
     finish_reason = None
@@ -397,7 +398,10 @@ def stream_chat_request(
             delta = choices[0].get("delta") or {}
             if choices[0].get("finish_reason"):
                 finish_reason = choices[0]["finish_reason"]
-            if delta.get("content") or delta.get("reasoning_content"):
+            if delta.get("content"):
+                content_parts.append(delta["content"])
+                tok_times.append(now)
+            elif delta.get("reasoning_content"):
                 tok_times.append(now)
 
     t_end = time.perf_counter()
@@ -425,6 +429,8 @@ def stream_chat_request(
         "prefill_tok_s": prefill_tok_s,
         "decode_tok_s": decode_tok_s,
         "finish_reason": finish_reason,
+        "text": "".join(content_parts),
+        "chunks": content_parts,
     }
 
 
@@ -854,12 +860,12 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--bin", required=True, help="Path to phonon (or phonon-server) binary")
+    p.add_argument("--bin", default=str(REPO_ROOT / "target" / "release" / "phonon"), help="Path to phonon (or phonon-server) binary")
     p.add_argument("--server-bin", help="Explicit server binary path (optional; auto-detected from --bin)")
     p.add_argument("--model", required=True, help="Path to .phonon model pack")
     p.add_argument("--tokenizer", help="Tokenizer directory (optional if tokenizer.json is next to model)")
     p.add_argument("--suite", choices=("standard", "extended"), default="standard")
-    p.add_argument("--label", required=True, help="Output file stem (writes <out>/<label>.md and .json)")
+    p.add_argument("--label", default=None, help="Output file stem (writes <out>/<label>.md and .json)")
     p.add_argument("--out", default=str(REPO_ROOT / "docs/benchmarks"), help="Output directory")
     p.add_argument("--kv-cache", choices=("nvfp4", "bf16"), default="nvfp4")
     p.add_argument("--dflash", choices=("on", "off"), default=None, help="DFlash 2 speculative decoding (default: the server default, on)")
@@ -871,7 +877,32 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--extra-env", action="append", default=[], help="Extra KEY=VAL env var for the server")
     p.add_argument("--serve-arg", action="append", default=[], help="Extra argument passed to the server as-is (repeatable, e.g. --serve-arg=--flag --serve-arg=value)")
     p.add_argument("--dry-run", action="store_true", help="Validate CLI detection and print plan without running")
+    p.add_argument("--submit", action="store_true", help="Run the fixed community-1 profile + correctness checks and write a community submission JSON")
+    p.add_argument("--ram-channels", type=int, default=None, help="Override RAM channel count for --submit (sets channels_source=user)")
+    p.add_argument("--notes", default="", help="Optional free-text note for --submit (max 200 chars, shown in review)")
+    p.add_argument("--yes", action="store_true", help="Skip interactive confirmation when writing the --submit JSON")
+    p.add_argument("--release-tag", default=None, help="Verify Rust sources match this release tag (vX.Y.Z) for --submit")
+    p.add_argument("--capture-reference", action="store_true", help="With --submit, capture benchmarks/community/reference/v<version>.json and exit")
     args = p.parse_args(argv)
+    if args.submit:
+        disallowed = [
+            ('--dflash', args.dflash is not None),
+            ('--context', args.context not in (None, 0)),
+            ('--max-running', args.max_running != 1),
+            ('--kv-cache', args.kv_cache != 'nvfp4'),
+            ('--serve-arg', bool(args.serve_arg)),
+            ('--extra-env', bool(args.extra_env)),
+            ('--suite', args.suite != 'standard'),
+        ]
+        bad = [flag for flag, used in disallowed if used]
+        if bad:
+            print(f'error: --submit uses the pinned community-1 profile and does not allow: {", ".join(bad)}', file=sys.stderr)
+            return 2
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import community_submit
+        return community_submit.run_community_submit(sys.modules[__name__], args)
+    if not args.label:
+        p.error('the following arguments are required: --label')
 
     bin_path = Path(args.bin).resolve()
     srv_arg = Path(args.server_bin).resolve() if args.server_bin else None

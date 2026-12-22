@@ -1,0 +1,578 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/pefman/phonon/benchmarks/community/schema/v1.json",
+  "title": "Phonon Community Benchmark Submission v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "submission_id",
+    "date_utc",
+    "phonon",
+    "pack",
+    "gpu",
+    "cpu",
+    "ram",
+    "os",
+    "profile",
+    "flags",
+    "results",
+    "system",
+    "correctness",
+    "notes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "phonon-community-bench/1"
+    },
+    "submission_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}$"
+    },
+    "date_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "phonon": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "git_sha",
+        "build"
+      ],
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "git_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "build": {
+          "const": "release"
+        }
+      }
+    },
+    "pack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file_sha256",
+        "format_version",
+        "name"
+      ],
+      "properties": {
+        "file_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "format_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      }
+    },
+    "gpu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "vram_mib",
+        "driver",
+        "cuda_runtime",
+        "compute_cap",
+        "pcie_gen",
+        "pcie_width",
+        "power_limit_w"
+      ],
+      "properties": {
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "vram_mib": {
+          "type": "integer",
+          "minimum": 1024
+        },
+        "driver": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 40
+        },
+        "cuda_runtime": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 40
+        },
+        "compute_cap": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 20
+        },
+        "pcie_gen": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 8
+        },
+        "pcie_width": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 32
+        },
+        "power_limit_w": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 10,
+          "maximum": 2000
+        }
+      }
+    },
+    "cpu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "cores",
+        "threads"
+      ],
+      "properties": {
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 120
+        },
+        "cores": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "threads": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        }
+      }
+    },
+    "ram": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_gib",
+        "type",
+        "speed_mt_s",
+        "channels",
+        "channels_source"
+      ],
+      "properties": {
+        "total_gib": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 32
+        },
+        "speed_mt_s": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 400
+        },
+        "channels": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 16
+        },
+        "channels_source": {
+          "enum": [
+            "dmi",
+            "user",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "os": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "family",
+        "distro",
+        "kernel"
+      ],
+      "properties": {
+        "family": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "distro": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 80
+        },
+        "kernel": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 32
+        }
+      }
+    },
+    "profile": {
+      "const": "community-1"
+    },
+    "flags": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "context",
+        "kv_cache",
+        "dflash",
+        "dflash_block",
+        "max_running",
+        "vram_budget"
+      ],
+      "properties": {
+        "context": {
+          "type": "integer",
+          "minimum": 1024
+        },
+        "kv_cache": {
+          "enum": [
+            "nvfp4",
+            "bf16"
+          ]
+        },
+        "dflash": {
+          "enum": [
+            "on",
+            "off"
+          ]
+        },
+        "dflash_block": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8
+        },
+        "max_running": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "vram_budget": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        }
+      }
+    },
+    "results": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pp512",
+        "tg128",
+        "pp2048",
+        "pp8192",
+        "tg128@d8192",
+        "chat-1k/256",
+        "batch-c1",
+        "batch-c2",
+        "batch-c4"
+      ],
+      "properties": {
+        "pp512": {
+          "$ref": "#/$defs/workloadResult"
+        },
+        "tg128": {
+          "$ref": "#/$defs/workloadResult"
+        },
+        "pp2048": {
+          "$ref": "#/$defs/workloadResult"
+        },
+        "pp8192": {
+          "$ref": "#/$defs/workloadResult"
+        },
+        "tg128@d8192": {
+          "$ref": "#/$defs/workloadResult"
+        },
+        "chat-1k/256": {
+          "$ref": "#/$defs/workloadResult"
+        },
+        "batch-c1": {
+          "$ref": "#/$defs/workloadResult"
+        },
+        "batch-c2": {
+          "$ref": "#/$defs/workloadResult"
+        },
+        "batch-c4": {
+          "$ref": "#/$defs/workloadResult"
+        }
+      }
+    },
+    "system": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "load_to_first_token_s",
+        "peak_vram_mib",
+        "vram_experts",
+        "total_experts",
+        "peak_host_ram_gib"
+      ],
+      "properties": {
+        "load_to_first_token_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "peak_vram_mib": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "vram_experts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "total_experts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "peak_host_ram_gib": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "correctness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "q2_tasks",
+        "dflash_identity",
+        "reference_prefix",
+        "overall"
+      ],
+      "properties": {
+        "q2_tasks": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "correct",
+            "total",
+            "pass"
+          ],
+          "properties": {
+            "correct": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pass": {
+              "type": "boolean"
+            }
+          }
+        },
+        "dflash_identity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "prompts",
+            "identical",
+            "pass"
+          ],
+          "properties": {
+            "prompts": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "identical": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "pass": {
+              "type": "boolean"
+            }
+          }
+        },
+        "reference_prefix": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "prompts",
+            "matched",
+            "min_prefix_tokens",
+            "pass"
+          ],
+          "properties": {
+            "prompts": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "matched": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "min_prefix_tokens": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pass": {
+              "type": "boolean"
+            }
+          }
+        },
+        "overall": {
+          "enum": [
+            "pass",
+            "fail"
+          ]
+        }
+      }
+    },
+    "notes": {
+      "type": "string",
+      "maxLength": 200
+    }
+  },
+  "$defs": {
+    "workloadResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runs",
+        "warmups",
+        "unit",
+        "median",
+        "mean",
+        "stddev",
+        "cv_pct",
+        "min",
+        "max",
+        "samples",
+        "ttft_ms_p50",
+        "itl_ms_p50",
+        "itl_ms_p99"
+      ],
+      "properties": {
+        "runs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "warmups": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unit": {
+          "const": "tok/s"
+        },
+        "median": {
+          "type": "number",
+          "minimum": 0
+        },
+        "mean": {
+          "type": "number",
+          "minimum": 0
+        },
+        "stddev": {
+          "type": "number",
+          "minimum": 0
+        },
+        "cv_pct": {
+          "type": "number",
+          "minimum": 0
+        },
+        "min": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max": {
+          "type": "number",
+          "minimum": 0
+        },
+        "samples": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "ttft_ms_p50": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "itl_ms_p50": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "itl_ms_p99": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

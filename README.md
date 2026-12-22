@@ -79,6 +79,8 @@ The source checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/n
 ### Contributing
 
 - [docs/TESTING.md](docs/TESTING.md): the test suite and output checks
+- [CONTRIBUTING.md](CONTRIBUTING.md): submitting community benchmarks and code contributions
+- [benchmarks/community/README.md](benchmarks/community/README.md): community benchmark table across GPUs
 - [docs/BENCHMARKING.md](docs/BENCHMARKING.md): running and logging the benchmark suite
 - [CHANGELOG.md](CHANGELOG.md): version history
 
