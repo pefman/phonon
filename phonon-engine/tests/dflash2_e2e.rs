@@ -11,6 +11,14 @@ use phonon_engine::loader::KvMode;
 use phonon_engine::tiering::TierOpts;
 
 fn v2_pack_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("PHONON_PACK")
+        && !p.is_empty()
+    {
+        let pb = std::path::PathBuf::from(p);
+        if pb.exists() {
+            return Some(pb);
+        }
+    }
     for p in [
         "models/packs/qwen4-35b-a3b-nvfp4-v2.phonon",
         "../models/packs/qwen4-35b-a3b-nvfp4-v2.phonon",
@@ -24,6 +32,19 @@ fn v2_pack_path() -> Option<std::path::PathBuf> {
 }
 
 fn tok_dir_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("PHONON_TOKENIZER")
+        && !p.is_empty()
+    {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_dir() {
+            return Some(pb);
+        }
+        if pb.is_file()
+            && let Some(parent) = pb.parent()
+        {
+            return Some(parent.to_path_buf());
+        }
+    }
     for p in [
         "models/source/nvfp4-official",
         "../models/source/nvfp4-official",
