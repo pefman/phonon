@@ -19,9 +19,10 @@ use phonon_kernels::dflash2::{
 };
 use phonon_kernels::{
     CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, MappedPinnedBuf, alloc_bytes,
-    alloc_pinned_mapped_bytes, copy_d2d_async, copy_d2h_async, copy_h2d_async, graph_launch,
-    linear_bf16_w_dev_async, memset_zero_async, stream_begin_capture,
-    stream_end_capture_instantiate, stream_sync, stream_sync_poll, upload_bytes,
+    alloc_pinned_mapped_bytes, copy_d2d_async, copy_d2h_async, copy_h2d_async, create_event,
+    create_stream, event_record, graph_launch, linear_bf16_w_dev_async, memset_zero_async,
+    stream_begin_capture, stream_end_capture_instantiate, stream_sync, stream_sync_poll,
+    stream_wait_event, upload_bytes,
 };
 
 use crate::dense::DenseMat;
@@ -330,6 +331,12 @@ pub struct DFlash2Runtime {
     /// Mapped pinned [start_pos, min_valid_pos, anchor_id, 0] (i32) for CUDA-graphed draft_block.
     pub draft_params_pinned: MappedPinnedBuf,
     pub draft_done_ev: CudaEvent,
+    /// Separate CUDA stream + events to overlap drafter tap KV commit with the tail of target verify.
+    pub early_stream: CudaStream,
+    pub taps_ready_ev: CudaEvent,
+    pub early_done_ev: CudaEvent,
+    pub early_tap_in_flight: bool,
+    pub early_tap_end_pos: usize,
     pub draft_graphs: HashMap<(usize, usize), CudaGraphExec>,
     pub use_cuda_graphs: bool,
     /// Saved (qkv, a, b) for tokens 0..T during out-of-place verify for in-place commit (~7.8 MiB).
@@ -401,7 +408,10 @@ impl DFlash2Runtime {
         let selected_scores_pinned =
             alloc_pinned_mapped_bytes(max_m * top_k * 4).map_err(map_err)?;
         let draft_params_pinned = alloc_pinned_mapped_bytes(16).map_err(map_err)?;
-        let draft_done_ev = phonon_kernels::create_event().map_err(map_err)?;
+        let draft_done_ev = create_event().map_err(map_err)?;
+        let early_stream = create_stream().map_err(map_err)?;
+        let taps_ready_ev = create_event().map_err(map_err)?;
+        let early_done_ev = create_event().map_err(map_err)?;
         let use_cuda_graphs = std::env::var("PHONON_CUDA_GRAPHS").ok().as_deref() != Some("0");
         let final_out_dev = alloc_bytes(max_b * h * 4).map_err(map_err)?;
         let mask_hidden_dev = alloc_bytes(max_m * h * 4).map_err(map_err)?;
@@ -490,6 +500,11 @@ impl DFlash2Runtime {
             draft_ms_samples: 0,
             draft_params_pinned,
             draft_done_ev,
+            early_stream,
+            taps_ready_ev,
+            early_done_ev,
+            early_tap_in_flight: false,
+            early_tap_end_pos: 0,
             draft_graphs: HashMap::new(),
             use_cuda_graphs,
             gdn_replay_qkv,
@@ -500,6 +515,48 @@ impl DFlash2Runtime {
         })
     }
 
+    /// Ensure any overlapped early tap KV commit on early_stream is ordered before work on stream.
+    pub fn wait_early_tap(&mut self, stream: &CudaStream) -> EngineResult<()> {
+        if self.early_tap_in_flight {
+            stream_wait_event(stream, &self.early_done_ev)
+                .map_err(|e| EngineError::Cuda(e.to_string()))?;
+            self.early_tap_in_flight = false;
+        }
+        Ok(())
+    }
+
+    /// Launch drafter tap KV commit on early_stream immediately after the last tapped target layer,
+    /// overlapping with the remaining target layers, final lm_head, and host verification.
+    pub fn launch_early_tap_commit(
+        &mut self,
+        t: usize,
+        end_pos: usize,
+        compute_stream: &CudaStream,
+    ) -> EngineResult<()> {
+        if t == 0 || t > DFLASH2_CTX_CHUNK {
+            return Ok(());
+        }
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        event_record(&self.taps_ready_ev, compute_stream).map_err(map_err)?;
+        stream_wait_event(&self.early_stream, &self.taps_ready_ev).map_err(map_err)?;
+        dflash2_ingest_ctx_dev(
+            &self.weights.params,
+            &self.taps_dev,
+            t,
+            end_pos,
+            &self.weights.proj,
+            &self.weights.bf16_small,
+            &mut self.kv_ring,
+            &mut self.ws,
+            &self.early_stream,
+        )
+        .map_err(map_err)?;
+        event_record(&self.early_done_ev, &self.early_stream).map_err(map_err)?;
+        self.early_tap_in_flight = true;
+        self.early_tap_end_pos = end_pos;
+        Ok(())
+    }
+
     /// Ingest t target tap rows currently sitting in self.taps_dev[0..t] into kv_ring
     /// at absolute positions [end_pos - t .. end_pos).
     pub fn ingest_taps_from_buf(
@@ -508,6 +565,7 @@ impl DFlash2Runtime {
         end_pos: usize,
         stream: &CudaStream,
     ) -> EngineResult<()> {
+        self.wait_early_tap(stream)?;
         if t == 0 {
             return Ok(());
         }
@@ -560,6 +618,7 @@ impl DFlash2Runtime {
         vocab_size: usize,
         stream: &CudaStream,
     ) -> EngineResult<DraftBlockOut> {
+        self.wait_early_tap(stream)?;
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         debug_assert!((2..=DFLASH2_MAX_BLOCK).contains(&q_len));
         debug_assert!(ctx_len <= DFLASH2_CTX_CHUNK);

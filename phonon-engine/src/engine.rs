@@ -1350,6 +1350,10 @@ impl Engine {
             }
         };
 
+        if let Some(df) = self.dflash.as_mut() {
+            df.wait_early_tap(&chain.stream)?;
+        }
+
         // Fast path: device-side MoE routing + 0 per-layer host syncs + full-model CUDA graph (T = 1..=8).
         let use_dev_moe = t <= 8
             && !hooks.is_enabled()
@@ -2722,6 +2726,16 @@ impl Engine {
                     } else {
                         slot.verify_pre_router.get_mut(&t).unwrap()[li] = Some(exec);
                     }
+                }
+            }
+            if is_dflash_verify
+                && let Some(df) = self.dflash.as_mut()
+                && df.weights.tap_slot_for_layer(li)
+                    == Some(df.weights.params.num_tap_layers.saturating_sub(1))
+            {
+                let n_cap = t.min(df.max_taps_tokens);
+                if n_cap == t {
+                    df.launch_early_tap_commit(n_cap, slot.pos_cursor + t, &chain.stream)?;
                 }
             }
             // Fast event-query poll for small decode/verify chunks; blocking sync for prefill (t > 4)
@@ -5056,7 +5070,18 @@ impl Engine {
             stats.rollback_ms += tr.elapsed().as_secs_f64() * 1000.0;
 
             let n_kept = accepted + 1;
-            state.pending_ctx_len = n_kept;
+            if let Some(df) = self.dflash.as_ref()
+                && df.early_tap_in_flight
+                && df.early_tap_end_pos == verify_start_pos + verify_t
+            {
+                state.pending_ctx_len = 0;
+                state.kv_valid_start = state.kv_valid_start.max(
+                    df.early_tap_end_pos
+                        .saturating_sub(df.weights.params.sliding_window),
+                );
+            } else {
+                state.pending_ctx_len = n_kept;
+            }
         }
 
         // Dynamic draft block length (block_cfg -> 6 -> 8): widen on consecutive full-acceptance
