@@ -698,6 +698,32 @@ mod cuda {
             out_cols: i32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_nvfp4_fused_gate_up_silu_quant_prefill_64x64_dev(
+            act_codes_dev: *const u8,
+            act_scales_dev: *const u8,
+            groups_dev: *const c_void,
+            tiles_dev: *const c_void,
+            num_tiles: i32,
+            pair_down_scale_dev: *const f32,
+            mid_codes_dev: *mut u8,
+            mid_scales_dev: *mut u8,
+            inter: i32,
+            k16_in: i32,
+            out_cols_in: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_nvfp4_grouped_gemm_prefill_128x64_dev(
+            act_codes_dev: *const u8,
+            act_scales_dev: *const u8,
+            groups_dev: *const c_void,
+            tiles_dev: *const c_void,
+            num_tiles: i32,
+            out_dev: *mut f32,
+            n: i32,
+            k16: i32,
+            out_cols: i32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_nvfp4_fused_gate_up_silu_quant_prefill_dev(
             act_codes_dev: *const u8,
             act_scales_dev: *const u8,
@@ -2862,6 +2888,74 @@ mod cuda {
     /// The caller must pass device buffers and metadata pointers that match the
     /// kernel's shapes and stay valid until the work on 'stream' completes.
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvfp4_fused_gate_up_silu_quant_prefill_64x64_meta_ptr(
+        act_codes_dev: &DeviceBuf,
+        act_scales_dev: &DeviceBuf,
+        groups_ptr: *const c_void,
+        tiles_ptr: *const c_void,
+        num_tiles: usize,
+        pair_down_scale_ptr: *const f32,
+        mid_codes_dev: &mut DeviceBuf,
+        mid_scales_dev: &mut DeviceBuf,
+        inter: usize,
+        k16_in: usize,
+        out_cols_in: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_nvfp4_fused_gate_up_silu_quant_prefill_64x64_dev(
+                act_codes_dev.as_ptr() as *const u8,
+                act_scales_dev.as_ptr() as *const u8,
+                groups_ptr,
+                tiles_ptr,
+                num_tiles as i32,
+                pair_down_scale_ptr,
+                mid_codes_dev.as_mut_ptr() as *mut u8,
+                mid_scales_dev.as_mut_ptr() as *mut u8,
+                inter as i32,
+                k16_in as i32,
+                out_cols_in as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// # Safety
+    /// The caller must pass device buffers and metadata pointers that match the
+    /// kernel's shapes and stay valid until the work on 'stream' completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvfp4_grouped_gemm_prefill_128x64_meta_ptr(
+        act_codes_dev: &DeviceBuf,
+        act_scales_dev: &DeviceBuf,
+        groups_ptr: *const c_void,
+        tiles_ptr: *const c_void,
+        num_tiles: usize,
+        out_dev: &mut DeviceBuf,
+        n: usize,
+        k16: usize,
+        out_cols: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_nvfp4_grouped_gemm_prefill_128x64_dev(
+                act_codes_dev.as_ptr() as *const u8,
+                act_scales_dev.as_ptr() as *const u8,
+                groups_ptr,
+                tiles_ptr,
+                num_tiles as i32,
+                out_dev.as_mut_ptr() as *mut f32,
+                n as i32,
+                k16 as i32,
+                out_cols as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// # Safety
+    /// The caller must pass device buffers and metadata pointers that match the
+    /// kernel's shapes and stay valid until the work on 'stream' completes.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr(
         act_codes_dev: &DeviceBuf,
         act_scales_dev: &DeviceBuf,
@@ -4435,6 +4529,38 @@ mod cuda {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvfp4_fused_gate_up_silu_quant_prefill_64x64_meta_ptr(
+        _ac: &DeviceBuf,
+        _as: &DeviceBuf,
+        _g: *const c_void,
+        _t: *const c_void,
+        _nt: usize,
+        _ds: *const f32,
+        _mc: &mut DeviceBuf,
+        _ms: &mut DeviceBuf,
+        _i: usize,
+        _k: usize,
+        _oc: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvfp4_grouped_gemm_prefill_128x64_meta_ptr(
+        _ac: &DeviceBuf,
+        _as: &DeviceBuf,
+        _g: *const c_void,
+        _t: *const c_void,
+        _nt: usize,
+        _o: &mut DeviceBuf,
+        _n: usize,
+        _k: usize,
+        _oc: usize,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr(
         _ac: &DeviceBuf,
         _as: &DeviceBuf,
@@ -4729,10 +4855,11 @@ pub use cuda::{
     moe_weighted_reduce_dev, moe_weighted_reduce_indirect_dev, moe_weighted_reduce_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_decode_indirect_dev,
     nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
+    nvfp4_fused_gate_up_silu_quant_prefill_64x64_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_indirect_dev,
     nvfp4_grouped_gemm_decode_direct_meta_ptr, nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr,
-    nvfp4_grouped_gemm_prefill_bm32_meta_ptr, nvfp4_mma_tile_test_host,
-    nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,
+    nvfp4_grouped_gemm_prefill_128x64_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr,
+    nvfp4_mma_tile_test_host, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,
     nvfp4_quant_grouped_act_pair_indirect_dev, nvfp4_silu_mul_quant_dev,
     nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr, pinned_host_device_ptr,
     ple_dilated_conv_dev, ple_dilated_conv_row_dev, ple_dilated_conv_step_dev, ple_gate_dev,

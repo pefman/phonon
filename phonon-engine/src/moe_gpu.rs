@@ -15,8 +15,10 @@ use phonon_kernels::{
     alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
     event_record, moe_weighted_reduce_dev, moe_weighted_reduce_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
+    nvfp4_fused_gate_up_silu_quant_prefill_64x64_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_meta_ptr,
-    nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr,
+    nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr,
+    nvfp4_grouped_gemm_prefill_128x64_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr,
     nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr, nvfp4_silu_mul_quant_dev,
     nvfp4_silu_mul_quant_range_meta_ptr, stream_sync, stream_wait_event,
 };
@@ -1442,6 +1444,87 @@ impl MoeWorkspace {
                     groups_down_ptr,
                     tiles_down_ptr,
                     self.scratch_tiles_down.len(),
+                    &mut self.down_out_dev,
+                    self.hidden,
+                    k16_mid,
+                    out_cols_mid,
+                    stream,
+                )
+                .map_err(map_err)?;
+            }
+            return Ok(());
+        }
+
+        if max_m_e > 32
+            && all_gate_up_same
+            && k16_in.is_multiple_of(8)
+            && k16_mid.is_multiple_of(8)
+            && out_cols_in.is_multiple_of(8)
+            && out_cols_mid.is_multiple_of(8)
+            && self.inter.is_multiple_of(64)
+            && self.hidden.is_multiple_of(128)
+        {
+            // Prefill large-tile path (sm_120a): 64x64 fused gate+up+SiLU+NVFP4-quant (8 warps,
+            // BK=128, 3-stage cp.async) + 128x64 down GEMM (8 warps, BK=128, 3-stage cp.async).
+            let gu_descs: Vec<Nvfp4GateUpDesc> = gate_descs
+                .iter()
+                .zip(up_descs.iter())
+                .map(|(g, u)| Nvfp4GateUpDesc {
+                    gate_codes: g.w_codes,
+                    gate_scales: g.w_scales,
+                    up_codes: u.w_codes,
+                    up_scales: u.w_scales,
+                    x_offset: g.x_offset,
+                    m_e: g.m_e,
+                    alpha_gate: g.alpha,
+                    alpha_up: u.alpha,
+                })
+                .collect();
+            let tiles_gu = build_tile_work_stride(buckets, self.inter, 64, 64);
+            let tiles_down = build_tile_work_stride(buckets, self.hidden, 128, 64);
+
+            let groups_gu_ptr = Self::stage_mapped_meta(
+                &mut self.pinned_meta,
+                meta_off,
+                as_bytes_gu_desc(&gu_descs),
+            )?;
+            let groups_down_ptr = Self::stage_mapped_meta(
+                &mut self.pinned_meta,
+                meta_off,
+                as_bytes_desc(down_descs),
+            )?;
+            let tiles_gu_ptr =
+                Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_gu))?;
+            let tiles_down_ptr = Self::stage_mapped_meta(
+                &mut self.pinned_meta,
+                meta_off,
+                as_bytes_tile(&tiles_down),
+            )?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+            unsafe {
+                nvfp4_fused_gate_up_silu_quant_prefill_64x64_meta_ptr(
+                    &self.act_gate_codes_dev,
+                    &self.act_gate_scales_dev,
+                    groups_gu_ptr,
+                    tiles_gu_ptr,
+                    tiles_gu.len(),
+                    down_scale_ptr,
+                    &mut self.mid_codes_dev,
+                    &mut self.mid_scales_dev,
+                    self.inter,
+                    k16_in,
+                    out_cols_in,
+                    stream,
+                )
+                .map_err(map_err)?;
+
+                nvfp4_grouped_gemm_prefill_128x64_meta_ptr(
+                    &self.mid_codes_dev,
+                    &self.mid_scales_dev,
+                    groups_down_ptr,
+                    tiles_down_ptr,
+                    tiles_down.len(),
                     &mut self.down_out_dev,
                     self.hidden,
                     k16_mid,
