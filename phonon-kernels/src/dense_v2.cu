@@ -1392,6 +1392,140 @@ __global__ void __launch_bounds__(128) hc_mix_up_mean_4_fp8_multi_kernel(
             mixed[static_cast<size_t>(j) * hidden + h] = sum * 0.25f;
         }
     }
+    pdl_trigger();
+}
+
+__device__ __forceinline__ uint4 ld_global_cs_u4_v2(const void* ptr) {
+    uint4 r;
+    asm volatile(
+        "ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+        : "l"(ptr));
+    return r;
+}
+
+// 2-row-per-warp (8 rows/CTA) 128-bit uint4 streaming FP8 mix_up + mean kernel for
+// hc_count=4, lowrank <= 256, (lowrank & 15) == 0, T in {1..4}.
+// 16 lanes per row x 16 FP8/lane = 256 -> full 128B coalesced weight transactions + PDL.
+template <int TN>
+__global__ void __launch_bounds__(128) hc_mix_up_mean_4_fp8_u4_2row_kernel(
+    const float* __restrict__ gate_down,
+    const uint8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    const float* __restrict__ normed,
+    float* __restrict__ mixed,
+    int hidden, int lowrank
+) {
+    const int tid = threadIdx.x;
+    const int half_warp = tid >> 4; // 0..7 (8 rows per CTA)
+    const int hlane = tid & 15;     // 0..15
+    const int h = blockIdx.x * 8 + half_warp;
+    const int k16 = lowrank >> 4;
+
+    uint4 w_pre0 = make_uint4(0, 0, 0, 0), w_pre1 = make_uint4(0, 0, 0, 0);
+    uint4 w_pre2 = make_uint4(0, 0, 0, 0), w_pre3 = make_uint4(0, 0, 0, 0);
+    const uint4* b16_0 = nullptr;
+    const uint4* b16_1 = nullptr;
+    const uint4* b16_2 = nullptr;
+    const uint4* b16_3 = nullptr;
+    if (h < hidden) {
+        b16_0 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(0 * hidden + h) * lowrank);
+        b16_1 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(1 * hidden + h) * lowrank);
+        b16_2 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(2 * hidden + h) * lowrank);
+        b16_3 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(3 * hidden + h) * lowrank);
+        if (hlane < k16) {
+            w_pre0 = ld_global_cs_u4_v2(&b16_0[hlane]);
+            w_pre1 = ld_global_cs_u4_v2(&b16_1[hlane]);
+            w_pre2 = ld_global_cs_u4_v2(&b16_2[hlane]);
+            w_pre3 = ld_global_cs_u4_v2(&b16_3[hlane]);
+        }
+    }
+
+    pdl_wait();
+
+    __shared__ float s_gd[TN][256];
+    const int total_gd = TN * lowrank;
+    for (int idx = tid; idx < total_gd; idx += 128) {
+        int j = idx / lowrank;
+        int c = idx % lowrank;
+        s_gd[j][c] = gate_down[idx];
+    }
+    __syncthreads();
+
+    if (h < hidden) {
+        float acc0[TN], acc1[TN], acc2[TN], acc3[TN];
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            acc0[j] = 0.0f; acc1[j] = 0.0f; acc2[j] = 0.0f; acc3[j] = 0.0f;
+        }
+
+        if (hlane < k16) {
+            float4 w0a = unpack_e4m3x4_f32(w_pre0.x), w0b = unpack_e4m3x4_f32(w_pre0.y);
+            float4 w0c = unpack_e4m3x4_f32(w_pre0.z), w0d = unpack_e4m3x4_f32(w_pre0.w);
+            float4 w1a = unpack_e4m3x4_f32(w_pre1.x), w1b = unpack_e4m3x4_f32(w_pre1.y);
+            float4 w1c = unpack_e4m3x4_f32(w_pre1.z), w1d = unpack_e4m3x4_f32(w_pre1.w);
+            float4 w2a = unpack_e4m3x4_f32(w_pre2.x), w2b = unpack_e4m3x4_f32(w_pre2.y);
+            float4 w2c = unpack_e4m3x4_f32(w_pre2.z), w2d = unpack_e4m3x4_f32(w_pre2.w);
+            float4 w3a = unpack_e4m3x4_f32(w_pre3.x), w3b = unpack_e4m3x4_f32(w_pre3.y);
+            float4 w3c = unpack_e4m3x4_f32(w_pre3.z), w3d = unpack_e4m3x4_f32(w_pre3.w);
+
+            #pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                const float4* g4 = reinterpret_cast<const float4*>(s_gd[j]);
+                float4 ga = g4[4 * hlane + 0];
+                float4 gb = g4[4 * hlane + 1];
+                float4 gc = g4[4 * hlane + 2];
+                float4 gd = g4[4 * hlane + 3];
+
+                #define FMA16(ACC, WA, WB, WC, WD) do { \
+                    (ACC) = fmaf(ga.x, (WA).x, (ACC)); (ACC) = fmaf(ga.y, (WA).y, (ACC)); \
+                    (ACC) = fmaf(ga.z, (WA).z, (ACC)); (ACC) = fmaf(ga.w, (WA).w, (ACC)); \
+                    (ACC) = fmaf(gb.x, (WB).x, (ACC)); (ACC) = fmaf(gb.y, (WB).y, (ACC)); \
+                    (ACC) = fmaf(gb.z, (WB).z, (ACC)); (ACC) = fmaf(gb.w, (WB).w, (ACC)); \
+                    (ACC) = fmaf(gc.x, (WC).x, (ACC)); (ACC) = fmaf(gc.y, (WC).y, (ACC)); \
+                    (ACC) = fmaf(gc.z, (WC).z, (ACC)); (ACC) = fmaf(gc.w, (WC).w, (ACC)); \
+                    (ACC) = fmaf(gd.x, (WD).x, (ACC)); (ACC) = fmaf(gd.y, (WD).y, (ACC)); \
+                    (ACC) = fmaf(gd.z, (WD).z, (ACC)); (ACC) = fmaf(gd.w, (WD).w, (ACC)); \
+                } while (0)
+                FMA16(acc0[j], w0a, w0b, w0c, w0d);
+                FMA16(acc1[j], w1a, w1b, w1c, w1d);
+                FMA16(acc2[j], w2a, w2b, w2c, w2d);
+                FMA16(acc3[j], w3a, w3b, w3c, w3d);
+                #undef FMA16
+            }
+        }
+
+        const float sc0 = scales[0 * hidden + h];
+        const float sc1 = scales[1 * hidden + h];
+        const float sc2 = scales[2 * hidden + h];
+        const float sc3 = scales[3 * hidden + h];
+        const unsigned half_mask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
+
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            float a0 = acc0[j], a1 = acc1[j], a2 = acc2[j], a3 = acc3[j];
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                a0 += __shfl_down_sync(half_mask, a0, off);
+                a1 += __shfl_down_sync(half_mask, a1, off);
+                a2 += __shfl_down_sync(half_mask, a2, off);
+                a3 += __shfl_down_sync(half_mask, a3, off);
+            }
+            if (hlane == 0) {
+                float g0 = 1.0f / (1.0f + expf(-(a0 * sc0)));
+                float g1 = 1.0f / (1.0f + expf(-(a1 * sc1)));
+                float g2 = 1.0f / (1.0f + expf(-(a2 * sc2)));
+                float g3 = 1.0f / (1.0f + expf(-(a3 * sc3)));
+                const size_t nbase = static_cast<size_t>(j) * 4 * hidden;
+                float sum = g0 * normed[nbase + 0 * hidden + h]
+                          + g1 * normed[nbase + 1 * hidden + h]
+                          + g2 * normed[nbase + 2 * hidden + h]
+                          + g3 * normed[nbase + 3 * hidden + h];
+                mixed[static_cast<size_t>(j) * hidden + h] = sum * 0.25f;
+            }
+        }
+    }
+    pdl_trigger();
 }
 
 // ---- HC Combine (FP8_E4M3_ROW) --------------------------------------------
@@ -1976,7 +2110,11 @@ extern "C" int phonon_hc_mix_fp8_row_dev(
                 case 1:
                     launch_pdl(hc_mix_down_fp8_multi_kernel<1>, g_down, dim3(128), 0, st,
                                n_ptr, md_codes, md_scales, gd_ptr, lowrank, hdim, inv_hc);
-                    if (lowrank <= 256) {
+                    if (lowrank <= 256 && (lowrank & 15) == 0) {
+                        dim3 g_up8((hidden + 7) / 8);
+                        launch_pdl(hc_mix_up_mean_4_fp8_u4_2row_kernel<1>, g_up8, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    } else if (lowrank <= 256) {
                         launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<1, 256>, g_up, dim3(128), 0, st,
                                    gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
                     } else {
@@ -1987,7 +2125,11 @@ extern "C" int phonon_hc_mix_fp8_row_dev(
                 case 2:
                     launch_pdl(hc_mix_down_fp8_multi_kernel<2>, g_down, dim3(128), 0, st,
                                n_ptr, md_codes, md_scales, gd_ptr, lowrank, hdim, inv_hc);
-                    if (lowrank <= 256) {
+                    if (lowrank <= 256 && (lowrank & 15) == 0) {
+                        dim3 g_up8((hidden + 7) / 8);
+                        launch_pdl(hc_mix_up_mean_4_fp8_u4_2row_kernel<2>, g_up8, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    } else if (lowrank <= 256) {
                         launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<2, 256>, g_up, dim3(128), 0, st,
                                    gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
                     } else {
@@ -1998,7 +2140,11 @@ extern "C" int phonon_hc_mix_fp8_row_dev(
                 case 3:
                     launch_pdl(hc_mix_down_fp8_multi_kernel<3>, g_down, dim3(128), 0, st,
                                n_ptr, md_codes, md_scales, gd_ptr, lowrank, hdim, inv_hc);
-                    if (lowrank <= 256) {
+                    if (lowrank <= 256 && (lowrank & 15) == 0) {
+                        dim3 g_up8((hidden + 7) / 8);
+                        launch_pdl(hc_mix_up_mean_4_fp8_u4_2row_kernel<3>, g_up8, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    } else if (lowrank <= 256) {
                         launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<3, 256>, g_up, dim3(128), 0, st,
                                    gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
                     } else {
@@ -2009,7 +2155,11 @@ extern "C" int phonon_hc_mix_fp8_row_dev(
                 default:
                     launch_pdl(hc_mix_down_fp8_multi_kernel<4>, g_down, dim3(128), 0, st,
                                n_ptr, md_codes, md_scales, gd_ptr, lowrank, hdim, inv_hc);
-                    if (lowrank <= 256) {
+                    if (lowrank <= 256 && (lowrank & 15) == 0) {
+                        dim3 g_up8((hidden + 7) / 8);
+                        launch_pdl(hc_mix_up_mean_4_fp8_u4_2row_kernel<4>, g_up8, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    } else if (lowrank <= 256) {
                         launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<4, 256>, g_up, dim3(128), 0, st,
                                    gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
                     } else {
