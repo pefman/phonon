@@ -3118,8 +3118,7 @@ impl Engine {
             && graph_t1
             && let Some(ref final_fast_graph) = chain.decode_final_fast
         {
-            phonon_kernels::graph_launch(final_fast_graph, &chain.stream)
-                .map_err(map_err)?;
+            phonon_kernels::graph_launch(final_fast_graph, &chain.stream).map_err(map_err)?;
             phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
                 .map_err(map_err)?;
             let ids =

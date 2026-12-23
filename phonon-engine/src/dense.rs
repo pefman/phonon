@@ -1229,7 +1229,7 @@ pub fn linear_fused4_dev_async(
             },
         ) = (p0.0, p1.0, p2.0, p3.0)
     {
-            let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         return phonon_kernels::linear_int8_row_fused4_dev_async(
             a_dev,
             (b0, *s0, p0.1, p0.2),
@@ -1278,7 +1278,7 @@ pub fn linear_fused3_dev_async(
             },
         ) = (p0.0, p1.0, p2.0)
     {
-            let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         return phonon_kernels::linear_int8_row_fused4_dev_async(
             a_dev,
             (b0, *s0, p0.1, p0.2),
