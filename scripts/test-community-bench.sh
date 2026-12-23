@@ -117,5 +117,71 @@ with tempfile.TemporaryDirectory() as td:
     assert 'NVIDIA GeForce RTX 5080 (`rtx-5080-16gb`)' in md
     assert '| 1 | 120.0 |' in md
 
+    # 8. Configuration-aware reference check validation
+    # 8a. Offloaded submission CANNOT skip reference_prefix because v2.0.0 has an 'offloaded' reference
+    bad_skip = copy.deepcopy(valid)
+    bad_skip['correctness']['reference_prefix'] = {
+        'prompts': 6, 'matched': 0, 'min_prefix_tokens': 32,
+        'config': 'offloaded', 'reference_config': None,
+        'status': 'no_reference_for_config', 'pass': None,
+    }
+    p_skip = sub_dir / '2026-12-22-v2.0.0-22222222.json'
+    p_skip.write_text(json.dumps(bad_skip), encoding='utf-8')
+    res_skip = cv.validate_submission_file(p_skip, schema, known, check_git_tag=True)
+    assert any('cannot be skipped' in e for e in res_skip['errors']), res_skip['errors']
+
+    # 8b. All-VRAM submission (10240/10240) with no 'all-vram' reference in v2.0.0 passes when Q2 & DFlash pass
+    sub_5090_dir = td_p / 'rtx-5090-32gb'
+    sub_5090_dir.mkdir()
+    all_vram = copy.deepcopy(valid)
+    all_vram['gpu']['model'] = 'NVIDIA GeForce RTX 5090'
+    all_vram['gpu']['vram_mib'] = 32607
+    all_vram['system']['peak_vram_mib'] = 24318
+    all_vram['system']['vram_experts'] = 10240
+    all_vram['system']['total_experts'] = 10240
+    all_vram['correctness']['reference_prefix'] = {
+        'prompts': 6, 'matched': 2, 'min_prefix_tokens': 32,
+        'config': 'all-vram', 'reference_config': 'offloaded',
+        'status': 'config_mismatch', 'pass': None,
+    }
+    all_vram['correctness']['overall'] = 'pass'
+    p_5090 = sub_5090_dir / '2026-12-22-v2.0.0-528553fe.json'
+    p_5090.write_text(json.dumps(all_vram), encoding='utf-8')
+    res_5090 = cv.validate_submission_file(p_5090, schema, known, check_git_tag=True)
+    assert not res_5090['errors'], res_5090['errors']
+    assert res_5090['correctness_pass'] is True
+
+    # 8c. All-VRAM submission STILL fails overall if Q2 fails (cannot weaken into always-pass)
+    bad_q2 = copy.deepcopy(all_vram)
+    bad_q2['correctness']['q2_tasks'] = {'correct': 20, 'total': 30, 'pass': False}
+    bad_q2['correctness']['overall'] = 'pass'
+    p_5090.write_text(json.dumps(bad_q2), encoding='utf-8')
+    res_q2 = cv.validate_submission_file(p_5090, schema, known, check_git_tag=True)
+    assert any('overall' in e for e in res_q2['errors']), res_q2['errors']
+
+    # 8d. Config mismatch between system.vram_experts and reference_prefix.config is rejected
+    bad_cfg = copy.deepcopy(all_vram)
+    bad_cfg['correctness']['reference_prefix']['config'] = 'offloaded'
+    p_5090.write_text(json.dumps(bad_cfg), encoding='utf-8')
+    res_cfg = cv.validate_submission_file(p_5090, schema, known, check_git_tag=True)
+    assert any('derived expert residency' in e for e in res_cfg['errors']), res_cfg['errors']
+
+    # 8e. capture_reference_outputs merges configurations without clobbering existing ones
+    class FakeBench:
+        GOLDEN_PROMPTS = [('prompt 0', 'p0', 64), ('prompt 1', 'p1', 64), ('prompt 2', 'p2', 64)]
+        @staticmethod
+        def stream_chat_request(port, prompt, max_tokens=128, seed=42):
+            return {'text': f'out:{prompt}', 'chunks': ['tok'] * 32}
+
+    ref_dir = td_p / 'ref'
+    cs.capture_reference_outputs(FakeBench, 0, None, '9.9.9', 42, config_name='offloaded', ref_dir=ref_dir)
+    cs.capture_reference_outputs(FakeBench, 0, None, '9.9.9', 42, config_name='all-vram', ref_dir=ref_dir)
+    _, cfgs = cs.load_reference_configurations(ref_dir / 'v9.9.9.json')
+    assert set(cfgs.keys()) == {'offloaded', 'all-vram'}, cfgs.keys()
+    r_match = cs.run_reference_prefix_check(FakeBench, 0, None, '9.9.9', 42, config_name='all-vram', ref_dir=ref_dir)
+    assert r_match['pass'] is True and r_match['status'] == 'pass' and r_match['config'] == 'all-vram'
+    r_miss = cs.run_reference_prefix_check(FakeBench, 0, None, '9.9.8', 42, config_name='all-vram', ref_dir=ref_dir)
+    assert r_miss['pass'] is None and r_miss['status'] == 'no_reference_for_config'
+
 print('community benchmark offline tests: all passed')
 PY

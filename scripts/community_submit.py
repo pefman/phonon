@@ -355,7 +355,40 @@ def _stop_server(proc: subprocess.Popen[str]) -> None:
             proc.wait(timeout=5)
 
 
-def capture_reference_outputs(bench_mod: Any, port: int, local_tok: Any, version: str, seed: int) -> Path:
+def expert_residency_config(vram_experts: int | None, total_experts: int | None) -> str:
+    """Classify run into 'all-vram' (no host offload) vs 'offloaded' (partial host RAM)."""
+    if vram_experts is not None and total_experts is not None and total_experts > 0 and vram_experts >= total_experts:
+        return 'all-vram'
+    return 'offloaded'
+
+
+def load_reference_configurations(ref_path: Path) -> tuple[int, dict[str, dict[str, Any]]]:
+    """Load per-configuration reference outputs (supports schema v2 and legacy v1)."""
+    ref = json.loads(ref_path.read_text(encoding='utf-8'))
+    min_prefix = int(ref.get('min_prefix_tokens', 32))
+    if ref.get('schema') == 'phonon-community-reference/2' and isinstance(ref.get('configurations'), dict):
+        return min_prefix, dict(ref['configurations'])
+    # Legacy v1 format stored a single flat prompt list captured on an offloaded 16 GB card.
+    return min_prefix, {
+        'offloaded': {
+            'expert_residency': 'offloaded',
+            'kv_cache': 'nvfp4',
+            'dflash': 'on',
+            'context': 16384,
+            'prompts': ref.get('prompts', []),
+        }
+    }
+
+
+def capture_reference_outputs(
+    bench_mod: Any,
+    port: int,
+    local_tok: Any,
+    version: str,
+    seed: int,
+    config_name: str = 'offloaded',
+    ref_dir: Path | None = None,
+) -> Path:
     prompts = build_reference_prompts(bench_mod)
     entries: list[dict[str, Any]] = []
     for name, text in prompts:
@@ -363,21 +396,63 @@ def capture_reference_outputs(bench_mod: Any, port: int, local_tok: Any, version
         out_text = res.get('text', '')
         chunks = res.get('chunks', [])
         entries.append({'name': name, 'prompt': text, 'chunks_128': chunks[:128], 'prefix_32': chunks[:32], 'text_prefix': out_text[:200]})
-    out_path = COMMUNITY_DIR / 'reference' / f'v{version}.json'
+    out_path = (ref_dir or (COMMUNITY_DIR / 'reference')) / f'v{version}.json'
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {'schema': 'phonon-community-reference/1', 'version': version, 'seed': seed, 'min_prefix_tokens': 32, 'prompts': entries}
+    configs: dict[str, dict[str, Any]] = {}
+    if out_path.exists():
+        _, configs = load_reference_configurations(out_path)
+    configs[config_name] = {
+        'expert_residency': config_name,
+        'kv_cache': 'nvfp4',
+        'dflash': 'on',
+        'context': 16384,
+        'prompts': entries,
+    }
+    payload = {
+        'schema': 'phonon-community-reference/2',
+        'version': version,
+        'seed': seed,
+        'min_prefix_tokens': 32,
+        'configurations': configs,
+    }
     out_path.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
     return out_path
 
 
-def run_reference_prefix_check(bench_mod: Any, port: int, local_tok: Any, version: str, seed: int) -> dict[str, Any]:
-    ref_path = COMMUNITY_DIR / 'reference' / f'v{version}.json'
+def run_reference_prefix_check(
+    bench_mod: Any,
+    port: int,
+    local_tok: Any,
+    version: str,
+    seed: int,
+    config_name: str = 'offloaded',
+    ref_dir: Path | None = None,
+) -> dict[str, Any]:
+    ref_path = (ref_dir or (COMMUNITY_DIR / 'reference')) / f'v{version}.json'
+    default_n = len(build_reference_prompts(bench_mod))
     if not ref_path.exists():
-        raise RuntimeError(f'missing reference file {ref_path}; run with --capture-reference first')
-    ref = json.loads(ref_path.read_text(encoding='utf-8'))
-    min_prefix = int(ref.get('min_prefix_tokens', 32))
+        return {
+            'prompts': default_n,
+            'matched': 0,
+            'min_prefix_tokens': 32,
+            'config': config_name,
+            'reference_config': None,
+            'status': 'no_reference_for_config',
+            'pass': None,
+        }
+    min_prefix, configs = load_reference_configurations(ref_path)
+    if config_name not in configs:
+        return {
+            'prompts': default_n,
+            'matched': 0,
+            'min_prefix_tokens': min_prefix,
+            'config': config_name,
+            'reference_config': None,
+            'status': 'no_reference_for_config',
+            'pass': None,
+        }
     matched = 0
-    prompts = ref['prompts']
+    prompts = configs[config_name]['prompts']
     for item in prompts:
         res = bench_mod.stream_chat_request(port, item['prompt'], max_tokens=128, seed=seed)
         chunks = res.get('chunks', [])
@@ -386,7 +461,16 @@ def run_reference_prefix_check(bench_mod: Any, port: int, local_tok: Any, versio
         if len(chunks) >= n_cmp and chunks[:n_cmp] == ref_pref[:n_cmp]:
             matched += 1
     total = len(prompts)
-    return {'prompts': total, 'matched': matched, 'min_prefix_tokens': min_prefix, 'pass': matched >= 5}
+    passed = matched >= max(1, total - 1)
+    return {
+        'prompts': total,
+        'matched': matched,
+        'min_prefix_tokens': min_prefix,
+        'config': config_name,
+        'reference_config': config_name,
+        'status': 'pass' if passed else 'fail',
+        'pass': passed,
+    }
 
 
 def _summarize_community_workload(
@@ -469,7 +553,7 @@ def run_community_submit(bench_mod: Any, args: Any) -> int:
             'flags': {'context': 16384, 'kv_cache': 'nvfp4', 'dflash': 'on', 'dflash_block': 4, 'max_running': 4, 'vram_budget': 'auto'},
             'results': {k: sample_wl for k in ('pp512','tg128','pp2048','pp8192','tg128@d8192','chat-1k/256','batch-c1','batch-c2','batch-c4')},
             'system': {'load_to_first_token_s': 0.0, 'peak_vram_mib': 0, 'vram_experts': None, 'total_experts': 10240, 'peak_host_ram_gib': 0.0},
-            'correctness': {'q2_tasks': {'correct': 26, 'total': 30, 'pass': True}, 'dflash_identity': {'prompts': 3, 'identical': 3, 'pass': True}, 'reference_prefix': {'prompts': 6, 'matched': 6, 'min_prefix_tokens': 32, 'pass': True}, 'overall': 'pass'},
+            'correctness': {'q2_tasks': {'correct': 26, 'total': 30, 'pass': True}, 'dflash_identity': {'prompts': 3, 'identical': 3, 'pass': True}, 'reference_prefix': {'prompts': 6, 'matched': 6, 'min_prefix_tokens': 32, 'config': 'offloaded', 'reference_config': 'offloaded', 'status': 'pass', 'pass': True}, 'overall': 'pass'},
             'notes': notes,
         }
         print(json.dumps(preview, indent=2))
@@ -505,9 +589,13 @@ def run_community_submit(bench_mod: Any, args: Any) -> int:
         vram_hwm[0] = max(vram_hwm[0], bench_mod.query_vram_used_mib())
         proc_ram_hwm = max(proc_ram_hwm, bench_mod.query_proc_rss_hwm_gib(proc1.pid))
 
+        parsed_init = bench_mod.parse_server_stderr(list(lines1))
+        init_vram_exp, init_tot_exp = _parse_experts(parsed_init.get('expert_residency', ''))
+        residency_cfg = expert_residency_config(init_vram_exp, init_tot_exp)
+
         if args.capture_reference:
-            ref_p = capture_reference_outputs(bench_mod, port1, local_tok, version, seed)
-            print(f'[submit] captured reference outputs -> {ref_p}', flush=True)
+            ref_p = capture_reference_outputs(bench_mod, port1, local_tok, version, seed, config_name=residency_cfg)
+            print(f'[submit] captured reference outputs (config={residency_cfg}) -> {ref_p}', flush=True)
             return 0
 
         p512, _ = bench_mod.calibrate_exact_prompt(port1, 512, seed + 1, "Summarize the key point.", local_tok)
@@ -550,9 +638,12 @@ def run_community_submit(bench_mod: Any, args: Any) -> int:
         q2_res = run_q2_tasks(bench_mod, port1, seed)
         print(f'[submit]   Q2: {q2_res["correct"]}/{q2_res["total"]} (pass={q2_res["pass"]})', flush=True)
 
-        print('[submit] running correctness check 2/3: reference prefix (6 prompts x 128 tok)...', flush=True)
-        ref_res = run_reference_prefix_check(bench_mod, port1, local_tok, version, seed)
-        print(f'[submit]   reference prefix: {ref_res["matched"]}/{ref_res["prompts"]} (pass={ref_res["pass"]})', flush=True)
+        print(f'[submit] running correctness check 2/3: reference prefix (config={residency_cfg}, 6 prompts x 128 tok)...', flush=True)
+        ref_res = run_reference_prefix_check(bench_mod, port1, local_tok, version, seed, config_name=residency_cfg)
+        if ref_res['status'] == 'no_reference_for_config':
+            print(f'[submit]   reference prefix: skipped (no {residency_cfg} reference for v{version}; Q2 and DFlash identity still gate overall)', flush=True)
+        else:
+            print(f'[submit]   reference prefix: {ref_res["matched"]}/{ref_res["prompts"]} (config={residency_cfg}, pass={ref_res["pass"]})', flush=True)
 
         print('[submit] running correctness check 3/3 (part A): DFlash-on golden (3 prompts x 64 tok)...', flush=True)
         for _, gtext, gmax in bench_mod.GOLDEN_PROMPTS:
@@ -615,7 +706,7 @@ def run_community_submit(bench_mod: Any, args: Any) -> int:
     finally:
         _stop_server(proc3)
 
-    overall_pass = q2_res['pass'] and df_id_res['pass'] and ref_res['pass']
+    overall_pass = bool(q2_res['pass']) and bool(df_id_res['pass']) and (ref_res['pass'] is not False)
     payload = {
         'schema': 'phonon-community-bench/1',
         'submission_id': sub_id,

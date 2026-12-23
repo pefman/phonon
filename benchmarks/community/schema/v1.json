@@ -471,7 +471,31 @@
               "minimum": 1
             },
             "pass": {
-              "type": "boolean"
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "config": {
+              "enum": [
+                "all-vram",
+                "offloaded"
+              ]
+            },
+            "reference_config": {
+              "enum": [
+                "all-vram",
+                "offloaded",
+                null
+              ]
+            },
+            "status": {
+              "enum": [
+                "pass",
+                "fail",
+                "no_reference_for_config",
+                "config_mismatch"
+              ]
             }
           }
         },

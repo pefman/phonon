@@ -129,6 +129,29 @@ def validate_schema(data: Any, schema: dict[str, Any]) -> list[str]:
         return _validate_schema_fallback(data, schema, schema)
 
 
+def expert_residency_config(vram_experts: int | None, total_experts: int | None) -> str:
+    """Classify run into 'all-vram' (no host offload) vs 'offloaded' (partial host RAM)."""
+    if vram_experts is not None and total_experts is not None and total_experts > 0 and vram_experts >= total_experts:
+        return 'all-vram'
+    return 'offloaded'
+
+
+def load_available_reference_configs(version: str, repo_root: Path = REPO_ROOT) -> set[str]:
+    """Return the set of expert-residency configs present in benchmarks/community/reference/v<version>.json."""
+    ref_path = repo_root / 'benchmarks' / 'community' / 'reference' / f'v{version}.json'
+    if not ref_path.exists():
+        return set()
+    try:
+        ref = json.loads(ref_path.read_text(encoding='utf-8'))
+    except Exception:
+        return set()
+    if ref.get('schema') == 'phonon-community-reference/2' and isinstance(ref.get('configurations'), dict):
+        return set(ref['configurations'].keys())
+    if isinstance(ref.get('prompts'), list) and ref['prompts']:
+        return {'offloaded'}
+    return set()
+
+
 def git_tag_commit(tag: str, repo_root: Path = REPO_ROOT) -> str | None:
     try:
         out = subprocess.check_output(
@@ -227,7 +250,53 @@ def validate_submission_file(
             warnings.append(f'vram_experts ({sys_s["vram_experts"]}) > total_experts ({sys_s["total_experts"]})')
 
     corr = data['correctness']
-    corr_pass = corr['overall'] == 'pass'
+    q2 = corr['q2_tasks']
+    df = corr['dflash_identity']
+    ref_pref = corr['reference_prefix']
+
+    # 5. Correctness internal consistency & configuration-aware reference check
+    if q2['pass'] != (q2['correct'] >= 24):
+        errors.append(f"q2_tasks.pass ({q2['pass']}) inconsistent with correct={q2['correct']}/{q2['total']} (threshold >= 24)")
+    if df['pass'] != (df['identical'] == df['prompts']):
+        errors.append(f"dflash_identity.pass ({df['pass']}) inconsistent with identical={df['identical']}/{df['prompts']}")
+
+    sub_cfg = expert_residency_config(sys_s['vram_experts'], sys_s['total_experts'])
+    if 'config' in ref_pref and ref_pref['config'] != sub_cfg:
+        errors.append(f"reference_prefix.config ({ref_pref['config']!r}) != derived expert residency ({sub_cfg!r})")
+
+    avail_refs = load_available_reference_configs(version, repo_root=repo_root)
+    ref_pass = ref_pref['pass']
+    ref_status = ref_pref.get('status')
+    if sub_cfg in avail_refs:
+        if ref_pass is None or ref_status in ('no_reference_for_config', 'config_mismatch'):
+            errors.append(
+                f"reference_prefix cannot be skipped/mismatched: reference exists for config {sub_cfg!r} in v{version}"
+            )
+            expected_overall = 'fail'
+        else:
+            expected_ref_pass = ref_pref['matched'] >= max(1, ref_pref['prompts'] - 1)
+            if ref_pass != expected_ref_pass:
+                errors.append(
+                    f"reference_prefix.pass ({ref_pass}) inconsistent with matched={ref_pref['matched']}/{ref_pref['prompts']}"
+                )
+            if ref_status is not None and ref_status != ('pass' if ref_pass else 'fail'):
+                errors.append(f"reference_prefix.status ({ref_status!r}) inconsistent with pass={ref_pass}")
+            expected_overall = 'pass' if (q2['pass'] and df['pass'] and ref_pass is True) else 'fail'
+    else:
+        if ref_pass is None:
+            if ref_status not in ('no_reference_for_config', 'config_mismatch'):
+                errors.append(
+                    f"reference_prefix.pass is null but status is {ref_status!r} "
+                    "(expected 'no_reference_for_config' or 'config_mismatch')"
+                )
+            expected_overall = 'pass' if (q2['pass'] and df['pass']) else 'fail'
+        else:
+            expected_overall = 'pass' if (q2['pass'] and df['pass'] and ref_pass is True) else 'fail'
+
+    if corr['overall'] != expected_overall:
+        errors.append(f"correctness.overall ({corr['overall']!r}) != expected ({expected_overall!r})")
+
+    corr_pass = (corr['overall'] == 'pass') and not errors
     return {
         'file': str(path),
         'errors': errors,
@@ -255,6 +324,19 @@ def validate_pr_file_list(changed_lines: list[str]) -> list[str]:
     return errs
 
 
+def _format_prefix_summary(rp: dict[str, Any]) -> str:
+    status = rp.get('status')
+    cfg = rp.get('config')
+    ref_cfg = rp.get('reference_config')
+    if status == 'config_mismatch':
+        return f'prefix n/a (no {cfg} ref; {rp["matched"]}/{rp["prompts"]} vs {ref_cfg})'
+    if status == 'no_reference_for_config':
+        return f'prefix n/a (no {cfg} ref)'
+    if cfg:
+        return f'prefix {rp["matched"]}/{rp["prompts"]} ({cfg})'
+    return f'prefix {rp["matched"]}/{rp["prompts"]}'
+
+
 def format_summary_md(results: list[dict[str, Any]]) -> str:
     lines = ['### Community Benchmark Validation Summary', '']
     for item in results:
@@ -275,7 +357,7 @@ def format_summary_md(results: list[dict[str, Any]]) -> str:
                 f'| {r["pp2048"]["median"]:.0f} | {r["batch-c4"]["median"]:.1f} '
                 f'| {c["overall"]} (Q2 {c["q2_tasks"]["correct"]}/{c["q2_tasks"]["total"]}, '
                 f'DFlash {c["dflash_identity"]["identical"]}/{c["dflash_identity"]["prompts"]}, '
-                f'prefix {c["reference_prefix"]["matched"]}/{c["reference_prefix"]["prompts"]}) |'
+                f'{_format_prefix_summary(c["reference_prefix"])}) |'
             )
         if errs:
             lines.append('')

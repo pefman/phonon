@@ -145,3 +145,12 @@ scripts/cloudbench.py --gpu "RTX 5070" --max-price 0.5 --max-minutes 90 --ref ma
 - **Cleanup:** the instance is destroyed when the run ends, fails, is interrupted (Ctrl-C, SIGTERM) or hits `--max-minutes` (default 120). The script prints the destroy confirmation; if destroying fails it prints a warning to remove the instance by hand.
 
 Tests (offline, never call Vast): `scripts/test-cloudbench.sh`.
+
+## Community submissions
+
+`scripts/bench.py --submit` runs the fixed `community-1` profile (9 speed workloads + 3 correctness checks: 30-task Q2 accuracy, 3-prompt DFlash greedy identity, and 6-prompt greedy reference prefix) and writes a schema-validated JSON under `benchmarks/community/<gpu-slug>/`.
+
+- **Configuration-aware reference prefix:** `benchmarks/community/reference/v<version>.json` (`phonon-community-reference/2`) keys reference outputs by expert residency (`all-vram` when all experts reside in VRAM, `offloaded` when experts are partially offloaded to host RAM), because different expert-residency paths can legitimately diverge on long greedy prefixes in a 40-layer quantized MoE model. `--capture-reference` merges the current configuration into the release reference file without overwriting other configurations.
+- **Validation:** `scripts/community_validate.py` requires `reference_prefix` to pass (`>= 5/6` at 32 tokens) whenever a reference exists for the submission's configuration. If no reference has been captured for that configuration yet, `reference_prefix` is recorded as `pass: null` (`no_reference_for_config` or `config_mismatch`) and `q2_tasks` (`>= 24/30`) plus `dflash_identity` (`3/3`) still gate `overall: "pass"`.
+
+Tests (offline, no GPU required): `scripts/test-community-bench.sh`.
