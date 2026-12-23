@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include "pdl.cuh"
 
 namespace {
 
@@ -60,6 +61,7 @@ __global__ void linear_bf16_w_kernel(
 // High-bandwidth vectorized BF16-weight GEMV for k % 8 == 0.
 // 8 warps per CTA (256 threads), 1 warp per output column, 128-bit uint4 BF16 loads,
 // zero shared memory and zero __syncthreads().
+template <int WARPS = 8>
 __global__ void linear_bf16_w_warp_kernel(
     const float* __restrict__ a,
     const __nv_bfloat16* __restrict__ b,
@@ -68,7 +70,7 @@ __global__ void linear_bf16_w_warp_kernel(
 ) {
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int col = blockIdx.x * 8 + warp_id;
+    const int col = blockIdx.x * WARPS + warp_id;
     const int row = blockIdx.y;
     if (row >= m || col >= n) return;
 
@@ -76,6 +78,7 @@ __global__ void linear_bf16_w_warp_kernel(
     const uint4* b8 = reinterpret_cast<const uint4*>(b + static_cast<size_t>(col) * k);
     const int k8 = k >> 3;
 
+    pdl_wait();
     float acc = 0.0f;
     for (int i = lane; i < k8; i += 32) {
         uint4 bv = b8[i];
@@ -105,12 +108,13 @@ __global__ void linear_bf16_w_warp_kernel(
     if (lane == 0) {
         c[static_cast<size_t>(row) * n + col] = acc;
     }
+    pdl_trigger();
 }
 
 // Multi-row bit-identical BF16-weight GEMV for m in {2, 3, 4}:
 // Loads each uint4 weight vector ONCE and accumulates all M_ROWS in the exact
 // same lane / K-loop order as linear_bf16_w_warp_kernel (bitwise identical to m == 1).
-template <int M_ROWS>
+template <int M_ROWS, int WARPS = 8>
 __global__ void linear_bf16_w_warp_multi_kernel(
     const float* __restrict__ a,
     const __nv_bfloat16* __restrict__ b,
@@ -119,12 +123,13 @@ __global__ void linear_bf16_w_warp_multi_kernel(
 ) {
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int col = blockIdx.x * 8 + warp_id;
+    const int col = blockIdx.x * WARPS + warp_id;
     if (col >= n) return;
 
     const uint4* b8 = reinterpret_cast<const uint4*>(b + static_cast<size_t>(col) * k);
     const int k8 = k >> 3;
 
+    pdl_wait();
     float acc[M_ROWS];
     #pragma unroll
     for (int r = 0; r < M_ROWS; ++r) acc[r] = 0.0f;
@@ -163,6 +168,7 @@ __global__ void linear_bf16_w_warp_multi_kernel(
             c[static_cast<size_t>(r) * n + col] = acc[r];
         }
     }
+    pdl_trigger();
 }
 
 __global__ void f32_to_bf16_kernel(
@@ -255,18 +261,34 @@ int launch_linear_bf16_async_impl(
                 const int rem = m - row;
                 const float* a_row = a_dev + static_cast<size_t>(row) * static_cast<size_t>(k);
                 float* c_row = c_dev + static_cast<size_t>(row) * static_cast<size_t>(n);
+                const bool small_n = (n <= 512);
                 if (rem >= 4) {
-                    linear_bf16_w_warp_multi_kernel<4><<<(n + 7) / 8, 256, 0, st>>>(a_row, b_bf16_dev, c_row, n, k);
+                    if (small_n) {
+                        launch_pdl(linear_bf16_w_warp_multi_kernel<4, 2>, dim3((n + 1) / 2), dim3(64), 0, st, a_row, b_bf16_dev, c_row, n, k);
+                    } else {
+                        launch_pdl(linear_bf16_w_warp_multi_kernel<4, 8>, dim3((n + 7) / 8), dim3(256), 0, st, a_row, b_bf16_dev, c_row, n, k);
+                    }
                     row += 4;
                 } else if (rem == 3) {
-                    linear_bf16_w_warp_multi_kernel<3><<<(n + 7) / 8, 256, 0, st>>>(a_row, b_bf16_dev, c_row, n, k);
+                    if (small_n) {
+                        launch_pdl(linear_bf16_w_warp_multi_kernel<3, 2>, dim3((n + 1) / 2), dim3(64), 0, st, a_row, b_bf16_dev, c_row, n, k);
+                    } else {
+                        launch_pdl(linear_bf16_w_warp_multi_kernel<3, 8>, dim3((n + 7) / 8), dim3(256), 0, st, a_row, b_bf16_dev, c_row, n, k);
+                    }
                     row += 3;
                 } else if (rem == 2) {
-                    linear_bf16_w_warp_multi_kernel<2><<<(n + 7) / 8, 256, 0, st>>>(a_row, b_bf16_dev, c_row, n, k);
+                    if (small_n) {
+                        launch_pdl(linear_bf16_w_warp_multi_kernel<2, 2>, dim3((n + 1) / 2), dim3(64), 0, st, a_row, b_bf16_dev, c_row, n, k);
+                    } else {
+                        launch_pdl(linear_bf16_w_warp_multi_kernel<2, 8>, dim3((n + 7) / 8), dim3(256), 0, st, a_row, b_bf16_dev, c_row, n, k);
+                    }
                     row += 2;
                 } else {
-                    dim3 grid((n + 7) / 8, 1);
-                    linear_bf16_w_warp_kernel<<<grid, 256, 0, st>>>(a_row, b_bf16_dev, c_row, 1, n, k);
+                    if (small_n) {
+                        launch_pdl(linear_bf16_w_warp_kernel<2>, dim3((n + 1) / 2, 1), dim3(64), 0, st, a_row, b_bf16_dev, c_row, 1, n, k);
+                    } else {
+                        launch_pdl(linear_bf16_w_warp_kernel<8>, dim3((n + 7) / 8, 1), dim3(256), 0, st, a_row, b_bf16_dev, c_row, 1, n, k);
+                    }
                     row += 1;
                 }
                 cudaError_t err = cudaGetLastError();
@@ -274,8 +296,13 @@ int launch_linear_bf16_async_impl(
             }
             return 0;
         }
-        dim3 grid((n + 7) / 8, m);
-        linear_bf16_w_warp_kernel<<<grid, 256, 0, st>>>(a_dev, b_bf16_dev, c_dev, m, n, k);
+        if (n <= 512) {
+            dim3 grid((n + 1) / 2, m);
+            launch_pdl(linear_bf16_w_warp_kernel<2>, grid, dim3(64), 0, st, a_dev, b_bf16_dev, c_dev, m, n, k);
+        } else {
+            dim3 grid((n + 7) / 8, m);
+            launch_pdl(linear_bf16_w_warp_kernel<8>, grid, dim3(256), 0, st, a_dev, b_bf16_dev, c_dev, m, n, k);
+        }
         return static_cast<int>(cudaGetLastError());
     }
 
@@ -371,73 +398,97 @@ __global__ void router_topk_softmax_kernel(
     const int tok = blockIdx.x;
     if (tok >= t) return;
     const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const float* row = logits + static_cast<size_t>(tok) * num_experts;
 
-    __shared__ float s_val[256];
-    __shared__ float s_prob[256];
-    __shared__ int s_idx[256];
-
-    float v = (tid < num_experts) ? row[tid] : -INFINITY;
-    s_val[tid] = v;
-    __syncthreads();
-
-    // Block max
-    for (int st = 128; st > 0; st >>= 1) {
-        if (tid < st) {
-            s_val[tid] = fmaxf(s_val[tid], s_val[tid + st]);
-        }
-        __syncthreads();
-    }
-    const float max_v = s_val[0];
-
-    float ex = (tid < num_experts) ? expf(v - max_v) : 0.0f;
-    s_prob[tid] = ex;
-    s_val[tid] = ex;
-    __syncthreads();
-
-    // Block sum
-    for (int st = 128; st > 0; st >>= 1) {
-        if (tid < st) {
-            s_val[tid] += s_val[tid + st];
-        }
-        __syncthreads();
-    }
-    const float inv_sum = 1.0f / s_val[0];
-    if (tid < num_experts) {
-        s_prob[tid] = ex * inv_sum;
-    } else {
-        s_prob[tid] = -1.0f;
-    }
-    __syncthreads();
-
+    __shared__ float s_wval[8];
+    __shared__ int s_widx[8];
+    __shared__ float s_scalar;
+    __shared__ int s_best;
     __shared__ uint32_t chosen_id[16];
     __shared__ float chosen_w[16];
 
-    for (int k = 0; k < top_k; ++k) {
-        s_val[tid] = s_prob[tid];
-        s_idx[tid] = tid;
-        __syncthreads();
+    pdl_wait();
+    float v = (tid < num_experts) ? row[tid] : -INFINITY;
 
-        for (int st = 128; st > 0; st >>= 1) {
-            if (tid < st) {
-                float a = s_val[tid];
-                float b = s_val[tid + st];
-                int ia = s_idx[tid];
-                int ib = s_idx[tid + st];
-                if (b > a || (b == a && ib < ia)) {
-                    s_val[tid] = b;
-                    s_idx[tid] = ib;
+    // 1. Warp-shuffle block max (2 barriers vs 8)
+    float mv = v;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        mv = fmaxf(mv, __shfl_down_sync(0xffffffffu, mv, off));
+    }
+    if (lane == 0) s_wval[warp_id] = mv;
+    __syncthreads();
+    if (warp_id == 0) {
+        float wv = (lane < 8) ? s_wval[lane] : -INFINITY;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            wv = fmaxf(wv, __shfl_down_sync(0xffffffffu, wv, off));
+        }
+        if (lane == 0) s_scalar = wv;
+    }
+    __syncthreads();
+    const float max_v = s_scalar;
+
+    // 2. Warp-shuffle block sum of exp(v - max_v) (2 barriers vs 8)
+    float ex = (tid < num_experts) ? expf(v - max_v) : 0.0f;
+    float sv = ex;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sv += __shfl_down_sync(0xffffffffu, sv, off);
+    }
+    if (lane == 0) s_wval[warp_id] = sv;
+    __syncthreads();
+    if (warp_id == 0) {
+        float wv = (lane < 8) ? s_wval[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            wv += __shfl_down_sync(0xffffffffu, wv, off);
+        }
+        if (lane == 0) s_scalar = 1.0f / wv;
+    }
+    __syncthreads();
+    float my_prob = (tid < num_experts) ? (ex * s_scalar) : -1.0f;
+
+    // 3. Top-k via warp-shuffle argmax (2 barriers/iter vs 8, exact tie-breaking)
+    for (int k = 0; k < top_k; ++k) {
+        float bv = my_prob;
+        int bi = tid;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_wval[warp_id] = bv;
+            s_widx[warp_id] = bi;
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            float wv = (lane < 8) ? s_wval[lane] : -2.0f;
+            int wi = (lane < 8) ? s_widx[lane] : 256;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xffffffffu, wv, off);
+                int oi = __shfl_down_sync(0xffffffffu, wi, off);
+                if (ov > wv || (ov == wv && oi < wi)) {
+                    wv = ov;
+                    wi = oi;
                 }
             }
-            __syncthreads();
-        }
-        if (tid == 0) {
-            int best = s_idx[0];
-            chosen_id[k] = static_cast<uint32_t>(best);
-            chosen_w[k] = s_val[0];
-            s_prob[best] = -1.0f;
+            if (lane == 0) {
+                chosen_id[k] = static_cast<uint32_t>(wi);
+                chosen_w[k] = wv;
+                s_best = wi;
+            }
         }
         __syncthreads();
+        if (tid == s_best) my_prob = -1.0f;
     }
 
     if (tid == 0) {
@@ -451,6 +502,7 @@ __global__ void router_topk_softmax_kernel(
             w_out[k] = chosen_w[k] * scale;
         }
     }
+    pdl_trigger();
 }
 
 // 2-stage greedy top-5 + exact log_softmax over [vocab_size]
