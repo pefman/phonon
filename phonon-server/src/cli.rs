@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use crate::tier_flags::{TIER_FLAGS_HELP, parse_tier_flag};
 use crate::{AppState, build_router};
-use phonon_engine::engine::{Engine, EngineOpts};
+use phonon_engine::engine::{Engine, EngineOpts, PrefixCacheMode};
 use phonon_engine::loader::KvMode;
 use phonon_engine::tiering::TierOpts;
 use phonon_engine::tokenizer::Tok;
@@ -30,7 +30,7 @@ Options:
   --progress <on|off>            Live per-request progress line on stderr (env PHONON_PROGRESS; default: on when stderr is a terminal)
   --dflash <on|off>              DFlash 2 block speculative decoding (default: on; needs a pack with a drafter section)
   --dflash-block <4..8>          DFlash 2 block size in tokens (default: 4)
-  --prefix-cache <on|off>        Reuse cached prompt prefixes across requests (default: on)
+  --prefix-cache <fast|exact|off> Reuse cached prompt prefixes across requests (default: fast; exact is bit-identical to cold)
   --max-running <N>              Max concurrent requests for continuous batching (env PHONON_MAX_RUNNING; 1..=16, default: 1)
 
 Memory tiering:
@@ -93,7 +93,7 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         Err(_) => None,
     };
     let mut dflash: Option<bool> = None;
-    let mut prefix_cache = true;
+    let mut prefix_cache = PrefixCacheMode::from_env();
     let mut dflash_block = 4usize;
     let mut max_running: usize = match std::env::var("PHONON_MAX_RUNNING") {
         Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
@@ -239,12 +239,12 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                 i += 2;
             }
             "--prefix-cache" => {
-                match args.get(i + 1).map(|s| s.as_str()) {
-                    Some("on") => prefix_cache = true,
-                    Some("off") => prefix_cache = false,
-                    other => {
+                match args.get(i + 1).and_then(|s| PrefixCacheMode::parse(s)) {
+                    Some(m) => prefix_cache = m,
+                    None => {
+                        let other = args.get(i + 1).map(String::as_str);
                         eprintln!(
-                            "phonon-server: invalid --prefix-cache value: {other:?} (expected on|off)
+                            "phonon-server: invalid --prefix-cache value: {other:?} (expected fast|exact|off)
 
 {usage}"
                         );
@@ -375,7 +375,7 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         }
     };
 
-    engine.set_prefix_cache(prefix_cache);
+    engine.set_prefix_cache_mode(prefix_cache);
 
     let progress =
         crate::progress::Progress::new(progress_mode.unwrap_or_else(crate::progress::auto_enabled));

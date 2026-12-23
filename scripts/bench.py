@@ -194,7 +194,7 @@ def build_server_cmd(
         cmd += ["--max-running", str(max_running)]
     serve_args = list(serve_args or [])
     # Benchmarks repeat identical prompts; disable prompt-prefix reuse so prefill numbers
-    # measure cold prefill (pass --serve-arg=--prefix-cache --serve-arg=on to override).
+    # measure cold prefill (pass --serve-arg=--prefix-cache --serve-arg=fast to override).
     if "--prefix-cache" not in serve_args and server_supports_flag(server_bin, style, "--prefix-cache"):
         cmd += ["--prefix-cache", "off"]
     cmd += serve_args
@@ -778,14 +778,14 @@ def run_warm_prefix_workload(port: int, name: str, words: int, seed: int, runs: 
 
 
 def run_warm_pass(args: Any, style: str, server_bin: Path, model_path: Path, tok_path: Path | None, extra_env: dict[str, str], vram_hwm: list[int]) -> dict[str, Any] | None:
-    """Second server pass with --prefix-cache on. Skipped for binaries without the flag."""
+    """Second server pass with --prefix-cache fast. Skipped for binaries without the flag."""
     if not server_supports_flag(server_bin, style, "--prefix-cache"):
         print("[bench] server has no --prefix-cache flag; skipping warm rows", flush=True)
         return None
     port = find_free_port()
     serve_args = [a for a in args.serve_arg]
     if "--prefix-cache" not in serve_args:
-        serve_args += ["--prefix-cache", "on"]
+        serve_args += ["--prefix-cache", "fast"]
     cmd = build_server_cmd(style, server_bin, model_path, tok_path, port, 32768, args.kv_cache, args.dflash, 1, serve_args)
     print(f"[bench] warm pass ({style}): {' '.join(cmd)}", flush=True)
     proc, _lines, _t = start_server(cmd, port, extra_env, run_label=f"{args.label}-warm")
@@ -818,7 +818,7 @@ def render_warm_markdown(warm: dict[str, Any] | None) -> list[str]:
         "## Warm (prefix cached): agent-style follow-up turns",
         "",
         "All rows above are **cold** (prompt-prefix cache off). These rows run in a separate server pass with "
-        "`--prefix-cache on`: a shared long system prompt, then a different short user turn per request. "
+        "`--prefix-cache fast` (default): a shared long system prompt, then a different short user turn per request. "
         "Cold TTFT is the first request of the pass (cache empty); warm TTFT is the median of the follow-ups.",
         "",
         "| Workload | Prompt tok | cached_tok | Cold TTFT (ms) | Warm TTFT p50 / p99 (ms) | Speed-up |",

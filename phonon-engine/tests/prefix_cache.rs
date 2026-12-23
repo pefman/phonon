@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use phonon_engine::engine::{Engine, EngineOpts, GenerateOpts};
+use phonon_engine::engine::{Engine, EngineOpts, GenerateOpts, PrefixCacheMode};
 use phonon_engine::hooks::HookBus;
 use phonon_engine::loader::KvMode;
 use phonon_engine::tiering::TierOpts;
@@ -134,14 +134,21 @@ fn check_engine(dflash: bool) {
     );
     let n = 48;
 
+    assert_eq!(
+        eng.prefix_cache_mode(),
+        PrefixCacheMode::Fast,
+        "fast must be the default"
+    );
+
     // Cold references with the cache disabled.
-    eng.set_prefix_cache(false);
+    eng.set_prefix_cache_mode(PrefixCacheMode::Off);
     let cold1 = greedy(&mut eng, &p1, n);
     let cold2 = greedy(&mut eng, &p2, n);
     let cold3 = greedy(&mut eng, &p3, n);
     assert_eq!(eng.last_cached_tokens(), 0);
 
-    eng.set_prefix_cache(true);
+    // Exact mode: chunk-aligned restores must stay bit-identical to cold.
+    eng.set_prefix_cache_mode(PrefixCacheMode::Exact);
     let warm1 = greedy(&mut eng, &p1, n);
     assert_eq!(eng.last_cached_tokens(), 0, "first request must miss");
     assert!(eng.prefix_snapshot_count() >= 2);
@@ -182,4 +189,308 @@ fn prefix_cache_exact_dflash_off() {
 #[ignore = "requires GPU + Format v2 pack with drafter section"]
 fn prefix_cache_exact_dflash_on() {
     check_engine(true);
+}
+
+fn log_softmax_and_argmax(logits: &[f32]) -> (Vec<f32>, u32) {
+    let mut max_v = f32::NEG_INFINITY;
+    let mut argmax = 0usize;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > max_v {
+            max_v = v;
+            argmax = i;
+        }
+    }
+    let sum_exp: f64 = logits.iter().map(|&v| ((v - max_v) as f64).exp()).sum();
+    let log_z = max_v as f64 + sum_exp.ln();
+    let lp = logits.iter().map(|&v| (v as f64 - log_z) as f32).collect();
+    (lp, argmax as u32)
+}
+
+fn kld_nats(ref_lp: &[f32], test_lp: &[f32]) -> f64 {
+    let mut kl = 0.0f64;
+    for (&lc, &lw) in ref_lp.iter().zip(test_lp.iter()) {
+        let pc = (lc as f64).exp();
+        if pc > 1e-12 {
+            kl += pc * (lc as f64 - lw as f64);
+        }
+    }
+    kl.max(0.0)
+}
+
+fn eval_continuation_chunked_cold(
+    eng: &mut Engine,
+    prompt: &[u32],
+    cont: &[u32],
+    splits: &[usize],
+) -> Vec<Vec<f32>> {
+    eng.set_prefix_cache_mode(PrefixCacheMode::Off);
+    eng.reset_state();
+    let max_chunk = eng.prefill_chunk_size();
+    let mut logits = Vec::new();
+    let mut start = 0usize;
+    for &end in splits.iter().chain(std::iter::once(&prompt.len())) {
+        let end = end.min(prompt.len());
+        while start < end {
+            let step = (start + max_chunk).min(end);
+            logits = eng
+                .forward_logits(&prompt[start..step])
+                .expect("chunk forward");
+            start = step;
+        }
+    }
+    let mut all = Vec::with_capacity(cont.len());
+    for (i, &tid) in cont.iter().enumerate() {
+        all.push(logits.clone());
+        if i + 1 < cont.len() {
+            logits = eng.forward_logits(&[tid]).expect("forward_logits");
+        }
+    }
+    all
+}
+
+fn eval_continuation_logits(
+    eng: &mut Engine,
+    prompt: &[u32],
+    cont: &[u32],
+) -> (Vec<Vec<f32>>, usize) {
+    let mut all = Vec::with_capacity(cont.len());
+    let mut logits = eng
+        .prefill_prompt_logits(prompt)
+        .expect("prefill_prompt_logits");
+    let cached = eng.last_cached_tokens();
+    for (i, &tid) in cont.iter().enumerate() {
+        all.push(logits.clone());
+        if i + 1 < cont.len() {
+            logits = eng.forward_logits(&[tid]).expect("forward_logits");
+        }
+    }
+    (all, cached)
+}
+
+/// Fast mode (default): on multi-turn prompts with fixed reference continuations, verify:
+/// 1) Snapshot + restore is bit-exact to continuing live in VRAM (KLD == 0.0),
+/// 2) Warm fast-mode logits stay in the same quality class as cold (PPL ratio <= 1.010,
+///    low KLD, high Top-1 agreement — matching the 40-layer W4A4 chunk-split floor).
+#[test]
+#[ignore = "requires GPU + Phonon pack"]
+fn prefix_cache_fast_warm_vs_cold_quality() {
+    let mut eng = load(false);
+    assert_eq!(eng.prefix_cache_mode(), PrefixCacheMode::Fast);
+
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "You are a Rust systems programmer helping debug a high-throughput inference server.",
+            "Explain how pinned host memory speeds up PCIe DMA transfers in 2 sentences.",
+            "Now give a 3-bullet checklist for avoiding host memory fragmentation.",
+            "- Pre-allocate fixed-size pinned host buffers once at startup and reuse them from a free list.\n- Avoid allocating or freeing large pinned regions per request on the hot path.\n- Cap the total number of retained snapshots and recycle oldest slots cleanly when full.",
+        ),
+        (
+            "You are a concise mathematics tutor. Give clear, step-by-step solutions.",
+            "Solve 3x + 7 = 22 and verify the answer.",
+            "Now solve 5y - 4 = 3y + 10 using the same style.",
+            "1. Subtract 3y from both sides: 2y - 4 = 10.\n2. Add 4 to both sides: 2y = 14.\n3. Divide both sides by 2: y = 7.\nVerification: 5(7) - 4 = 31 and 3(7) + 10 = 31.",
+        ),
+        (
+            "You are a Linux kernel and networking engineer.",
+            "What is the difference between epoll edge-triggered and level-triggered modes?",
+            "When should a server prefer edge-triggered mode with non-blocking sockets?",
+            "Edge-triggered mode is best when handling many concurrent connections with non-blocking I/O, because it reduces redundant wakeup notifications once you drain the socket buffer until EAGAIN.",
+        ),
+        (
+            "You are a software architect reviewing an OpenAI-compatible HTTP API.",
+            "List three invariants for Server-Sent Events streaming responses.",
+            "How should usage token counts be reported at the end of a stream?",
+            "When stream_options.include_usage is true, emit a final data chunk with an empty choices array and a populated usage object containing prompt_tokens, completion_tokens, and total_tokens right before data: [DONE].",
+        ),
+        (
+            "You are a database internals specialist.",
+            "Compare B+Tree and LSM-Tree write amplification briefly.",
+            "Which one fits write-heavy time-series ingestion better, and why?",
+            "An LSM-Tree fits write-heavy time-series ingestion better because sequential memtable flushes and append-only SSTables avoid random in-place page writes, sustaining much higher ingest throughput.",
+        ),
+        (
+            "You are a coding assistant with access to read_file, edit, grep, glob, and bash tools.",
+            "Which tool should be used to search file contents with a regex?",
+            "Which tool replaces an exact string in a file, and what happens if it is not unique?",
+            "The edit tool replaces an exact string in a file. If the target string appears more than once and is not unique, the edit tool fails with an error so you can provide more surrounding context.",
+        ),
+    ];
+
+    let encoded: Vec<(Vec<u32>, Vec<u32>, Vec<u32>)> = {
+        let tok = eng.tokenizer().unwrap();
+        cases
+            .iter()
+            .enumerate()
+            .map(|(ci, (role, q1, q2, ans2))| {
+                let ctx = long_text(ci + 10, 90);
+                let turn1 = format!(
+                    "<|im_start|>system\n{role}\n\nReference notes:\n{ctx}<|im_end|>\n<|im_start|>user\n{q1}<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+                );
+                let p1 = tok.encode_ids(&turn1).unwrap();
+                let tail2 = tok
+                    .encode_ids(&format!(
+                        "<|im_end|>\n<|im_start|>user\n{q2}<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+                    ))
+                    .unwrap();
+                let cont2 = tok.encode_ids(ans2).unwrap();
+                (p1, tail2, cont2)
+            })
+            .collect()
+    };
+
+    let mut total_kld = 0.0f64;
+    let mut top1_hits = 0usize;
+    let mut total_steps = 0usize;
+    let mut nll_cold = 0.0f64;
+    let mut nll_warm = 0.0f64;
+    let mut live_restore_max_kld = 0.0f64;
+    let mut split_kld = 0.0f64;
+    let mut split_top1 = 0usize;
+    let mut nll_split = 0.0f64;
+    let mut c512_kld = 0.0f64;
+    let mut c512_top1 = 0usize;
+    let mut nll_c512 = 0.0f64;
+
+    for (ci, (p1, tail2, cont2)) in encoded.iter().enumerate() {
+        // Turn 1 in Fast mode (writes chunk, prompt-end, and post-reply snapshots).
+        eng.set_prefix_cache_mode(PrefixCacheMode::Fast);
+        let reply1 = greedy(&mut eng, p1, 24);
+        let mut p2 = p1.clone();
+        p2.extend_from_slice(&reply1);
+        p2.extend_from_slice(tail2);
+
+        // Cold reference on fixed continuation.
+        eng.set_prefix_cache_mode(PrefixCacheMode::Off);
+        let (cold_logits, c_hit) = eval_continuation_logits(&mut eng, &p2, cont2);
+        assert_eq!(c_hit, 0);
+
+        // Warm Fast mode: run turn 1, then evaluate turn 2 from post-reply snapshot.
+        eng.set_prefix_cache_mode(PrefixCacheMode::Fast);
+        let _ = greedy(&mut eng, p1, 24);
+        let (warm_logits, w_hit) = eval_continuation_logits(&mut eng, &p2, cont2);
+        assert!(
+            w_hit >= p1.len() && w_hit < p2.len(),
+            "case {ci}: expected junction/post-reply hit, got {w_hit} (p1={} p2={})",
+            p1.len(),
+            p2.len()
+        );
+
+        // On case 0, also verify snapshot+restore is bit-exact (0.0 KLD) vs live continuation.
+        if ci == 0 {
+            eng.set_prefix_cache_mode(PrefixCacheMode::Off);
+            let _ = greedy(&mut eng, p1, 24);
+            let mut live_l = eng.forward_logits(&p2[w_hit..]).expect("live forward");
+            for (s, &tid) in cont2.iter().enumerate() {
+                let (llp, _) = log_softmax_and_argmax(&live_l);
+                let (wlp, _) = log_softmax_and_argmax(&warm_logits[s]);
+                live_restore_max_kld = live_restore_max_kld.max(kld_nats(&llp, &wlp));
+                if s + 1 < cont2.len() {
+                    live_l = eng.forward_logits(&[tid]).expect("live step");
+                }
+            }
+        }
+
+        // Cold-vs-cold baselines with prefix cache OFF:
+        // (1) Pure chunk split at w_hit (no snapshot, no decode tokens in between).
+        let split_logits = eval_continuation_chunked_cold(&mut eng, &p2, cont2, &[w_hit]);
+        // (2) Fixed 512-token chunks vs default 2048-token chunks.
+        let mut c512_splits = Vec::new();
+        let mut pos = 512usize;
+        while pos < p2.len() {
+            c512_splits.push(pos);
+            pos += 512;
+        }
+        let c512_logits = eval_continuation_chunked_cold(&mut eng, &p2, cont2, &c512_splits);
+
+        let mut c_kld = 0.0f64;
+        let mut c_top1 = 0usize;
+        let mut cs_kld = 0.0f64;
+        let mut cs_top1 = 0usize;
+        let mut c5_kld = 0.0f64;
+        let mut c5_top1 = 0usize;
+        for (idx, &tid) in cont2.iter().enumerate() {
+            let (clp, carg) = log_softmax_and_argmax(&cold_logits[idx]);
+            let (wlp, warg) = log_softmax_and_argmax(&warm_logits[idx]);
+            let (slp, sarg) = log_softmax_and_argmax(&split_logits[idx]);
+            let (c5lp, c5arg) = log_softmax_and_argmax(&c512_logits[idx]);
+            let kl = kld_nats(&clp, &wlp);
+            let skl = kld_nats(&clp, &slp);
+            let c5kl = kld_nats(&clp, &c5lp);
+            c_kld += kl;
+            total_kld += kl;
+            cs_kld += skl;
+            split_kld += skl;
+            c5_kld += c5kl;
+            c512_kld += c5kl;
+            nll_cold += -(clp[tid as usize] as f64);
+            nll_warm += -(wlp[tid as usize] as f64);
+            nll_split += -(slp[tid as usize] as f64);
+            nll_c512 += -(c5lp[tid as usize] as f64);
+            if carg == warg {
+                c_top1 += 1;
+                top1_hits += 1;
+            }
+            if carg == sarg {
+                cs_top1 += 1;
+                split_top1 += 1;
+            }
+            if carg == c5arg {
+                c5_top1 += 1;
+                c512_top1 += 1;
+            }
+            total_steps += 1;
+        }
+        let n_t = cont2.len() as f64;
+        eprintln!(
+            "  case {ci}: p1={} p2={} hit={w_hit} toks={} | warm_fast kld={:.5} top1={:.1}% | cold_split kld={:.5} top1={:.1}% | cold_512 kld={:.5} top1={:.1}%",
+            p1.len(),
+            p2.len(),
+            cont2.len(),
+            c_kld / n_t,
+            100.0 * c_top1 as f64 / n_t,
+            cs_kld / n_t,
+            100.0 * cs_top1 as f64 / n_t,
+            c5_kld / n_t,
+            100.0 * c5_top1 as f64 / n_t,
+        );
+    }
+
+    let mean_kld = total_kld / total_steps as f64;
+    let top1_pct = 100.0 * top1_hits as f64 / total_steps as f64;
+    let ppl_cold = (nll_cold / total_steps as f64).exp();
+    let ppl_warm = (nll_warm / total_steps as f64).exp();
+    let ppl_ratio = ppl_warm / ppl_cold;
+    let split_mean_kld = split_kld / total_steps as f64;
+    let split_top1_pct = 100.0 * split_top1 as f64 / total_steps as f64;
+    let ppl_split = (nll_split / total_steps as f64).exp();
+    let c512_mean_kld = c512_kld / total_steps as f64;
+    let c512_top1_pct = 100.0 * c512_top1 as f64 / total_steps as f64;
+    let ppl_c512 = (nll_c512 / total_steps as f64).exp();
+    eprintln!(
+        "fast warm-vs-cold OVERALL: steps={total_steps} mean_kld={mean_kld:.6} top1={top1_pct:.2}% ({top1_hits}/{total_steps}) ppl_cold={ppl_cold:.4} ppl_warm={ppl_warm:.4} ppl_ratio={ppl_ratio:.5} live_vs_restore_max_kld={live_restore_max_kld:.10}"
+    );
+    eprintln!(
+        "cold-split-at-hit OVERALL: steps={total_steps} mean_kld={split_mean_kld:.6} top1={split_top1_pct:.2}% ({split_top1}/{total_steps}) ppl_split={ppl_split:.4} ppl_ratio={:.5}",
+        ppl_split / ppl_cold
+    );
+    eprintln!(
+        "cold-chunk-512    OVERALL: steps={total_steps} mean_kld={c512_mean_kld:.6} top1={c512_top1_pct:.2}% ({c512_top1}/{total_steps}) ppl_c512={ppl_c512:.4} ppl_ratio={:.5}",
+        ppl_c512 / ppl_cold
+    );
+    assert!(
+        live_restore_max_kld < 1e-7,
+        "snapshot restore differed from live continuation: max_kld={live_restore_max_kld}"
+    );
+    assert!(
+        ppl_ratio <= 1.010,
+        "warm-vs-cold PPL ratio {ppl_ratio:.5} exceeds 1.010"
+    );
+    assert!(
+        mean_kld <= split_mean_kld + 0.02,
+        "warm-vs-cold KLD {mean_kld:.6} exceeds cold-split baseline {split_mean_kld:.6} + 0.02"
+    );
+    assert!(
+        top1_pct >= 85.0,
+        "warm-vs-cold Top-1 {top1_pct:.2}% below 85.0%"
+    );
 }

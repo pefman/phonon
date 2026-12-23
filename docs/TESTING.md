@@ -101,7 +101,7 @@ systemd-run --user --scope --slice=background.slice \
 ### Cold vs warm (prompt-prefix cache)
 
 - **Cold rows (headline table):** `pp512`, `tg128`, `pp2048`, `pp8192`, `tg128@d8192` and `chat-1k/256` always run with the prompt-prefix cache off (`bench.py` passes `--prefix-cache off` when the server supports it), because the suite repeats identical prompts. These numbers measure full prefill and stay comparable with older releases.
-- **Warm rows:** the standard suite then starts a second server pass with `--prefix-cache on` and reports `warm-8k+turn/64` and `warm-28k+turn/64`, labeled **warm (prefix cached)**: a shared ~8K / ~28K-token system prompt followed by a different short user turn per request (agent-style follow-ups). Each row shows prompt tokens, `cached_tok` (from `usage.prompt_tokens_details.cached_tokens`), the cold TTFT of the first request and the warm TTFT p50/p99 of the follow-ups.
+- **Warm rows:** the standard suite then starts a second server pass with `--prefix-cache fast` (the server default; `--prefix-cache exact` restricts restores to chunk-aligned boundaries for bit-exact cold parity) and reports `warm-8k+turn/64` and `warm-28k+turn/64`, labeled **warm (prefix cached)**: a shared ~8K / ~28K-token system prompt followed by a different short user turn per request (agent-style follow-ups). Each row shows prompt tokens, `cached_tok` (from `usage.prompt_tokens_details.cached_tokens`), the cold TTFT of the first request and the warm TTFT p50/p99 of the follow-ups.
 - **Older binaries** without the `--prefix-cache` flag skip the warm rows; never compare a warm row with a cold row as if they were the same workload.
 
 ## 6. Agent harness gate (advisory in v0.5.1)
@@ -144,6 +144,19 @@ Verified in `xtask/src/quality.rs` (`cargo xtask quality [--v1 PATH] [--v2 PATH]
   - *Full Format v2 compact pack (`INT8_ROW` dense + `FP8_E4M3_ROW` HC + `IQ4_NL` PLE):* KLD `0.0466-0.0470`, Top-1 `94.57-94.61%`, PPL ratio `0.9922-0.9936` - right on the harmless 1-ULP control floor with slightly better perplexity than v1.
 - **Gate Q2 (Greedy task-accuracy check):** Evaluates 30 fixed greedy tasks (`tests/quality/tasks.json`: 12 arithmetic, 10 logic/reasoning, 8 code tracing & Python assert tasks) on both Format v1 and Format v2 with thinking disabled:
   - **Pass rule:** `v2_correct >= v1_correct - 1` (v2 accuracy must match v1 within at most 1 item).
+
+## 6d. Prompt-prefix cache gates (`--prefix-cache`)
+
+Verified in `phonon-engine/tests/prefix_cache.rs` (run serially under `/tmp/phonon-gpu.lock` with `cargo test --release -p phonon-engine --test prefix_cache -- --ignored --nocapture --test-threads=1`):
+
+- **Exact mode (`--prefix-cache exact`):** `prefix_cache_exact_dflash_off` and `prefix_cache_exact_dflash_on` verify that chunk-aligned restores produce greedy output 100% token-identical to `--prefix-cache off` with DFlash off and on.
+- **Fast mode (`--prefix-cache fast`, default):** `prefix_cache_fast_warm_vs_cold_quality` snapshots at chunk boundaries, prompt ends, and after replies across 6 multi-turn prompts (284 reference continuation tokens):
+  - **Snapshot/restore exactness:** restoring a post-reply snapshot must be bit-identical to continuing live in VRAM (`live_vs_restore_max_kld < 1e-7`; measured `0.0000000000`).
+  - **Quality vs cold prefill (PPL-based criterion):** splitting a prompt mid-chunk changes per-chunk activation quantization scales across 40 MoE layers, producing the same rounding noise as two cold runs with `--prefix-cache off` that differ only in chunk split or chunk size:
+    - *Warm fast vs cold (`chunk=2048`):* mean KLD `0.1000`, Top-1 `89.08%`, PPL ratio `0.9993`.
+    - *Cold split at the exact same boundary (`--prefix-cache off`):* mean KLD `0.1072`, Top-1 `89.79%`, PPL ratio `0.9920`.
+    - *Cold `chunk=512` vs `chunk=2048` (`--prefix-cache off`):* mean KLD `0.0898`, Top-1 `88.03%`, PPL ratio `0.9823`.
+  - **Gate thresholds:** `live_vs_restore_max_kld < 1e-7`, `PPL_warm / PPL_cold <= 1.010`, and `mean_kld <= cold_split_kld + 0.02`.
 
 ## 7. Governance & decision log
 

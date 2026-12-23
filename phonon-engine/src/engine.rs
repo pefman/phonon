@@ -238,6 +238,58 @@ fn prefill_spans(prompt_ids: &[u32], start: usize, chunk: usize) -> Vec<&[u32]> 
     out
 }
 
+/// Prompt-prefix cache mode across consecutive solo requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefixCacheMode {
+    /// Disabled: every request prefills from scratch.
+    Off,
+    /// Chunk-aligned snapshots only: bit-identical to cold prefill.
+    Exact,
+    /// Chunk-aligned plus exact prompt-end and post-reply snapshots (default):
+    /// follow-up turns prefill only their newly added tokens.
+    #[default]
+    Fast,
+}
+
+impl PrefixCacheMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fast" | "on" | "1" | "true" => Some(Self::Fast),
+            "exact" => Some(Self::Exact),
+            "off" | "0" | "false" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Exact => "exact",
+            Self::Fast => "fast",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn from_env() -> Self {
+        let mut mode = std::env::var("PHONON_PREFIX_CACHE")
+            .ok()
+            .and_then(|v| Self::parse(&v))
+            .unwrap_or(Self::Fast);
+        // Debug override kept for bisecting exact vs fast behavior.
+        if mode.is_enabled() {
+            match std::env::var("PHONON_PREFIX_EXACT").ok().as_deref() {
+                Some("1" | "on" | "true") => mode = Self::Exact,
+                Some("0" | "off" | "false") => mode = Self::Fast,
+                _ => {}
+            }
+        }
+        mode
+    }
+}
+
 fn env_flag(name: &str, default: bool) -> bool {
     match std::env::var(name).ok().as_deref() {
         Some("0" | "off" | "false") => false,
@@ -246,17 +298,12 @@ fn env_flag(name: &str, default: bool) -> bool {
     }
 }
 
-/// Exact mode (default): restore only at prefill-chunk multiples, so the remaining chunk
-/// partition (and with it every per-chunk activation scale) matches a cold run bit for bit.
-/// PHONON_PREFIX_EXACT=0 also snapshots at the exact prompt end and after the reply and
-/// restores from any boundary: follow-ups prefill only their new tokens, but results are no
-/// longer bit-identical to a cold run (same numerics class as a different chunk size).
-fn prefix_exact() -> bool {
-    env_flag("PHONON_PREFIX_EXACT", true)
-}
-
-fn prefix_restorable(boundary: usize, chunk: usize) -> bool {
-    boundary.is_multiple_of(chunk) || !prefix_exact()
+fn prefix_restorable(boundary: usize, chunk: usize, mode: PrefixCacheMode) -> bool {
+    match mode {
+        PrefixCacheMode::Off => false,
+        PrefixCacheMode::Exact => boundary.is_multiple_of(chunk),
+        PrefixCacheMode::Fast => true,
+    }
 }
 
 fn prefix_trace() -> bool {
@@ -325,7 +372,7 @@ pub struct Engine {
     dflash_t1_samples: usize,
     /// Prompt-prefix cache (slot 0, solo generation path).
     prefix_cache: PrefixCache,
-    prefix_cache_enabled: bool,
+    prefix_cache_mode: PrefixCacheMode,
     /// Tokens served from the prefix cache by the most recent solo generation.
     prefix_hit: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     prefix_last_usable: bool,
@@ -959,9 +1006,7 @@ impl Engine {
             dflash_t1_ms_ema: 0.0,
             dflash_t1_samples: 0,
             prefix_cache: PrefixCache::default(),
-            prefix_cache_enabled: std::env::var("PHONON_PREFIX_CACHE")
-                .map(|v| v != "0" && v != "off")
-                .unwrap_or(true),
+            prefix_cache_mode: PrefixCacheMode::from_env(),
             prefix_hit: Default::default(),
             prefix_last_usable: false,
         };
@@ -1149,17 +1194,29 @@ impl Engine {
         self.opts.max_running
     }
 
-    /// Enable or disable the prompt-prefix cache (on by default; env PHONON_PREFIX_CACHE=off).
-    pub fn set_prefix_cache(&mut self, enabled: bool) {
-        self.prefix_cache_enabled = enabled;
-        if !enabled {
+    /// Configure the prompt-prefix cache mode (default: Fast; env PHONON_PREFIX_CACHE=fast|exact|off).
+    pub fn set_prefix_cache_mode(&mut self, mode: PrefixCacheMode) {
+        self.prefix_cache_mode = mode;
+        if !mode.is_enabled() {
             self.prefix_cache.invalidate();
             self.prefix_cache.free.clear();
         }
     }
 
+    pub fn prefix_cache_mode(&self) -> PrefixCacheMode {
+        self.prefix_cache_mode
+    }
+
+    pub fn set_prefix_cache(&mut self, enabled: bool) {
+        self.set_prefix_cache_mode(if enabled {
+            PrefixCacheMode::Fast
+        } else {
+            PrefixCacheMode::Off
+        });
+    }
+
     pub fn prefix_cache_enabled(&self) -> bool {
-        self.prefix_cache_enabled
+        self.prefix_cache_mode.is_enabled()
     }
 
     /// Shared counter holding the prompt tokens served from the prefix cache by the
@@ -1185,11 +1242,12 @@ impl Engine {
         let mut cache = std::mem::take(&mut self.prefix_cache);
         self.reset_state();
         let mut start = 0usize;
-        if usable && self.prefix_cache_enabled {
+        let mode = self.prefix_cache_mode;
+        if usable && mode.is_enabled() {
             let common = common_prefix_len(&cache.tokens, prompt);
             cache.truncate(common);
             if let Some(i) = cache.snaps.iter().rposition(|s| {
-                s.boundary < prompt.len() && prefix_restorable(s.boundary, self.prefill_chunk)
+                s.boundary < prompt.len() && prefix_restorable(s.boundary, self.prefill_chunk, mode)
             }) {
                 let tr = Instant::now();
                 if let Err(e) = self.prefix_restore(&cache.snaps[i]) {
@@ -1269,7 +1327,7 @@ impl Engine {
     /// Allocation failure only skips the snapshot (the cache is an optimization).
     fn prefix_snapshot(&mut self, boundary: usize) -> EngineResult<()> {
         let max_snaps = prefix_cache_max_snaps();
-        if !self.prefix_cache_enabled || max_snaps == 0 {
+        if !self.prefix_cache_mode.is_enabled() || max_snaps == 0 {
             return Ok(());
         }
         if self
@@ -1388,6 +1446,50 @@ impl Engine {
     /// Reset all recurrent (GDN, PLE) and KV-cache states for all slots.
     /// Run a teacher-forced forward pass on token_ids and return the final-token
     /// full-vocabulary FP32 logits ([vocab_size]).
+    /// Reset slot 0, restore the deepest cached prefix snapshot for `prompt_ids` according to
+    /// `prefix_cache_mode`, prefill the remaining tokens, snapshot eligible boundaries, and
+    /// return the final-token logits. Useful for teacher-forced warm-vs-cold logit checks.
+    pub fn prefill_prompt_logits(&mut self, prompt_ids: &[u32]) -> EngineResult<Vec<f32>> {
+        if prompt_ids.is_empty() {
+            return Err(EngineError::Invalid("empty prompt".into()));
+        }
+        let usable = self.chain_ws.is_some()
+            && self.expert_pool.is_some()
+            && self.slots[0].ple_state_gpu.is_some()
+            && self.ple_weights_gpu.is_some()
+            && self.gdn_ws.is_some()
+            && self.qsa_ws.is_some()
+            && self.moe_ws.is_some()
+            && self.hc_ws.is_some();
+        let start = self.prefix_begin(prompt_ids, usable)?;
+        let chunks = prefill_spans(prompt_ids, start, self.prefill_chunk);
+        let mut hooks = HookBus::disabled();
+        let mut chunk_end = start;
+        let mut last_logits = Vec::new();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            let is_last = ci + 1 == chunks.len();
+            if usable {
+                let mode = if is_last {
+                    ChainOutMode::LastToken { fast_greedy: false }
+                } else {
+                    ChainOutMode::SkipLogits
+                };
+                let (out, _) = self.forward_chunk_chained_ex(0, chunk, &mut hooks, false, mode)?;
+                if let ForwardOut::Logits(l) = out {
+                    last_logits = l;
+                }
+            } else {
+                let (l, _) = self.forward_chunk(chunk, &mut hooks, false)?;
+                last_logits = l;
+            }
+            chunk_end += chunk.len();
+            if usable && prefix_restorable(chunk_end, self.prefill_chunk, self.prefix_cache_mode) {
+                self.prefix_snapshot(chunk_end)?;
+            }
+        }
+        Ok(last_logits)
+    }
+
     pub fn forward_logits(&mut self, token_ids: &[u32]) -> EngineResult<Vec<f32>> {
         let mut hooks = HookBus::default();
         let (logits, _) = self.forward_chunk(token_ids, &mut hooks, false)?;
@@ -4038,7 +4140,7 @@ impl Engine {
                 g.prefill_ms
             );
         }
-        if self.prefix_last_usable && !prefix_exact() {
+        if self.prefix_last_usable && self.prefix_cache_mode == PrefixCacheMode::Fast {
             let pos = self.slots[0].pos_cursor;
             if pos > prompt_ids.len() && pos <= prompt_ids.len() + g.token_ids.len() {
                 let mut toks = prompt_ids.to_vec();
@@ -4107,7 +4209,7 @@ impl Engine {
             && !hooks.is_enabled()
             && !gen_opts.record_routed_experts;
         let start = self.prefix_begin(prompt_ids, prefix_usable)?;
-        self.prefix_last_usable = prefix_usable && self.prefix_cache_enabled;
+        self.prefix_last_usable = prefix_usable && self.prefix_cache_mode.is_enabled();
         if start > 0
             && let Some(p) = &self.prefill_progress
         {
@@ -4179,7 +4281,7 @@ impl Engine {
             }
             chunk_end += chunk.len();
             let end = chunk_end;
-            if prefix_usable && prefix_restorable(end, self.prefill_chunk) {
+            if prefix_usable && prefix_restorable(end, self.prefill_chunk, self.prefix_cache_mode) {
                 self.prefix_snapshot(end)?;
             }
         }
@@ -5122,7 +5224,7 @@ impl Engine {
             }
             chunk_end += chunk.len();
             let end = chunk_end;
-            if prefix_usable && prefix_restorable(end, self.prefill_chunk) {
+            if prefix_usable && prefix_restorable(end, self.prefill_chunk, self.prefix_cache_mode) {
                 self.prefix_snapshot(end)?;
             }
         }

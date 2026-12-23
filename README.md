@@ -89,6 +89,7 @@ The source checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/n
 - **Blackwell first.** The MoE and attention hot path is hand-written CUDA for sm_120. Dense prefill GEMMs run as INT8 W8A8 on Blackwell tensor cores (cuBLASLt).
 - **Measured speed.** Each version appends a benchmark log under [docs/benchmarks/](docs/benchmarks/). Each optimization ships with the delta it actually measured.
 - **DFlash 2 speculative decoding, on by default.** On Format v2 packs a small bundled drafter proposes 4 tokens at a time and the model checks them in one pass. Greedy output is identical to normal decoding, and it switches back to one-token decoding when guessing does not pay off. `--dflash off` disables it.
+- **Prompt-prefix caching, fast mode on by default.** Consecutive turns that share a prompt prefix restore the saved recurrent and KV state from pinned host RAM and prefill only the newly added tokens. `--prefix-cache fast` (default) snapshots at chunk boundaries, prompt ends, and after replies for minimum follow-up TTFT; `--prefix-cache exact` restricts restores to chunk boundaries for bit-identical cold parity; `--prefix-cache off` disables it.
 - **One open format at runtime.** The engine reads `.phonon` packs only. Safetensors is an import source. There is no GGUF runtime. The current spec is [docs/spec/phonon-format-v2.md](docs/spec/phonon-format-v2.md) (CC-BY-4.0): sectioned, dual-hash (BLAKE3 and SHA-256), expert-aware.
 
 Text only, one GPU, Linux only.
