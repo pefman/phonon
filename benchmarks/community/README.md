@@ -6,4 +6,5 @@ Aggregated results from community submissions passing all correctness checks (pr
 
 | GPU | Release | N | tg128 (tok/s) | tg128@d8192 (tok/s) | chat-1k/256 (tok/s) | chat TTFT p50 (ms) | pp2048 (tok/s) | c=4 agg (tok/s) | VRAM experts % | RAM channels |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| NVIDIA GeForce RTX 5090 (`rtx-5090-32gb`) | v2.0.0 | 1 | 115.1 | 115.2 | 129.5 | 193.4 | 5948 | 218.3 | 100.0% | unknown |
 | NVIDIA GeForce RTX 5080 (`rtx-5080-16gb`) | v2.0.0 | 1 | 111.8 | 97.6 | 99.6 | 436.1 | 3163 | 133.6 | 48.7% | unknown |
