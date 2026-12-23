@@ -201,25 +201,28 @@ __global__ void gdn_decode_split_kernel_128(
     int num_k_heads,
     int num_v_heads
 ) {
+    // 128B full-cache-line float4 coalesced decode: grid = (num_v_heads, 4), block = 256.
+    // Each CTA handles 32 columns (8 float4s = 128B/row) x 128 rows; each thread owns 4 float4s.
     const int hv = blockIdx.x;
-    const int split = blockIdx.y; // 0..7
+    const int split = blockIdx.y; // 0..3
     const int tid = threadIdx.x;  // 0..255
     if (hv >= num_v_heads) return;
 
-    const int col_local = tid & 15; // 0..15
-    const int rg = tid >> 4;        // 0..15 (row group)
-    const int j = split * 16 + col_local;
+    const int col4 = tid & 7;     // 0..7 (8 float4s = 32 cols = 128B)
+    const int rg = tid >> 3;      // 0..31 (32 row groups, stride 32 -> 4 rows/thread)
+    const int warp = tid >> 5;    // 0..7
+    const int lane = tid & 31;    // 0..31
 
     const int heads_per_k = num_v_heads / num_k_heads;
     const int hk = hv / heads_per_k;
     const int q_size = num_k_heads * 128;
 
-    float* s_base = ssm_state + (size_t)hv * (128 * 128);
-    float s_raw[8];
+    float4* s_base4 = reinterpret_cast<float4*>(ssm_state + (size_t)hv * (128 * 128));
+    const int j4_off = split * 8 + col4;
+    float4 s_raw[4];
     #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        int i = rg + r * 16;
-        s_raw[r] = s_base[i * 128 + j];
+    for (int r = 0; r < 4; ++r) {
+        s_raw[r] = s_base4[(rg + r * 32) * 32 + j4_off];
     }
     pdl_wait();
 
@@ -227,8 +230,8 @@ __global__ void gdn_decode_split_kernel_128(
     __shared__ float sh_k[128];
     __shared__ float sh_qss[4];
     __shared__ float sh_kss[4];
-    __shared__ float sh_red[16][17];
-    __shared__ float sh_delta[16];
+    __shared__ float4 sh_red4[8][8];
+    __shared__ float4 sh_delta4[8];
     __shared__ float sh_decay;
     __shared__ float sh_beta;
 
@@ -268,49 +271,94 @@ __global__ void gdn_decode_split_kernel_128(
     __syncthreads();
 
     const float decay = sh_decay;
-
-    float s_reg[8];
-    float v_pred_part = 0.0f;
+    float4 vp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        int i = rg + r * 16;
-        float s = s_raw[r] * decay;
-        s_reg[r] = s;
-        v_pred_part += s * sh_k[i];
+    for (int r = 0; r < 4; ++r) {
+        const int i = rg + r * 32;
+        const float ki = sh_k[i];
+        s_raw[r].x *= decay;
+        s_raw[r].y *= decay;
+        s_raw[r].z *= decay;
+        s_raw[r].w *= decay;
+        vp.x = fmaf(s_raw[r].x, ki, vp.x);
+        vp.y = fmaf(s_raw[r].y, ki, vp.y);
+        vp.z = fmaf(s_raw[r].z, ki, vp.z);
+        vp.w = fmaf(s_raw[r].w, ki, vp.w);
     }
-    sh_red[rg][col_local] = v_pred_part;
-    __syncthreads();
 
-    if (rg == 0) {
-        float v_pred = 0.0f;
-        #pragma unroll
-        for (int r = 0; r < 16; ++r) {
-            v_pred += sh_red[r][col_local];
-        }
-        float vj = qkv_act[2 * q_size + hv * 128 + j];
-        sh_delta[col_local] = sh_beta * (vj - v_pred);
-    }
-    __syncthreads();
-
-    const float delta = sh_delta[col_local];
-    float o_part = 0.0f;
+    // Reduce 4 rows per warp (stride 8 lanes per col4).
     #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        int i = rg + r * 16;
-        float s = s_reg[r] + sh_k[i] * delta;
-        s_base[i * 128 + j] = s;
-        o_part += s * sh_q[i];
+    for (int off = 16; off >= 8; off >>= 1) {
+        vp.x += __shfl_down_sync(0xFFFFFFFFu, vp.x, off);
+        vp.y += __shfl_down_sync(0xFFFFFFFFu, vp.y, off);
+        vp.z += __shfl_down_sync(0xFFFFFFFFu, vp.z, off);
+        vp.w += __shfl_down_sync(0xFFFFFFFFu, vp.w, off);
     }
-    sh_red[rg][col_local] = o_part;
+    if (lane < 8) sh_red4[warp][lane] = vp;
     __syncthreads();
 
-    if (rg == 0) {
-        float o_j = 0.0f;
+    if (tid < 8) {
+        float4 v_pred = sh_red4[0][tid];
         #pragma unroll
-        for (int r = 0; r < 16; ++r) {
-            o_j += sh_red[r][col_local];
+        for (int w = 1; w < 8; ++w) {
+            float4 t = sh_red4[w][tid];
+            v_pred.x += t.x;
+            v_pred.y += t.y;
+            v_pred.z += t.z;
+            v_pred.w += t.w;
         }
-        out[hv * 128 + j] = o_j;
+        const float4* v4 = reinterpret_cast<const float4*>(qkv_act + 2 * q_size + hv * 128);
+        const float4 vj = v4[split * 8 + tid];
+        const float beta = sh_beta;
+        sh_delta4[tid] = make_float4(
+            beta * (vj.x - v_pred.x),
+            beta * (vj.y - v_pred.y),
+            beta * (vj.z - v_pred.z),
+            beta * (vj.w - v_pred.w)
+        );
+    }
+    __syncthreads();
+
+    const float4 d = sh_delta4[col4];
+    float4 op = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int i = rg + r * 32;
+        const float ki = sh_k[i];
+        const float qi = sh_q[i];
+        s_raw[r].x = fmaf(ki, d.x, s_raw[r].x);
+        s_raw[r].y = fmaf(ki, d.y, s_raw[r].y);
+        s_raw[r].z = fmaf(ki, d.z, s_raw[r].z);
+        s_raw[r].w = fmaf(ki, d.w, s_raw[r].w);
+        s_base4[i * 32 + j4_off] = s_raw[r];
+        op.x = fmaf(s_raw[r].x, qi, op.x);
+        op.y = fmaf(s_raw[r].y, qi, op.y);
+        op.z = fmaf(s_raw[r].z, qi, op.z);
+        op.w = fmaf(s_raw[r].w, qi, op.w);
+    }
+
+    #pragma unroll
+    for (int off = 16; off >= 8; off >>= 1) {
+        op.x += __shfl_down_sync(0xFFFFFFFFu, op.x, off);
+        op.y += __shfl_down_sync(0xFFFFFFFFu, op.y, off);
+        op.z += __shfl_down_sync(0xFFFFFFFFu, op.z, off);
+        op.w += __shfl_down_sync(0xFFFFFFFFu, op.w, off);
+    }
+    if (lane < 8) sh_red4[warp][lane] = op;
+    __syncthreads();
+
+    if (tid < 8) {
+        float4 oj = sh_red4[0][tid];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            float4 t = sh_red4[w][tid];
+            oj.x += t.x;
+            oj.y += t.y;
+            oj.z += t.z;
+            oj.w += t.w;
+        }
+        float4* o4 = reinterpret_cast<float4*>(out + hv * 128);
+        o4[split * 8 + tid] = oj;
     }
     pdl_trigger();
 }
@@ -333,13 +381,14 @@ __global__ void gdn_decode_split_seq_kernel_128(
     int write_state
 ) {
     const int hv = blockIdx.x;
-    const int split = blockIdx.y;
-    const int tid = threadIdx.x;
+    const int split = blockIdx.y; // 0..3
+    const int tid = threadIdx.x;  // 0..255
     if (hv >= num_v_heads) return;
 
-    const int col_local = tid & 15;
-    const int rg = tid >> 4;
-    const int j = split * 16 + col_local;
+    const int col4 = tid & 7;
+    const int rg = tid >> 3;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
 
     const int heads_per_k = num_v_heads / num_k_heads;
     const int hk = hv / heads_per_k;
@@ -347,22 +396,23 @@ __global__ void gdn_decode_split_seq_kernel_128(
     const size_t qkv_dim = static_cast<size_t>(2 * q_size + num_v_heads * 128);
     const size_t v_dim = static_cast<size_t>(num_v_heads) * 128;
 
+    float4* s_base4 = reinterpret_cast<float4*>(ssm_state + (size_t)hv * (128 * 128));
+    const int j4_off = split * 8 + col4;
+    float4 s_reg[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        s_reg[r] = s_base4[(rg + r * 32) * 32 + j4_off];
+    }
+    pdl_wait();
+
     __shared__ float sh_q[128];
     __shared__ float sh_k[128];
     __shared__ float sh_qss[4];
     __shared__ float sh_kss[4];
-    __shared__ float sh_red[16][17];
-    __shared__ float sh_delta[16];
+    __shared__ float4 sh_red4[8][8];
+    __shared__ float4 sh_delta4[8];
     __shared__ float sh_decay;
     __shared__ float sh_beta;
-
-    float* s_base = ssm_state + (size_t)hv * (128 * 128);
-    float s_reg[8];
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        int i = rg + r * 16;
-        s_reg[r] = s_base[i * 128 + j];
-    }
 
     const float neg_exp_alog = (tid == 0) ? -(float)exp((double)a_log[hv]) : 0.0f;
     const float dt_b = (tid == 0) ? dt_bias[hv] : 0.0f;
@@ -404,47 +454,90 @@ __global__ void gdn_decode_split_seq_kernel_128(
         __syncthreads();
 
         const float decay = sh_decay;
-        float v_pred_part = 0.0f;
+        float4 vp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int i = rg + r * 16;
-            float s = s_reg[r] * decay;
-            s_reg[r] = s;
-            v_pred_part += s * sh_k[i];
+        for (int r = 0; r < 4; ++r) {
+            const int i = rg + r * 32;
+            const float ki = sh_k[i];
+            s_reg[r].x *= decay;
+            s_reg[r].y *= decay;
+            s_reg[r].z *= decay;
+            s_reg[r].w *= decay;
+            vp.x = fmaf(s_reg[r].x, ki, vp.x);
+            vp.y = fmaf(s_reg[r].y, ki, vp.y);
+            vp.z = fmaf(s_reg[r].z, ki, vp.z);
+            vp.w = fmaf(s_reg[r].w, ki, vp.w);
         }
-        sh_red[rg][col_local] = v_pred_part;
+        #pragma unroll
+        for (int off = 16; off >= 8; off >>= 1) {
+            vp.x += __shfl_down_sync(0xFFFFFFFFu, vp.x, off);
+            vp.y += __shfl_down_sync(0xFFFFFFFFu, vp.y, off);
+            vp.z += __shfl_down_sync(0xFFFFFFFFu, vp.z, off);
+            vp.w += __shfl_down_sync(0xFFFFFFFFu, vp.w, off);
+        }
+        if (lane < 8) sh_red4[warp][lane] = vp;
         __syncthreads();
 
-        if (rg == 0) {
-            float v_pred = 0.0f;
+        if (tid < 8) {
+            float4 v_pred = sh_red4[0][tid];
             #pragma unroll
-            for (int r = 0; r < 16; ++r) {
-                v_pred += sh_red[r][col_local];
+            for (int w = 1; w < 8; ++w) {
+                float4 t = sh_red4[w][tid];
+                v_pred.x += t.x;
+                v_pred.y += t.y;
+                v_pred.z += t.z;
+                v_pred.w += t.w;
             }
-            float vj = row[2 * q_size + hv * 128 + j];
-            sh_delta[col_local] = sh_beta * (vj - v_pred);
+            const float4* v4 = reinterpret_cast<const float4*>(row + 2 * q_size + hv * 128);
+            const float4 vj = v4[split * 8 + tid];
+            const float beta = sh_beta;
+            sh_delta4[tid] = make_float4(
+                beta * (vj.x - v_pred.x),
+                beta * (vj.y - v_pred.y),
+                beta * (vj.z - v_pred.z),
+                beta * (vj.w - v_pred.w)
+            );
         }
         __syncthreads();
 
-        const float delta = sh_delta[col_local];
-        float o_part = 0.0f;
+        const float4 d = sh_delta4[col4];
+        float4 op = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int i = rg + r * 16;
-            float s = s_reg[r] + sh_k[i] * delta;
-            s_reg[r] = s;
-            o_part += s * sh_q[i];
+        for (int r = 0; r < 4; ++r) {
+            const int i = rg + r * 32;
+            const float ki = sh_k[i];
+            const float qi = sh_q[i];
+            s_reg[r].x = fmaf(ki, d.x, s_reg[r].x);
+            s_reg[r].y = fmaf(ki, d.y, s_reg[r].y);
+            s_reg[r].z = fmaf(ki, d.z, s_reg[r].z);
+            s_reg[r].w = fmaf(ki, d.w, s_reg[r].w);
+            op.x = fmaf(s_reg[r].x, qi, op.x);
+            op.y = fmaf(s_reg[r].y, qi, op.y);
+            op.z = fmaf(s_reg[r].z, qi, op.z);
+            op.w = fmaf(s_reg[r].w, qi, op.w);
         }
         if (out != nullptr) {
-            sh_red[rg][col_local] = o_part;
+            #pragma unroll
+            for (int off = 16; off >= 8; off >>= 1) {
+                op.x += __shfl_down_sync(0xFFFFFFFFu, op.x, off);
+                op.y += __shfl_down_sync(0xFFFFFFFFu, op.y, off);
+                op.z += __shfl_down_sync(0xFFFFFFFFu, op.z, off);
+                op.w += __shfl_down_sync(0xFFFFFFFFu, op.w, off);
+            }
+            if (lane < 8) sh_red4[warp][lane] = op;
             __syncthreads();
-            if (rg == 0) {
-                float o_j = 0.0f;
+            if (tid < 8) {
+                float4 oj = sh_red4[0][tid];
                 #pragma unroll
-                for (int r = 0; r < 16; ++r) {
-                    o_j += sh_red[r][col_local];
+                for (int w = 1; w < 8; ++w) {
+                    float4 t = sh_red4[w][tid];
+                    oj.x += t.x;
+                    oj.y += t.y;
+                    oj.z += t.z;
+                    oj.w += t.w;
                 }
-                out[static_cast<size_t>(tok) * v_dim + hv * 128 + j] = o_j;
+                float4* o4 = reinterpret_cast<float4*>(out + static_cast<size_t>(tok) * v_dim + hv * 128);
+                o4[split * 8 + tid] = oj;
             }
         }
         __syncthreads();
@@ -452,14 +545,13 @@ __global__ void gdn_decode_split_seq_kernel_128(
 
     if (write_state) {
         #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int i = rg + r * 16;
-            s_base[i * 128 + j] = s_reg[r];
+        for (int r = 0; r < 4; ++r) {
+            s_base4[(rg + r * 32) * 32 + j4_off] = s_reg[r];
         }
     }
+    pdl_trigger();
 }
 
-// Companion gated RMSNorm for T == 1 decode (in-place on out[num_v_heads * 128]).
 __global__ void gdn_gated_rmsnorm_128_kernel(
     float* __restrict__ out,          // [T, num_v_heads * 128]
     const float* __restrict__ z_in,   // [T, num_v_heads * 128]
@@ -1398,7 +1490,7 @@ extern "C" int phonon_gdn_recurrence_gated_norm_dev(
     cudaStream_t st = static_cast<cudaStream_t>(stream);
 
     if (T == 1) {
-        dim3 grid(num_v_heads, 8);
+        dim3 grid(num_v_heads, 4);
         launch_pdl(
             gdn_decode_split_kernel_128, grid, dim3(256), 0, st,
             qkv_act, a_in, b_in, a_log, dt_bias, ssm_state, out,
@@ -1478,7 +1570,7 @@ extern "C" int phonon_gdn_recurrence_gated_norm_exact_dev(
     if (T <= 0) return 0;
     if (head_k_dim != 128 || head_v_dim != 128) return 1;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    dim3 grid(num_v_heads, 8);
+    dim3 grid(num_v_heads, 4);
     const size_t qkv_dim = static_cast<size_t>(2 * num_k_heads + num_v_heads) * 128;
     const size_t v_dim = static_cast<size_t>(num_v_heads) * 128;
     for (int tok = 0; tok < T; ++tok) {
@@ -1540,9 +1632,10 @@ extern "C" int phonon_gdn_recurrence_gated_norm_verify_ro_dev(
     if (T <= 0) return 0;
     if (head_k_dim != 128 || head_v_dim != 128) return 1;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    dim3 grid(num_v_heads, 8);
+    dim3 grid(num_v_heads, 4);
     const size_t v_dim = static_cast<size_t>(num_v_heads) * 128;
-    gdn_decode_split_seq_kernel_128<<<grid, 256, 0, st>>>(
+    launch_pdl(
+        gdn_decode_split_seq_kernel_128, grid, dim3(256), 0, st,
         qkv_act, a_in, b_in, a_log, dt_bias, const_cast<float*>(ssm_state), out,
         T, num_k_heads, num_v_heads, 0
     );
@@ -1571,7 +1664,7 @@ extern "C" int phonon_gdn_recurrence_commit_dev(
     if (T <= 0) return 0;
     if (head_k_dim != 128 || head_v_dim != 128) return 1;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    dim3 grid(num_v_heads, 8);
+    dim3 grid(num_v_heads, 4);
     gdn_decode_split_seq_kernel_128<<<grid, 256, 0, st>>>(
         qkv_act, a_in, b_in, a_log, dt_bias, ssm_state, nullptr,
         T, num_k_heads, num_v_heads, 1
