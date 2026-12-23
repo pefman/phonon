@@ -333,6 +333,7 @@ pub struct SeqSlot {
 }
 
 struct MacroPrefillWorkspace {
+    #[allow(dead_code)]
     max_tokens: usize,
     hidden_f32_dev: phonon_kernels::DeviceBuf, // [max_tokens, hc * h] FP32
     mlp_in_dev: phonon_kernels::DeviceBuf,     // [max_tokens, h] FP32
@@ -354,11 +355,8 @@ impl MacroPrefillWorkspace {
         })
     }
 
-    fn vram_mib(&self) -> usize {
-        (self.hidden_f32_dev.len_bytes()
-            + self.mlp_in_dev.len_bytes()
-            + self.moe_out_dev.len_bytes())
-        .div_ceil(MIB)
+    fn bytes_for(max_tokens: usize, hc: usize, h: usize) -> usize {
+        max_tokens * (hc + 2) * h * 4
     }
 }
 
@@ -380,7 +378,7 @@ pub struct Engine {
     qsa_ws: Option<QsaGpuWorkspace>,
     ple_weights_gpu: Option<PleWeightsGpu>,
     chain_ws: Option<ChainWorkspace>,
-    macro_ws: Option<MacroPrefillWorkspace>,
+    macro_max_tokens: usize,
     moe_ws: Option<MoeWorkspace>,
     hc_ws: Option<HcWorkspace>,
     linear_ws: Option<std::cell::RefCell<LinearWorkspace>>,
@@ -697,25 +695,23 @@ impl Engine {
             None
         };
 
-        let macro_ws = if chain_ws.is_some() {
-            let default_macro = if prefill_chunk >= 2048 { 4096 } else { 2048 };
+        let macro_max_tokens = if chain_ws.is_some() {
+            let default_macro = if prefill_chunk >= 2048 { 8192 } else { 2048 };
             let macro_max = std::env::var("PHONON_MACRO_CHUNK")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(default_macro);
             if macro_max > prefill_chunk {
-                Some(MacroPrefillWorkspace::new(
-                    macro_max,
-                    reg.dims.hc_count,
-                    reg.dims.hidden_size,
-                )?)
+                macro_max
             } else {
-                None
+                0
             }
         } else {
-            None
+            0
         };
-        let macro_ws_mib = macro_ws.as_ref().map(|m| m.vram_mib()).unwrap_or(0);
+        // MacroPrefillWorkspace is allocated ephemerally during multi-chunk prefill and freed
+        // before decode starts, so it consumes 0 MiB of persistent VRAM from the expert pool.
+        let macro_ws_mib = 0usize;
 
         let layout =
             ExpertSlotLayout::for_dims(reg.dims.hidden_size, reg.dims.moe_intermediate_size);
@@ -1040,7 +1036,7 @@ impl Engine {
             qsa_ws,
             ple_weights_gpu,
             chain_ws,
-            macro_ws,
+            macro_max_tokens,
             moe_ws,
             hc_ws,
             linear_ws,
@@ -1737,6 +1733,7 @@ impl Engine {
         chunks: &[&[u32]],
         out_mode: ChainOutMode,
         snap_boundaries: &[usize],
+        macro_ws: &mut MacroPrefillWorkspace,
     ) -> EngineResult<ForwardOut> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let fast_greedy = match out_mode {
@@ -1848,7 +1845,7 @@ impl Engine {
         }
 
         // Borrow disjoint fields of self cleanly.
-        let macro_ws = self.macro_ws.as_mut().expect("macro_ws");
+
         let chain = self.chain_ws.as_mut().expect("chain_ws");
         let hc_ws = self.hc_ws.as_mut().expect("hc_ws");
         let gdn_ws = self.gdn_ws.as_mut().expect("gdn_ws");
@@ -2544,11 +2541,37 @@ impl Engine {
     ) -> EngineResult<Option<(ForwardOut, Vec<Vec<Vec<u32>>>)>> {
         let mut last_out = ForwardOut::Logits(Vec::new());
         let mut routed_all: Vec<Vec<Vec<u32>>> = Vec::new();
-        let macro_max = self.macro_ws.as_ref().map(|m| m.max_tokens).unwrap_or(0);
-        let can_macro = macro_max > self.prefill_chunk
+        let can_macro_base = self.macro_max_tokens > self.prefill_chunk
+            && chunks.len() >= 2
             && !hooks.is_enabled()
             && !record_routed
             && self.prefix_cache_mode != PrefixCacheMode::Exact;
+
+        // Ephemerally allocate MacroPrefillWorkspace for the duration of this multi-chunk prefill
+        // only, leaving >=256 MiB VRAM headroom, then sync + free it before decode starts.
+        let (mut ephemeral_macro_ws, macro_max) = if can_macro_base {
+            let hc = self.reg.dims.hc_count;
+            let h = self.reg.dims.hidden_size;
+            let total_toks: usize = chunks.iter().map(|c| c.len()).sum();
+            let desired = self.macro_max_tokens.min(total_toks);
+            let free_vram = phonon_kernels::mem_get_info().map(|(f, _)| f).unwrap_or(0);
+            let headroom = 256 * MIB;
+            let budget = free_vram.saturating_sub(headroom);
+            let bytes_per_tok = MacroPrefillWorkspace::bytes_for(1, hc, h);
+            let max_fit = budget.checked_div(bytes_per_tok).unwrap_or(0).min(desired);
+            // Need enough capacity for at least the first two chunks to amortize experts.
+            let min_two = chunks[0].len() + chunks[1].len();
+            if max_fit >= min_two {
+                match MacroPrefillWorkspace::new(max_fit, hc, h) {
+                    Ok(ws) => (Some(ws), max_fit),
+                    Err(_) => (None, 0),
+                }
+            } else {
+                (None, 0)
+            }
+        } else {
+            (None, 0)
+        };
 
         let mut ci = 0usize;
         let mut chunk_end = start;
@@ -2557,10 +2580,16 @@ impl Engine {
                 && let Some(ref cf) = self.cancel_flag
                 && cf.load(std::sync::atomic::Ordering::Relaxed)
             {
+                if ephemeral_macro_ws.is_some()
+                    && let Some(chain) = self.chain_ws.as_ref()
+                {
+                    let _ = phonon_kernels::stream_sync(&chain.stream);
+                }
+                drop(ephemeral_macro_ws);
                 return Ok(None);
             }
 
-            if can_macro {
+            if let Some(macro_ws) = ephemeral_macro_ws.as_mut() {
                 // Group consecutive chunks whose total length <= macro_max.
                 let mut end_ci = ci;
                 let mut batch_toks = 0usize;
@@ -2586,7 +2615,8 @@ impl Engine {
                             }
                         }
                     }
-                    last_out = self.forward_macro_chained(0, batch, mode, &snap_bounds)?;
+                    last_out =
+                        self.forward_macro_chained(0, batch, mode, &snap_bounds, macro_ws)?;
                     if let Some(p) = &self.prefill_progress {
                         p.fetch_add(batch_toks, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -2619,6 +2649,13 @@ impl Engine {
             }
             ci += 1;
         }
+        if ephemeral_macro_ws.is_some()
+            && let Some(chain) = self.chain_ws.as_ref()
+        {
+            phonon_kernels::stream_sync(&chain.stream)
+                .map_err(|e| EngineError::Cuda(e.to_string()))?;
+        }
+        drop(ephemeral_macro_ws);
         Ok(Some((last_out, routed_all)))
     }
 
