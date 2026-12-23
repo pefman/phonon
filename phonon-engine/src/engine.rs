@@ -681,7 +681,7 @@ impl Engine {
             let reserve = opts.tier.vram_reserve_mib * MIB;
             let ws_mib_pre = if prefill_chunk > 1024 { 720 } else { 290 };
             let base_used_pre = dense_vram_bytes + attn_vram_bytes + (ws_mib_pre + 260) * MIB;
-            let dflash_est = 370 * MIB;
+            let dflash_est = 305 * MIB;
             let avail_for_experts_with_df = if opts.tier.max_vram_mib.is_some() {
                 effective_total
                     .saturating_sub(base_used_pre + total_kv_budget + reserve + dflash_est)
@@ -1466,36 +1466,6 @@ impl Engine {
                 .map_err(map_err)?;
                 let mut cur_is_a = true;
 
-                if is_dflash_verify {
-                    let df = self.dflash.as_mut().unwrap();
-                    for li in 0..num_layers {
-                        if let (Some(st), Some(sc), Some(ss)) = (
-                            slot.gdn_states_gpu[li].as_ref(),
-                            df.gdn_snap_conv[li].as_mut(),
-                            df.gdn_snap_ssm[li].as_mut(),
-                        ) {
-                            phonon_kernels::copy_d2d_async(
-                                sc,
-                                0,
-                                &st.conv_state,
-                                0,
-                                st.conv_state.len_bytes(),
-                                &chain.stream,
-                            )
-                            .map_err(map_err)?;
-                            phonon_kernels::copy_d2d_async(
-                                ss,
-                                0,
-                                &st.ssm_state,
-                                0,
-                                st.ssm_state.len_bytes(),
-                                &chain.stream,
-                            )
-                            .map_err(map_err)?;
-                        }
-                    }
-                }
-
                 for li in 0..num_layers {
                     let layer = &self.reg.layers[li];
 
@@ -1660,9 +1630,9 @@ impl Engine {
                                 &chain.stream,
                             )?;
                             if is_dflash_verify {
-                                if t > 1 {
+                                {
                                     let df = self.dflash.as_mut().unwrap();
-                                    let n_save = t - 1;
+                                    let n_save = t;
                                     let qkv_dim =
                                         slot.gdn_states_gpu[li].as_ref().unwrap().cfg.qkv_dim();
                                     let nv =
@@ -1695,8 +1665,8 @@ impl Engine {
                                     )
                                     .map_err(map_err)?;
                                 }
-                                gdn_ws.forward_seq_exact_dev(
-                                    slot.gdn_states_gpu[li].as_mut().unwrap(),
+                                gdn_ws.forward_seq_verify_ro_dev(
+                                    slot.gdn_states_gpu[li].as_ref().unwrap(),
                                     self.gdn_weights_gpu[li].as_ref().unwrap(),
                                     &chain.attn_qkv_dev,
                                     &chain.attn_a_dev,
@@ -2248,39 +2218,6 @@ impl Engine {
             .map_err(map_err)?;
         }
 
-        if is_dflash_verify {
-            let df = self
-                .dflash
-                .as_mut()
-                .expect("DFlash runtime must be initialized for DFlashVerify");
-            for li in 0..num_layers {
-                if let (Some(st), Some(sc), Some(ss)) = (
-                    slot.gdn_states_gpu[li].as_ref(),
-                    df.gdn_snap_conv[li].as_mut(),
-                    df.gdn_snap_ssm[li].as_mut(),
-                ) {
-                    phonon_kernels::copy_d2d_async(
-                        sc,
-                        0,
-                        &st.conv_state,
-                        0,
-                        st.conv_state.len_bytes(),
-                        &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                    phonon_kernels::copy_d2d_async(
-                        ss,
-                        0,
-                        &st.ssm_state,
-                        0,
-                        st.ssm_state.len_bytes(),
-                        &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                }
-            }
-        }
-
         // 2. 40 decoder layers — all activations stay resident on GPU
         for li in 0..num_layers {
             let layer = &self.reg.layers[li];
@@ -2572,9 +2509,9 @@ impl Engine {
                             &chain.stream,
                         )?;
                         if is_dflash_verify {
-                            if t > 1 {
+                            {
                                 let df = self.dflash.as_mut().unwrap();
-                                let n_save = t - 1;
+                                let n_save = t;
                                 let qkv_dim =
                                     slot.gdn_states_gpu[li].as_ref().unwrap().cfg.qkv_dim();
                                 let nv = slot.gdn_states_gpu[li].as_ref().unwrap().cfg.num_v_heads;
@@ -2606,8 +2543,8 @@ impl Engine {
                                 )
                                 .map_err(map_err)?;
                             }
-                            gdn_ws.forward_seq_exact_dev(
-                                slot.gdn_states_gpu[li].as_mut().unwrap(),
+                            gdn_ws.forward_seq_verify_ro_dev(
+                                slot.gdn_states_gpu[li].as_ref().unwrap(),
                                 self.gdn_weights_gpu[li].as_ref().unwrap(),
                                 &chain.attn_qkv_dev,
                                 &chain.attn_a_dev,
@@ -3310,68 +3247,44 @@ impl Engine {
         slot.pos_cursor = new_len;
         slot.ple_state.ngram_context.copy_from_slice(ngram_ctx);
 
-        if n_kept == verify_t {
-            return Ok(());
-        }
-
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let chain = self.chain_ws.as_mut().unwrap();
         let gdn_ws = self.gdn_ws.as_mut().unwrap();
         let df = self.dflash.as_mut().unwrap();
 
-        slot.decode_gdn_pre_router.clear();
-        for kv in slot.kv_caches_gpu.iter_mut().flatten() {
-            kv.seq_len = new_len;
+        if n_kept < verify_t {
+            slot.decode_gdn_pre_router.clear();
+            for kv in slot.kv_caches_gpu.iter_mut().flatten() {
+                kv.seq_len = new_len;
+            }
+            if let Some(ple_gpu) = slot.ple_state_gpu.as_mut() {
+                let len = ple_gpu.conv_state.len_bytes();
+                phonon_kernels::copy_d2d_async(
+                    &mut ple_gpu.conv_state,
+                    0,
+                    &df.ple_snaps[accepted_idx],
+                    0,
+                    len,
+                    &chain.stream,
+                )
+                .map_err(map_err)?;
+            }
         }
 
-        if let Some(ple_gpu) = slot.ple_state_gpu.as_mut() {
-            let len = ple_gpu.conv_state.len_bytes();
-            phonon_kernels::copy_d2d_async(
-                &mut ple_gpu.conv_state,
-                0,
-                &df.ple_snaps[accepted_idx],
-                0,
-                len,
-                &chain.stream,
-            )
-            .map_err(map_err)?;
-        }
-
+        // Out-of-place verify left GDN states untouched; commit the n_kept accepted steps in-place.
         for (li, st_opt) in slot.gdn_states_gpu.iter_mut().enumerate() {
-            if let (Some(st), Some(sc), Some(ss), Some(rqkv), Some(ra), Some(rb)) = (
+            if let (Some(st), Some(rqkv), Some(ra), Some(rb)) = (
                 st_opt.as_mut(),
-                df.gdn_snap_conv[li].as_ref(),
-                df.gdn_snap_ssm[li].as_ref(),
                 df.gdn_replay_qkv[li].as_ref(),
                 df.gdn_replay_a[li].as_ref(),
                 df.gdn_replay_b[li].as_ref(),
             ) {
-                phonon_kernels::copy_d2d_async(
-                    &mut st.conv_state,
-                    0,
-                    sc,
-                    0,
-                    sc.len_bytes(),
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::copy_d2d_async(
-                    &mut st.ssm_state,
-                    0,
-                    ss,
-                    0,
-                    ss.len_bytes(),
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                gdn_ws.forward_seq_exact_dev(
+                gdn_ws.commit_seq_dev(
                     st,
                     self.gdn_weights_gpu[li].as_ref().unwrap(),
                     rqkv,
                     ra,
                     rb,
-                    &chain.attn_z_dev,
-                    &mut chain.attn_core_dev,
                     n_kept,
                     &chain.stream,
                 )?;

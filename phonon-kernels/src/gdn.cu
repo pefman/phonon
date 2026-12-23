@@ -53,7 +53,8 @@ __global__ void gdn_conv1d_silu_kernel(
     const float* __restrict__ conv_w,   // [qkv_dim, 4]
     float* __restrict__ qkv_act,        // [T, qkv_dim]
     int T,
-    int qkv_dim
+    int qkv_dim,
+    int write_state
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= qkv_dim) return;
@@ -76,9 +77,11 @@ __global__ void gdn_conv1d_silu_kernel(
         s2 = x;
     }
 
-    conv_state[c * 3 + 0] = s0;
-    conv_state[c * 3 + 1] = s1;
-    conv_state[c * 3 + 2] = s2;
+    if (write_state) {
+        conv_state[c * 3 + 0] = s0;
+        conv_state[c * 3 + 1] = s1;
+        conv_state[c * 3 + 2] = s2;
+    }
 }
 
 // Kernel 2a (small T: 2..15): Per-head L2 norm + serial Delta-rule recurrence + sigmoid-gated RMSNorm.
@@ -297,6 +300,150 @@ __global__ void gdn_decode_split_kernel_128(
             o_j += sh_red[r][col_local];
         }
         out[hv * 128 + j] = o_j;
+    }
+}
+
+// Multi-token split-column GDN recurrence (T >= 1) with identical FP reduction order to
+// gdn_decode_split_kernel_128. Loads ssm_state once into 8 regs/thread; optionally skips
+// writeback (write_state == 0) for zero-snapshot speculative verify, or skips out write
+// (out == nullptr) for fast prefix commit.
+__global__ void gdn_decode_split_seq_kernel_128(
+    const float* __restrict__ qkv_act,  // [T, qkv_dim]
+    const float* __restrict__ a_in,     // [T, num_v_heads]
+    const float* __restrict__ b_in,     // [T, num_v_heads]
+    const float* __restrict__ a_log,    // [num_v_heads]
+    const float* __restrict__ dt_bias,  // [num_v_heads]
+    float* __restrict__ ssm_state,      // [num_v_heads, 128, 128]
+    float* __restrict__ out,            // [T, num_v_heads * 128] or nullptr
+    int T,
+    int num_k_heads,
+    int num_v_heads,
+    int write_state
+) {
+    const int hv = blockIdx.x;
+    const int split = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (hv >= num_v_heads) return;
+
+    const int col_local = tid & 15;
+    const int rg = tid >> 4;
+    const int j = split * 16 + col_local;
+
+    const int heads_per_k = num_v_heads / num_k_heads;
+    const int hk = hv / heads_per_k;
+    const int q_size = num_k_heads * 128;
+    const size_t qkv_dim = static_cast<size_t>(2 * q_size + num_v_heads * 128);
+    const size_t v_dim = static_cast<size_t>(num_v_heads) * 128;
+
+    __shared__ float sh_q[128];
+    __shared__ float sh_k[128];
+    __shared__ float sh_qss[4];
+    __shared__ float sh_kss[4];
+    __shared__ float sh_red[16][17];
+    __shared__ float sh_delta[16];
+    __shared__ float sh_decay;
+    __shared__ float sh_beta;
+
+    float* s_base = ssm_state + (size_t)hv * (128 * 128);
+    float s_reg[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        int i = rg + r * 16;
+        s_reg[r] = s_base[i * 128 + j];
+    }
+
+    const float neg_exp_alog = (tid == 0) ? -(float)exp((double)a_log[hv]) : 0.0f;
+    const float dt_b = (tid == 0) ? dt_bias[hv] : 0.0f;
+
+    for (int tok = 0; tok < T; ++tok) {
+        const float* row = qkv_act + static_cast<size_t>(tok) * qkv_dim;
+        if (tid < 128) {
+            float qv = row[hk * 128 + tid];
+            float kv = row[q_size + hk * 128 + tid];
+            float q2 = qv * qv;
+            float k2 = kv * kv;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                q2 += __shfl_xor_sync(0xFFFFFFFFu, q2, off);
+                k2 += __shfl_xor_sync(0xFFFFFFFFu, k2, off);
+            }
+            if ((tid & 31) == 0) {
+                sh_qss[tid >> 5] = q2;
+                sh_kss[tid >> 5] = k2;
+            }
+            sh_q[tid] = qv;
+            sh_k[tid] = kv;
+        }
+        if (tid == 0) {
+            float g = neg_exp_alog * softplus_f64(a_in[tok * num_v_heads + hv] + dt_b);
+            sh_decay = (float)exp((double)g);
+            sh_beta = (float)(1.0 / (1.0 + exp(-(double)b_in[tok * num_v_heads + hv])));
+        }
+        __syncthreads();
+
+        if (tid < 128) {
+            float q_ss = sh_qss[0] + sh_qss[1] + sh_qss[2] + sh_qss[3];
+            float k_ss = sh_kss[0] + sh_kss[1] + sh_kss[2] + sh_kss[3];
+            float q_inv = (1.0f / sqrtf(q_ss + 1e-6f)) * (1.0f / sqrtf(128.0f));
+            float k_inv = (1.0f / sqrtf(k_ss + 1e-6f));
+            sh_q[tid] *= q_inv;
+            sh_k[tid] *= k_inv;
+        }
+        __syncthreads();
+
+        const float decay = sh_decay;
+        float v_pred_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int i = rg + r * 16;
+            float s = s_reg[r] * decay;
+            s_reg[r] = s;
+            v_pred_part += s * sh_k[i];
+        }
+        sh_red[rg][col_local] = v_pred_part;
+        __syncthreads();
+
+        if (rg == 0) {
+            float v_pred = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                v_pred += sh_red[r][col_local];
+            }
+            float vj = row[2 * q_size + hv * 128 + j];
+            sh_delta[col_local] = sh_beta * (vj - v_pred);
+        }
+        __syncthreads();
+
+        const float delta = sh_delta[col_local];
+        float o_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int i = rg + r * 16;
+            float s = s_reg[r] + sh_k[i] * delta;
+            s_reg[r] = s;
+            o_part += s * sh_q[i];
+        }
+        if (out != nullptr) {
+            sh_red[rg][col_local] = o_part;
+            __syncthreads();
+            if (rg == 0) {
+                float o_j = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    o_j += sh_red[r][col_local];
+                }
+                out[static_cast<size_t>(tok) * v_dim + hv * 128 + j] = o_j;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (write_state) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int i = rg + r * 16;
+            s_base[i * 128 + j] = s_reg[r];
+        }
     }
 }
 
@@ -1204,7 +1351,7 @@ extern "C" int phonon_gdn_conv1d_silu_dev(
     int threads = 256;
     int blocks = (qkv_dim + threads - 1) / threads;
     gdn_conv1d_silu_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
-        qkv_in, conv_state, conv_w, qkv_act, T, qkv_dim
+        qkv_in, conv_state, conv_w, qkv_act, T, qkv_dim, 1
     );
     return static_cast<int>(cudaGetLastError());
 }
@@ -1328,5 +1475,86 @@ extern "C" int phonon_gdn_recurrence_gated_norm_exact_dev(
             norm_w, num_v_heads, eps
         );
     }
+    return static_cast<int>(cudaGetLastError());
+}
+
+
+extern "C" int phonon_gdn_conv1d_silu_ro_dev(
+    const float* qkv_in,
+    const float* conv_state,
+    const float* conv_w,
+    float* qkv_act,
+    int T,
+    int qkv_dim,
+    void* stream
+) {
+    if (T <= 0 || qkv_dim <= 0) return 0;
+    int threads = 256;
+    int blocks = (qkv_dim + threads - 1) / threads;
+    gdn_conv1d_silu_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        qkv_in, const_cast<float*>(conv_state), conv_w, qkv_act, T, qkv_dim, 0
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_gdn_recurrence_gated_norm_verify_ro_dev(
+    const float* qkv_act,
+    const float* a_in,
+    const float* b_in,
+    const float* z_in,
+    const float* a_log,
+    const float* dt_bias,
+    const float* norm_w,
+    const float* ssm_state,
+    float* out,
+    int T,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    float eps,
+    void* stream
+) {
+    if (T <= 0) return 0;
+    if (head_k_dim != 128 || head_v_dim != 128) return 1;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    dim3 grid(num_v_heads, 8);
+    const size_t v_dim = static_cast<size_t>(num_v_heads) * 128;
+    gdn_decode_split_seq_kernel_128<<<grid, 256, 0, st>>>(
+        qkv_act, a_in, b_in, a_log, dt_bias, const_cast<float*>(ssm_state), out,
+        T, num_k_heads, num_v_heads, 0
+    );
+    for (int tok = 0; tok < T; ++tok) {
+        gdn_gated_rmsnorm_128_kernel<<<num_v_heads, 128, 0, st>>>(
+            out + static_cast<size_t>(tok) * v_dim,
+            z_in + static_cast<size_t>(tok) * v_dim,
+            norm_w, num_v_heads, eps
+        );
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_gdn_recurrence_commit_dev(
+    const float* qkv_act,
+    const float* a_in,
+    const float* b_in,
+    const float* a_log,
+    const float* dt_bias,
+    float* ssm_state,
+    int T,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    void* stream
+) {
+    if (T <= 0) return 0;
+    if (head_k_dim != 128 || head_v_dim != 128) return 1;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    dim3 grid(num_v_heads, 8);
+    gdn_decode_split_seq_kernel_128<<<grid, 256, 0, st>>>(
+        qkv_act, a_in, b_in, a_log, dt_bias, ssm_state, nullptr,
+        T, num_k_heads, num_v_heads, 1
+    );
     return static_cast<int>(cudaGetLastError());
 }

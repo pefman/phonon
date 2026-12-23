@@ -332,10 +332,7 @@ pub struct DFlash2Runtime {
     pub draft_done_ev: CudaEvent,
     pub draft_graphs: HashMap<(usize, usize), CudaGraphExec>,
     pub use_cuda_graphs: bool,
-    /// Single pre-verify GDN snapshot per layer (62.8 MiB total across 30 GDN layers).
-    pub gdn_snap_conv: Vec<Option<DeviceBuf>>,
-    pub gdn_snap_ssm: Vec<Option<DeviceBuf>>,
-    /// Saved (qkv, a, b) for tokens 0..T-1 during verify for prefix replay on rejection (6.8 MiB).
+    /// Saved (qkv, a, b) for tokens 0..T during out-of-place verify for in-place commit (~7.8 MiB).
     pub gdn_replay_qkv: Vec<Option<DeviceBuf>>,
     pub gdn_replay_a: Vec<Option<DeviceBuf>>,
     pub gdn_replay_b: Vec<Option<DeviceBuf>>,
@@ -418,33 +415,20 @@ impl DFlash2Runtime {
         let selected_scores_dev = alloc_bytes(max_m * top_k * 4).map_err(map_err)?;
 
         let mut snap_vram = 0usize;
-        let mut gdn_snap_conv = Vec::with_capacity(gdn_layer_cfgs.len());
-        let mut gdn_snap_ssm = Vec::with_capacity(gdn_layer_cfgs.len());
         let mut gdn_replay_qkv = Vec::with_capacity(gdn_layer_cfgs.len());
         let mut gdn_replay_a = Vec::with_capacity(gdn_layer_cfgs.len());
         let mut gdn_replay_b = Vec::with_capacity(gdn_layer_cfgs.len());
 
         for cfg_opt in gdn_layer_cfgs {
             if let Some(cfg) = cfg_opt {
-                let hist = cfg.conv_kernel.saturating_sub(1);
-                let c_len = cfg.qkv_dim() * hist * 4;
-                let s_len = cfg.num_v_heads * cfg.head_k_dim * cfg.head_v_dim * 4;
-                let mut cs = alloc_bytes(c_len).map_err(map_err)?;
-                let mut ss = alloc_bytes(s_len).map_err(map_err)?;
-                memset_zero_async(&mut cs, 0, c_len, stream).map_err(map_err)?;
-                memset_zero_async(&mut ss, 0, s_len, stream).map_err(map_err)?;
-                let rqkv = alloc_bytes(max_m * cfg.qkv_dim() * 4).map_err(map_err)?;
-                let ra = alloc_bytes(max_m * cfg.num_v_heads * 4).map_err(map_err)?;
-                let rb = alloc_bytes(max_m * cfg.num_v_heads * 4).map_err(map_err)?;
-                snap_vram += c_len + s_len + rqkv.len_bytes() + ra.len_bytes() + rb.len_bytes();
-                gdn_snap_conv.push(Some(cs));
-                gdn_snap_ssm.push(Some(ss));
+                let rqkv = alloc_bytes(max_b * cfg.qkv_dim() * 4).map_err(map_err)?;
+                let ra = alloc_bytes(max_b * cfg.num_v_heads * 4).map_err(map_err)?;
+                let rb = alloc_bytes(max_b * cfg.num_v_heads * 4).map_err(map_err)?;
+                snap_vram += rqkv.len_bytes() + ra.len_bytes() + rb.len_bytes();
                 gdn_replay_qkv.push(Some(rqkv));
                 gdn_replay_a.push(Some(ra));
                 gdn_replay_b.push(Some(rb));
             } else {
-                gdn_snap_conv.push(None);
-                gdn_snap_ssm.push(None);
                 gdn_replay_qkv.push(None);
                 gdn_replay_a.push(None);
                 gdn_replay_b.push(None);
@@ -508,8 +492,6 @@ impl DFlash2Runtime {
             draft_done_ev,
             draft_graphs: HashMap::new(),
             use_cuda_graphs,
-            gdn_snap_conv,
-            gdn_snap_ssm,
             gdn_replay_qkv,
             gdn_replay_a,
             gdn_replay_b,
