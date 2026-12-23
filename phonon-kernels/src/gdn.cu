@@ -1,5 +1,6 @@
 // Hand-written CUDA kernels for Gated DeltaNet (GDN) linear attention (30 layers in Qwen4-35B-A3B).
 #include <cuda_runtime.h>
+#include "pdl.cuh"
 #include <math.h>
 #include <stdint.h>
 #include <mutex>
@@ -68,6 +69,7 @@ __global__ void gdn_conv1d_silu_kernel(
     float w2 = conv_w[c * 4 + 2];
     float w3 = conv_w[c * 4 + 3];
 
+    pdl_wait();
     for (int t = 0; t < T; ++t) {
         float x = qkv_in[t * qkv_dim + c];
         float acc = ((s0 * w0 + s1 * w1) + s2 * w2) + x * w3;
@@ -82,6 +84,7 @@ __global__ void gdn_conv1d_silu_kernel(
         conv_state[c * 3 + 1] = s1;
         conv_state[c * 3 + 2] = s2;
     }
+    pdl_trigger();
 }
 
 // Kernel 2a (small T: 2..15): Per-head L2 norm + serial Delta-rule recurrence + sigmoid-gated RMSNorm.
@@ -211,6 +214,15 @@ __global__ void gdn_decode_split_kernel_128(
     const int hk = hv / heads_per_k;
     const int q_size = num_k_heads * 128;
 
+    float* s_base = ssm_state + (size_t)hv * (128 * 128);
+    float s_raw[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        int i = rg + r * 16;
+        s_raw[r] = s_base[i * 128 + j];
+    }
+    pdl_wait();
+
     __shared__ float sh_q[128];
     __shared__ float sh_k[128];
     __shared__ float sh_qss[4];
@@ -256,14 +268,13 @@ __global__ void gdn_decode_split_kernel_128(
     __syncthreads();
 
     const float decay = sh_decay;
-    float* s_base = ssm_state + (size_t)hv * (128 * 128);
 
     float s_reg[8];
     float v_pred_part = 0.0f;
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         int i = rg + r * 16;
-        float s = s_base[i * 128 + j] * decay;
+        float s = s_raw[r] * decay;
         s_reg[r] = s;
         v_pred_part += s * sh_k[i];
     }
@@ -301,6 +312,7 @@ __global__ void gdn_decode_split_kernel_128(
         }
         out[hv * 128 + j] = o_j;
     }
+    pdl_trigger();
 }
 
 // Multi-token split-column GDN recurrence (T >= 1) with identical FP reduction order to
@@ -449,22 +461,28 @@ __global__ void gdn_decode_split_seq_kernel_128(
 
 // Companion gated RMSNorm for T == 1 decode (in-place on out[num_v_heads * 128]).
 __global__ void gdn_gated_rmsnorm_128_kernel(
-    float* __restrict__ out,          // [num_v_heads * 128]
-    const float* __restrict__ z_in,   // [num_v_heads * 128]
+    float* __restrict__ out,          // [T, num_v_heads * 128]
+    const float* __restrict__ z_in,   // [T, num_v_heads * 128]
     const float* __restrict__ norm_w, // [128]
     int num_v_heads,
     float eps
 ) {
     const int hv = blockIdx.x;
+    const int tok = blockIdx.y;
     const int j = threadIdx.x;
     if (hv >= num_v_heads || j >= 128) return;
 
+    const size_t idx = (static_cast<size_t>(tok) * num_v_heads + hv) * 128 + j;
+    const float nw = norm_w[j];
+    const float zj = z_in[idx];
+    pdl_wait();
+
     __shared__ float sh_red[4];
-    float o_j = out[hv * 128 + j];
+    float o_j = out[idx];
     float o_ss = block128_sum_warp(o_j * o_j, sh_red);
     float o_inv = 1.0f / sqrtf(o_ss * (1.0f / 128.0f) + eps);
-    float zj = z_in[hv * 128 + j];
-    out[hv * 128 + j] = (o_j * o_inv * norm_w[j]) * sigmoid_f(zj);
+    out[idx] = (o_j * o_inv * nw) * sigmoid_f(zj);
+    pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
@@ -1350,7 +1368,8 @@ extern "C" int phonon_gdn_conv1d_silu_dev(
     if (T <= 0 || qkv_dim <= 0) return 0;
     int threads = 256;
     int blocks = (qkv_dim + threads - 1) / threads;
-    gdn_conv1d_silu_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+    launch_pdl(
+        gdn_conv1d_silu_kernel, dim3(blocks), dim3(threads), 0, static_cast<cudaStream_t>(stream),
         qkv_in, conv_state, conv_w, qkv_act, T, qkv_dim, 1
     );
     return static_cast<int>(cudaGetLastError());
@@ -1380,11 +1399,13 @@ extern "C" int phonon_gdn_recurrence_gated_norm_dev(
 
     if (T == 1) {
         dim3 grid(num_v_heads, 8);
-        gdn_decode_split_kernel_128<<<grid, 256, 0, st>>>(
+        launch_pdl(
+            gdn_decode_split_kernel_128, grid, dim3(256), 0, st,
             qkv_act, a_in, b_in, a_log, dt_bias, ssm_state, out,
             num_k_heads, num_v_heads
         );
-        gdn_gated_rmsnorm_128_kernel<<<num_v_heads, 128, 0, st>>>(
+        launch_pdl(
+            gdn_gated_rmsnorm_128_kernel, dim3(num_v_heads, 1), dim3(128), 0, st,
             out, z_in, norm_w, num_v_heads, eps
         );
         return static_cast<int>(cudaGetLastError());
@@ -1491,7 +1512,8 @@ extern "C" int phonon_gdn_conv1d_silu_ro_dev(
     if (T <= 0 || qkv_dim <= 0) return 0;
     int threads = 256;
     int blocks = (qkv_dim + threads - 1) / threads;
-    gdn_conv1d_silu_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+    launch_pdl(
+        gdn_conv1d_silu_kernel, dim3(blocks), dim3(threads), 0, static_cast<cudaStream_t>(stream),
         qkv_in, const_cast<float*>(conv_state), conv_w, qkv_act, T, qkv_dim, 0
     );
     return static_cast<int>(cudaGetLastError());
@@ -1524,13 +1546,11 @@ extern "C" int phonon_gdn_recurrence_gated_norm_verify_ro_dev(
         qkv_act, a_in, b_in, a_log, dt_bias, const_cast<float*>(ssm_state), out,
         T, num_k_heads, num_v_heads, 0
     );
-    for (int tok = 0; tok < T; ++tok) {
-        gdn_gated_rmsnorm_128_kernel<<<num_v_heads, 128, 0, st>>>(
-            out + static_cast<size_t>(tok) * v_dim,
-            z_in + static_cast<size_t>(tok) * v_dim,
-            norm_w, num_v_heads, eps
-        );
-    }
+    (void)v_dim;
+    launch_pdl(
+        gdn_gated_rmsnorm_128_kernel, dim3(num_v_heads, T), dim3(128), 0, st,
+        out, z_in, norm_w, num_v_heads, eps
+    );
     return static_cast<int>(cudaGetLastError());
 }
 
