@@ -153,6 +153,16 @@ def detect_cli_style(bin_path: Path, server_bin: Path | None) -> tuple[str, Path
     )
 
 
+def server_supports_flag(server_bin: Path, style: str, flag: str) -> bool:
+    """Return True when the server's --help output mentions the given flag."""
+    cmd = [str(server_bin)] + (["serve"] if style == "unified" else []) + ["--help"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+    except Exception:
+        return False
+    return flag in ((out.stdout or "") + (out.stderr or ""))
+
+
 def build_server_cmd(
     style: str,
     server_bin: Path,
@@ -182,8 +192,12 @@ def build_server_cmd(
         cmd += ["--dflash", dflash]
     if max_running > 1:
         cmd += ["--max-running", str(max_running)]
-    if serve_args:
-        cmd += list(serve_args)
+    serve_args = list(serve_args or [])
+    # Benchmarks repeat identical prompts; disable prompt-prefix reuse so prefill numbers
+    # measure cold prefill (pass --serve-arg=--prefix-cache --serve-arg=on to override).
+    if "--prefix-cache" not in serve_args and server_supports_flag(server_bin, style, "--prefix-cache"):
+        cmd += ["--prefix-cache", "off"]
+    cmd += serve_args
     return cmd
 
 
