@@ -15,7 +15,7 @@
 
 A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-written CUDA on the hot path and its own open weight format, [Phonon format v2](docs/spec/phonon-format-v2.md) (`.phonon`).
 
-**v2.0.0 (stable).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single 16 GB Blackwell GPU (RTX 5080 class) from a 31 GiB compact pack, with DFlash 2 speculative decoding, continuous batching, GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
+**v2.1.0 (stable).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single 16 GB Blackwell GPU (RTX 5080 class) from a 31 GiB compact pack, with DFlash 2 speculative decoding, continuous batching, GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
 
 ## Quick start
 

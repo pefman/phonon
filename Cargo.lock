@@ -866,7 +866,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phonon-cli"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "phonon-convert",
  "phonon-engine",
@@ -878,11 +878,11 @@ dependencies = [
 
 [[package]]
 name = "phonon-codecs"
-version = "2.0.0"
+version = "2.1.0"
 
 [[package]]
 name = "phonon-convert"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "memmap2",
  "phonon-codecs",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "phonon-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "blake3",
  "serde",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "phonon-engine"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "libc",
  "phonon-codecs",
@@ -919,11 +919,11 @@ dependencies = [
 
 [[package]]
 name = "phonon-kernels"
-version = "2.0.0"
+version = "2.1.0"
 
 [[package]]
 name = "phonon-mmap"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "memmap2",
  "phonon-core",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "phonon-server"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "axum",
  "phonon-engine",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "phonon-tool"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "phonon-codecs",
  "phonon-convert",
@@ -1717,7 +1717,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "phonon-engine",
  "serde_json",

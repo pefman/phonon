@@ -6,7 +6,7 @@ Thank you for contributing to Phonon!
 
 Thanks for helping us measure Phonon on more hardware!
 
-1. Check out a release tag and build: `git checkout v2.0.0 && cargo install --path phonon-cli --root .`
+1. Check out a release tag and build: `git checkout v2.1.0 && cargo install --path phonon-cli --root .`
 2. Download the model pack (see [README.md](README.md)).
 3. Close other GPU programs, then run:
    ```bash
