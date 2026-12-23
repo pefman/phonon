@@ -438,6 +438,82 @@ __global__ void linear_int8_row_warp_kernel(
     pdl_trigger();
 }
 
+// Small-K (K <= 512, m == 1) 2-row-per-warp INT8_ROW GEMV (4 warps/CTA -> 8 cols/CTA):
+// Doubles per-thread memory-level parallelism (2 uint4 weight loads in flight before pdl_wait)
+// and halves activation L1 bandwidth by reusing a4[0..3] across 2 output rows.
+// Exact same FP32 FMA & warp-shuffle order per row as linear_int8_row_warp_kernel.
+__global__ void __launch_bounds__(128) linear_int8_row_warp_2row_k512_kernel(
+    const float* __restrict__ a,
+    const int8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    float* __restrict__ c,
+    int n, int k
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col0 = blockIdx.x * 8 + warp_id * 2;
+    const int col1 = col0 + 1;
+    if (col0 >= n) return;
+
+    const int k16 = k >> 4;
+    const uint4* b16_0 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(col0) * k);
+    const uint4* b16_1 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(col1) * k);
+    const bool has1 = (col1 < n);
+
+    uint4 bv0 = (lane < k16) ? b16_0[lane] : make_uint4(0, 0, 0, 0);
+    uint4 bv1 = (has1 && lane < k16) ? b16_1[lane] : make_uint4(0, 0, 0, 0);
+    pdl_wait();
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    if (lane < k16) {
+        const float4* a4 = reinterpret_cast<const float4*>(a);
+        float4 av0 = a4[4 * lane + 0];
+        float4 av1 = a4[4 * lane + 1];
+        float4 av2 = a4[4 * lane + 2];
+        float4 av3 = a4[4 * lane + 3];
+
+        float4 w0 = unpack_i8x4_f32(bv0.x);
+        float4 w1 = unpack_i8x4_f32(bv0.y);
+        float4 w2 = unpack_i8x4_f32(bv0.z);
+        float4 w3 = unpack_i8x4_f32(bv0.w);
+        acc0 = fmaf(av0.x, w0.x, acc0); acc0 = fmaf(av0.y, w0.y, acc0);
+        acc0 = fmaf(av0.z, w0.z, acc0); acc0 = fmaf(av0.w, w0.w, acc0);
+        acc0 = fmaf(av1.x, w1.x, acc0); acc0 = fmaf(av1.y, w1.y, acc0);
+        acc0 = fmaf(av1.z, w1.z, acc0); acc0 = fmaf(av1.w, w1.w, acc0);
+        acc0 = fmaf(av2.x, w2.x, acc0); acc0 = fmaf(av2.y, w2.y, acc0);
+        acc0 = fmaf(av2.z, w2.z, acc0); acc0 = fmaf(av2.w, w2.w, acc0);
+        acc0 = fmaf(av3.x, w3.x, acc0); acc0 = fmaf(av3.y, w3.y, acc0);
+        acc0 = fmaf(av3.z, w3.z, acc0); acc0 = fmaf(av3.w, w3.w, acc0);
+
+        if (has1) {
+            float4 u0 = unpack_i8x4_f32(bv1.x);
+            float4 u1 = unpack_i8x4_f32(bv1.y);
+            float4 u2 = unpack_i8x4_f32(bv1.z);
+            float4 u3 = unpack_i8x4_f32(bv1.w);
+            acc1 = fmaf(av0.x, u0.x, acc1); acc1 = fmaf(av0.y, u0.y, acc1);
+            acc1 = fmaf(av0.z, u0.z, acc1); acc1 = fmaf(av0.w, u0.w, acc1);
+            acc1 = fmaf(av1.x, u1.x, acc1); acc1 = fmaf(av1.y, u1.y, acc1);
+            acc1 = fmaf(av1.z, u1.z, acc1); acc1 = fmaf(av1.w, u1.w, acc1);
+            acc1 = fmaf(av2.x, u2.x, acc1); acc1 = fmaf(av2.y, u2.y, acc1);
+            acc1 = fmaf(av2.z, u2.z, acc1); acc1 = fmaf(av2.w, u2.w, acc1);
+            acc1 = fmaf(av3.x, u3.x, acc1); acc1 = fmaf(av3.y, u3.y, acc1);
+            acc1 = fmaf(av3.z, u3.z, acc1); acc1 = fmaf(av3.w, u3.w, acc1);
+        }
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc0 += __shfl_down_sync(0xffffffffu, acc0, offset);
+        acc1 += __shfl_down_sync(0xffffffffu, acc1, offset);
+    }
+    if (lane == 0) {
+        c[col0] = acc0 * scales[col0];
+        if (has1) c[col1] = acc1 * scales[col1];
+    }
+    pdl_trigger();
+}
+
 template <int M_ROWS>
 __global__ void linear_int8_row_warp_multi_kernel(
     const float* __restrict__ a,
@@ -873,6 +949,10 @@ int launch_linear_int8_row_async_impl(
             }
             return 0;
         }
+        if (m == 1 && k <= 512) {
+            dim3 grid((n + 7) / 8);
+            return static_cast<int>(launch_pdl(linear_int8_row_warp_2row_k512_kernel, grid, dim3(128), 0, st, a_dev, codes_dev, scales_dev, c_dev, n, k));
+        }
         dim3 grid((n + 7) / 8, m);
         return static_cast<int>(launch_pdl(linear_int8_row_warp_kernel, grid, dim3(256), 0, st, a_dev, codes_dev, scales_dev, c_dev, m, n, k));
     }
@@ -1199,7 +1279,7 @@ __global__ void __launch_bounds__(128) hc_mix_down_fp8_multi_kernel(
 // High-occupancy 4-warp/CTA FP8 mix_up + mean kernel for hc_count=4, T in {1, 2, 3, 4}.
 // Uses 8-byte (uint2, 8 FP8 elements) loads per lane so all 32 lanes are active for
 // lowrank=256 (32 * 8 = 256 -> 100% lane utilization) and reads weights ONCE across TN tokens.
-template <int TN>
+template <int TN, int MAX_LR>
 __global__ void __launch_bounds__(128) hc_mix_up_mean_4_fp8_multi_kernel(
     const float* __restrict__ gate_down,
     const uint8_t* __restrict__ codes,
@@ -1236,7 +1316,7 @@ __global__ void __launch_bounds__(128) hc_mix_up_mean_4_fp8_multi_kernel(
 
     pdl_wait();
 
-    __shared__ float s_gd[TN][1024];
+    __shared__ float s_gd[TN][MAX_LR];
     const int total_gd = TN * lowrank;
     for (int idx = tid; idx < total_gd; idx += 128) {
         int j = idx / lowrank;
@@ -1896,26 +1976,46 @@ extern "C" int phonon_hc_mix_fp8_row_dev(
                 case 1:
                     launch_pdl(hc_mix_down_fp8_multi_kernel<1>, g_down, dim3(128), 0, st,
                                n_ptr, md_codes, md_scales, gd_ptr, lowrank, hdim, inv_hc);
-                    launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<1>, g_up, dim3(128), 0, st,
-                               gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    if (lowrank <= 256) {
+                        launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<1, 256>, g_up, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    } else {
+                        launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<1, 1024>, g_up, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    }
                     break;
                 case 2:
                     launch_pdl(hc_mix_down_fp8_multi_kernel<2>, g_down, dim3(128), 0, st,
                                n_ptr, md_codes, md_scales, gd_ptr, lowrank, hdim, inv_hc);
-                    launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<2>, g_up, dim3(128), 0, st,
-                               gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    if (lowrank <= 256) {
+                        launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<2, 256>, g_up, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    } else {
+                        launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<2, 1024>, g_up, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    }
                     break;
                 case 3:
                     launch_pdl(hc_mix_down_fp8_multi_kernel<3>, g_down, dim3(128), 0, st,
                                n_ptr, md_codes, md_scales, gd_ptr, lowrank, hdim, inv_hc);
-                    launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<3>, g_up, dim3(128), 0, st,
-                               gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    if (lowrank <= 256) {
+                        launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<3, 256>, g_up, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    } else {
+                        launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<3, 1024>, g_up, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    }
                     break;
                 default:
                     launch_pdl(hc_mix_down_fp8_multi_kernel<4>, g_down, dim3(128), 0, st,
                                n_ptr, md_codes, md_scales, gd_ptr, lowrank, hdim, inv_hc);
-                    launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<4>, g_up, dim3(128), 0, st,
-                               gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    if (lowrank <= 256) {
+                        launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<4, 256>, g_up, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    } else {
+                        launch_pdl(hc_mix_up_mean_4_fp8_multi_kernel<4, 1024>, g_up, dim3(128), 0, st,
+                                   gd_ptr, mu_codes, mu_scales, n_ptr, mx_ptr, hidden, lowrank);
+                    }
                     break;
             }
             off += tn;
