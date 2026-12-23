@@ -14,8 +14,9 @@ use crate::dense::{
 };
 use crate::dflash2::{
     DFLASH2_COOLDOWN_INIT, DFLASH2_COOLDOWN_MAX, DFLASH2_COOLDOWN_WARM_TAPS, DFLASH2_DEFAULT_BLOCK,
-    DFLASH2_MAX_BLOCK, DFLASH2_MIN_BLOCK, DFlash2Runtime, DFlash2Stats, DFlash2WeightsGpu,
-    SoloDFlashState, choose_verify_window, sample_draft_candidates, speculative_accept_stochastic,
+    DFLASH2_INITIAL_MIN_AL, DFLASH2_MAX_BLOCK, DFLASH2_MIN_BLOCK, DFlash2Runtime, DFlash2Stats,
+    DFlash2WeightsGpu, SoloDFlashState, choose_verify_window, sample_draft_candidates,
+    speculative_accept_stochastic,
 };
 use crate::expert_pool::ExpertPool;
 use crate::gdn::{
@@ -4915,8 +4916,13 @@ impl Engine {
         let verify_t = {
             let df = self.dflash.as_mut().unwrap();
             df.record_draft_ms(draft_step_ms);
-            let costs = df.estimate_verify_costs(self.dflash_t1_ms_ema, is_vram_tiered);
-            choose_verify_window(&draft_out.conf, q_len, df.draft_ms_ema, &costs)
+            if q_len > block_cfg {
+                let costs = df.estimate_verify_costs(self.dflash_t1_ms_ema, is_vram_tiered);
+                choose_verify_window(&draft_out.conf, q_len, df.draft_ms_ema, &costs)
+                    .max(block_cfg.min(q_len))
+            } else {
+                q_len
+            }
         };
         let k = verify_t - 1;
         let (stochastic_ids, stochastic_qs) = if let Some(samp) = sampling {
@@ -5110,12 +5116,9 @@ impl Engine {
         } else {
             // Before any T=1 baseline has been timed on this engine: pause only if AL is clearly low
             // (and never pause on a step that achieved full acceptance on a confidence-truncated window).
-            // When confidence windowing is active, only pause before T=1 calibration if
-            // acceptance is genuinely poor (<2.0 tokens/step) on a non-truncated step.
-            let full_trunc_hit = verify_t >= 2 && verify_t < q_len && accepted == k;
-            !full_trunc_hit
-                && ((state.active_steps == 2 && state.ema_al < 1.90)
-                    || (state.active_steps >= 3 && state.ema_al < 2.05))
+            // Before any T=1 baseline has been timed on this engine: pause only if AL is clearly low.
+            (state.active_steps == 2 && state.ema_al < 2.35)
+                || (state.active_steps >= 3 && state.ema_al < DFLASH2_INITIAL_MIN_AL)
         };
 
         if should_pause {
