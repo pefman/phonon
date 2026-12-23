@@ -337,7 +337,8 @@ struct MacroPrefillWorkspace {
     max_tokens: usize,
     hidden_f32_dev: phonon_kernels::DeviceBuf, // [max_tokens, hc * h] FP32
     mlp_in_dev: phonon_kernels::DeviceBuf,     // [max_tokens, h] FP32
-    moe_out_dev: phonon_kernels::DeviceBuf,    // [max_tokens, h] FP32
+    moe_out_dev: phonon_kernels::DeviceBuf,    // [max_tokens, h] FP32 / fixed-point i32
+    mlp_inj_dev: phonon_kernels::DeviceBuf, // [max_tokens, hc] FP32 precomputed MLP HC inject weights
 }
 
 impl MacroPrefillWorkspace {
@@ -347,16 +348,18 @@ impl MacroPrefillWorkspace {
             phonon_kernels::alloc_bytes(max_tokens * hc * h * 4).map_err(map_err)?;
         let mlp_in_dev = phonon_kernels::alloc_bytes(max_tokens * h * 4).map_err(map_err)?;
         let moe_out_dev = phonon_kernels::alloc_bytes(max_tokens * h * 4).map_err(map_err)?;
+        let mlp_inj_dev = phonon_kernels::alloc_bytes(max_tokens * hc * 4).map_err(map_err)?;
         Ok(Self {
             max_tokens,
             hidden_f32_dev,
             mlp_in_dev,
             moe_out_dev,
+            mlp_inj_dev,
         })
     }
 
     fn bytes_for(max_tokens: usize, hc: usize, h: usize) -> usize {
-        max_tokens * (hc + 2) * h * 4
+        max_tokens * ((hc + 2) * h + hc) * 4
     }
 }
 
@@ -1914,6 +1917,23 @@ impl Engine {
             }
         }
 
+        let prof_enabled = std::env::var("PHONON_PREFILL_PROFILE").ok().as_deref() == Some("1");
+        let mut t_hc_ms = 0.0f64;
+        let mut t_gdn_proj_ms = 0.0f64;
+        let mut t_gdn_core_ms = 0.0f64;
+        let mut t_qsa_proj_ms = 0.0f64;
+        let mut t_qsa_core_ms = 0.0f64;
+        let mut t_shared_ms = 0.0f64;
+        let mut t_moe_ms = 0.0f64;
+        let prof_t0 = std::time::Instant::now();
+        macro_rules! prof_tick {
+            ($acc:expr, $t:expr) => {
+                if prof_enabled {
+                    let _ = phonon_kernels::stream_sync(&chain.stream);
+                    $acc += $t.elapsed().as_secs_f64() * 1000.0;
+                }
+            };
+        }
         let mut routed_ids_all: Vec<u32> = Vec::with_capacity(total_m * top_k);
         let mut routed_weights_all: Vec<f32> = Vec::with_capacity(total_m * top_k);
         let last_chunk_len = chunks.last().map(|c| c.len()).unwrap_or(0);
@@ -1932,15 +1952,25 @@ impl Engine {
                 let pos_c = start_pos + tok_off;
                 let end_c = pos_c + t;
 
-                phonon_kernels::copy_d2d_async(
-                    &mut chain.hidden_a_dev,
-                    0,
-                    &macro_ws.hidden_f32_dev,
-                    tok_off * hdim * 4,
-                    t * hdim * 4,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
+                let attn_inj_mat = get_mat(layer.attn_hc.block_inject_weight.as_ref().unwrap())?;
+                let mlp_inj_mat = get_mat(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?;
+                let zero_copy_hc = layer.ple.is_none()
+                    && hc == 4
+                    && matches!(attn_inj_mat, DenseMat::VramFp8Row { .. });
+                let fast_mlp_phase_c =
+                    hc == 4 && matches!(mlp_inj_mat, DenseMat::VramFp8Row { .. });
+
+                if !zero_copy_hc {
+                    phonon_kernels::copy_d2d_async(
+                        &mut chain.hidden_a_dev,
+                        0,
+                        &macro_ws.hidden_f32_dev,
+                        tok_off * hdim * 4,
+                        t * hdim * 4,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                }
                 let mut cur_is_a = true;
 
                 // PLE injection at layer 1.
@@ -2024,8 +2054,22 @@ impl Engine {
                     }
                 }
 
+                let pt = std::time::Instant::now();
                 // Attention HC mix.
-                {
+                if zero_copy_hc {
+                    hc_ws.hc_mix_mat_offset_dev(
+                        &macro_ws.hidden_f32_dev,
+                        tok_off * hdim,
+                        get_mat(&layer.attn_hc.hc_norm)?,
+                        get_mat(&layer.attn_hc.input_mix_weight_down)?,
+                        get_mat(&layer.attn_hc.input_mix_weight_up)?,
+                        &mut chain.normed_dev,
+                        &mut chain.block_in_dev,
+                        t,
+                        eps,
+                        &chain.stream,
+                    )?;
+                } else {
                     let h_cur = if cur_is_a {
                         &chain.hidden_a_dev
                     } else {
@@ -2064,9 +2108,11 @@ impl Engine {
                     .map_err(map_err)?;
                 }
 
+                prof_tick!(t_hc_ms, pt);
                 // Attention block: GDN or QSA.
                 match layer.kind {
                     LayerKind::Gdn => {
+                        let pt_g = std::time::Instant::now();
                         let g = layer.gdn.as_ref().unwrap();
                         crate::dense::linear_fused4_dev_async(
                             &chain.block_in_dev,
@@ -2078,6 +2124,8 @@ impl Engine {
                             h,
                             &chain.stream,
                         )?;
+                        prof_tick!(t_gdn_proj_ms, pt_g);
+                        let pt_gc = std::time::Instant::now();
                         gdn_ws.forward_seq_dev(
                             slot.gdn_states_gpu[li].as_mut().unwrap(),
                             self.gdn_weights_gpu[li].as_ref().unwrap(),
@@ -2114,6 +2162,8 @@ impl Engine {
                                 }
                             }
                         }
+                        prof_tick!(t_gdn_core_ms, pt_gc);
+                        let pt_go = std::time::Instant::now();
                         get_mat(&g.out_proj)?.linear_dev_async(
                             &chain.attn_core_dev,
                             &mut chain.block_out_dev,
@@ -2122,8 +2172,10 @@ impl Engine {
                             4096,
                             &chain.stream,
                         )?;
+                        prof_tick!(t_gdn_proj_ms, pt_go);
                     }
                     LayerKind::Qsa => {
+                        let pt_q = std::time::Instant::now();
                         let q = layer.qsa.as_ref().unwrap();
                         crate::dense::linear_fused3_dev_async(
                             &chain.block_in_dev,
@@ -2134,6 +2186,8 @@ impl Engine {
                             h,
                             &chain.stream,
                         )?;
+                        prof_tick!(t_qsa_proj_ms, pt_q);
+                        let pt_qc = std::time::Instant::now();
                         qsa_ws.forward_chunk_dev(
                             &qsa_cfg,
                             slot.kv_caches_gpu[li].as_mut().unwrap(),
@@ -2146,6 +2200,8 @@ impl Engine {
                             t,
                             &chain.stream,
                         )?;
+                        prof_tick!(t_qsa_core_ms, pt_qc);
+                        let pt_qo = std::time::Instant::now();
                         get_mat(&q.o_proj)?.linear_dev_async(
                             &chain.attn_core_dev,
                             &mut chain.block_out_dev,
@@ -2154,28 +2210,52 @@ impl Engine {
                             4096,
                             &chain.stream,
                         )?;
+                        prof_tick!(t_qsa_proj_ms, pt_qo);
                     }
                 }
 
-                // Attention HC combine -> store post-attn hidden in macro_ws.hidden_f32_dev.
-                {
-                    let (h_cur, h_nxt) = if cur_is_a {
-                        (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
-                    } else {
-                        (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
-                    };
-                    hc_ws.hc_combine_mat_dev(
-                        h_cur,
+                let pt_hc2 = std::time::Instant::now();
+                // Attention HC combine -> post-attn hidden in macro_ws.hidden_f32_dev + MLP HC mix.
+                if zero_copy_hc {
+                    hc_ws.hc_combine_mat_offset_inplace_dev(
+                        &mut macro_ws.hidden_f32_dev,
+                        tok_off * hdim,
                         &chain.normed_dev,
                         &chain.block_out_dev,
-                        get_mat(layer.attn_hc.block_inject_weight.as_ref().unwrap())?,
-                        h_nxt,
+                        attn_inj_mat,
                         t,
                         &chain.stream,
                     )?;
-                    cur_is_a = !cur_is_a;
-                }
-                {
+                    hc_ws.hc_mix_mat_offset_dev(
+                        &macro_ws.hidden_f32_dev,
+                        tok_off * hdim,
+                        get_mat(&layer.mlp_hc.hc_norm)?,
+                        get_mat(&layer.mlp_hc.input_mix_weight_down)?,
+                        get_mat(&layer.mlp_hc.input_mix_weight_up)?,
+                        &mut chain.normed_dev,
+                        &mut chain.block_in_dev,
+                        t,
+                        eps,
+                        &chain.stream,
+                    )?;
+                } else {
+                    {
+                        let (h_cur, h_nxt) = if cur_is_a {
+                            (&chain.hidden_a_dev, &mut chain.hidden_b_dev)
+                        } else {
+                            (&chain.hidden_b_dev, &mut chain.hidden_a_dev)
+                        };
+                        hc_ws.hc_combine_mat_dev(
+                            h_cur,
+                            &chain.normed_dev,
+                            &chain.block_out_dev,
+                            attn_inj_mat,
+                            h_nxt,
+                            t,
+                            &chain.stream,
+                        )?;
+                        cur_is_a = !cur_is_a;
+                    }
                     let h_post_attn = if cur_is_a {
                         &chain.hidden_a_dev
                     } else {
@@ -2191,7 +2271,6 @@ impl Engine {
                     )
                     .map_err(map_err)?;
 
-                    // MLP HC mix -> block_in_dev -> copy to macro_ws.mlp_in_dev.
                     hc_ws.hc_mix_mat_dev(
                         h_post_attn,
                         get_mat(&layer.mlp_hc.hc_norm)?,
@@ -2201,6 +2280,16 @@ impl Engine {
                         &mut chain.block_in_dev,
                         t,
                         eps,
+                        &chain.stream,
+                    )?;
+                }
+                if fast_mlp_phase_c {
+                    hc_ws.hc_compute_inj_mat_dev(
+                        &chain.normed_dev,
+                        mlp_inj_mat,
+                        &mut macro_ws.mlp_inj_dev,
+                        tok_off,
+                        t,
                         &chain.stream,
                     )?;
                 }
@@ -2235,6 +2324,8 @@ impl Engine {
                 )
                 .map_err(map_err)?;
 
+                prof_tick!(t_hc_ms, pt_hc2);
+                let pt_sh = std::time::Instant::now();
                 // Shared expert -> initialize macro_ws.moe_out_dev[tok_off..tok_off+t].
                 get_mat(&layer.moe_dense.shared_gate_proj)?.linear_dev_async(
                     &chain.block_in_dev,
@@ -2287,6 +2378,7 @@ impl Engine {
                 )
                 .map_err(map_err)?;
 
+                prof_tick!(t_shared_ms, pt_sh);
                 // Sync to read this micro-chunk's routed_ids/weights before next micro-chunk overwrites pinned_router_*.
                 phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
                 let rids = unsafe {
@@ -2310,6 +2402,7 @@ impl Engine {
                 tok_off += t;
             }
 
+            let pt_moe = std::time::Instant::now();
             // Phase B: Expert-amortized MoE across ALL total_m tokens at once!
             moe_ws.forward_layer_macro_dev(
                 &self.weights,
@@ -2323,63 +2416,127 @@ impl Engine {
                 &chain.stream,
             )?;
 
-            // Phase C: MLP HC combine per micro-chunk.
-            let mut tok_off_c = 0usize;
-            for (ci, &chunk) in chunks.iter().enumerate() {
-                let t = chunk.len();
-                phonon_kernels::copy_d2d_async(
-                    &mut chain.hidden_a_dev,
-                    0,
-                    &macro_ws.hidden_f32_dev,
-                    tok_off_c * hdim * 4,
-                    t * hdim * 4,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                phonon_kernels::grouped_gemma_rmsnorm_bf16w_dev(
-                    &chain.hidden_a_dev,
-                    get_mat(&layer.mlp_hc.hc_norm)?.bf16_buf()?,
-                    &mut chain.normed_dev,
-                    t,
+            prof_tick!(t_moe_ms, pt_moe);
+            let pt_hc3 = std::time::Instant::now();
+            // Phase C: MLP HC combine.
+            let mlp_inj_mat_c = get_mat(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?;
+            if hc == 4 && matches!(mlp_inj_mat_c, DenseMat::VramFp8Row { .. }) {
+                phonon_kernels::hc_combine_precomp_inj_fixed_inplace_dev(
+                    &mut macro_ws.hidden_f32_dev,
+                    &macro_ws.moe_out_dev,
+                    &macro_ws.mlp_inj_dev,
+                    total_m,
                     hc,
                     h,
-                    eps,
                     &chain.stream,
                 )
                 .map_err(map_err)?;
-                phonon_kernels::moe_fixed_to_f32_slice_dev(
-                    &macro_ws.moe_out_dev,
-                    tok_off_c * h,
-                    &mut chain.block_out_dev,
-                    t * h,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
-                hc_ws.hc_combine_mat_dev(
-                    &chain.hidden_a_dev,
-                    &chain.normed_dev,
-                    &chain.block_out_dev,
-                    get_mat(layer.mlp_hc.block_inject_weight.as_ref().unwrap())?,
-                    &mut chain.hidden_b_dev,
-                    t,
-                    &chain.stream,
-                )?;
-                if li + 1 < num_layers {
+                if li + 1 == num_layers {
+                    // Copy just the final token (32 KB) to hidden_b_dev for final_hc_mixer compatibility.
                     phonon_kernels::copy_d2d_async(
-                        &mut macro_ws.hidden_f32_dev,
-                        tok_off_c * hdim * 4,
-                        &chain.hidden_b_dev,
+                        &mut chain.hidden_b_dev,
+                        (last_chunk_len - 1) * hdim * 4,
+                        &macro_ws.hidden_f32_dev,
+                        (total_m - 1) * hdim * 4,
+                        hdim * 4,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    self.last_chain_cur_is_a = false;
+                }
+            } else {
+                let mut tok_off_c = 0usize;
+                for (ci, &chunk) in chunks.iter().enumerate() {
+                    let t = chunk.len();
+                    phonon_kernels::copy_d2d_async(
+                        &mut chain.hidden_a_dev,
                         0,
+                        &macro_ws.hidden_f32_dev,
+                        tok_off_c * hdim * 4,
                         t * hdim * 4,
                         &chain.stream,
                     )
                     .map_err(map_err)?;
-                } else if ci + 1 == chunks.len() {
-                    // Last micro-chunk of last layer: hidden_b_dev holds exact FP32 final hidden!
-                    self.last_chain_cur_is_a = false;
+                    phonon_kernels::grouped_gemma_rmsnorm_bf16w_dev(
+                        &chain.hidden_a_dev,
+                        get_mat(&layer.mlp_hc.hc_norm)?.bf16_buf()?,
+                        &mut chain.normed_dev,
+                        t,
+                        hc,
+                        h,
+                        eps,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    phonon_kernels::moe_fixed_to_f32_slice_dev(
+                        &macro_ws.moe_out_dev,
+                        tok_off_c * h,
+                        &mut chain.block_out_dev,
+                        t * h,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    hc_ws.hc_combine_mat_dev(
+                        &chain.hidden_a_dev,
+                        &chain.normed_dev,
+                        &chain.block_out_dev,
+                        mlp_inj_mat_c,
+                        &mut chain.hidden_b_dev,
+                        t,
+                        &chain.stream,
+                    )?;
+                    if li + 1 < num_layers {
+                        phonon_kernels::copy_d2d_async(
+                            &mut macro_ws.hidden_f32_dev,
+                            tok_off_c * hdim * 4,
+                            &chain.hidden_b_dev,
+                            0,
+                            t * hdim * 4,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                    } else if ci + 1 == chunks.len() {
+                        self.last_chain_cur_is_a = false;
+                    }
+                    tok_off_c += t;
                 }
-                tok_off_c += t;
             }
+            prof_tick!(t_hc_ms, pt_hc3);
+        }
+
+        if prof_enabled {
+            let total_ms = prof_t0.elapsed().as_secs_f64() * 1000.0;
+            let accounted = t_hc_ms
+                + t_gdn_proj_ms
+                + t_gdn_core_ms
+                + t_qsa_proj_ms
+                + t_qsa_core_ms
+                + t_shared_ms
+                + t_moe_ms;
+            let t_other_ms = (total_ms - accounted).max(0.0);
+            eprintln!(
+                "[prefill-profile] pos={}..{} (M={}): total={:.1}ms | moe={:.1}ms ({:.1}%) | qsa_core={:.1}ms ({:.1}%) | gdn_core={:.1}ms ({:.1}%) | hc={:.1}ms ({:.1}%) | gdn_proj={:.1}ms ({:.1}%) | qsa_proj={:.1}ms ({:.1}%) | shared={:.1}ms ({:.1}%) | other={:.1}ms ({:.1}%)",
+                slot.pos_cursor,
+                slot.pos_cursor + total_m,
+                total_m,
+                total_ms,
+                t_moe_ms,
+                100.0 * t_moe_ms / total_ms,
+                t_qsa_core_ms,
+                100.0 * t_qsa_core_ms / total_ms,
+                t_gdn_core_ms,
+                100.0 * t_gdn_core_ms / total_ms,
+                t_hc_ms,
+                100.0 * t_hc_ms / total_ms,
+                t_gdn_proj_ms,
+                100.0 * t_gdn_proj_ms / total_ms,
+                t_qsa_proj_ms,
+                100.0 * t_qsa_proj_ms / total_ms,
+                t_shared_ms,
+                100.0 * t_shared_ms / total_ms,
+                t_other_ms,
+                100.0 * t_other_ms / total_ms,
+            );
         }
 
         slot.pos_cursor += total_m;

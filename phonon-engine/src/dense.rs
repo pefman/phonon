@@ -1532,6 +1532,74 @@ impl HcWorkspace {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_mat_offset_inplace_dev(
+        &mut self,
+        hyper_io_dev: &mut phonon_kernels::DeviceBuf,
+        hyper_elem_offset: usize,
+        normed_dev: &phonon_kernels::DeviceBuf,
+        block_out_dev: &phonon_kernels::DeviceBuf,
+        block_inject: &DenseMat,
+        t: usize,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        match block_inject {
+            DenseMat::VramFp8Row {
+                buf: bi,
+                scales_off: bis,
+            } => phonon_kernels::hc_combine_fp8_row_offset_inplace_dev(
+                hyper_io_dev,
+                hyper_elem_offset,
+                normed_dev,
+                block_out_dev,
+                bi,
+                *bis,
+                t,
+                self.hc_count,
+                self.hidden,
+                stream,
+            )
+            .map_err(map_err),
+            _ => Err(EngineError::Invalid(
+                "unsupported HC combine offset inplace codec".into(),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_compute_inj_mat_dev(
+        &mut self,
+        normed_dev: &phonon_kernels::DeviceBuf,
+        block_inject: &DenseMat,
+        s_inj_out_dev: &mut phonon_kernels::DeviceBuf,
+        out_tok_offset: usize,
+        t: usize,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        match block_inject {
+            DenseMat::VramFp8Row {
+                buf: bi,
+                scales_off: bis,
+            } => phonon_kernels::hc_compute_inj_fp8_row_dev(
+                normed_dev,
+                bi,
+                *bis,
+                s_inj_out_dev,
+                out_tok_offset,
+                t,
+                self.hc_count,
+                self.hidden,
+                stream,
+            )
+            .map_err(map_err),
+            _ => Err(EngineError::Invalid(
+                "unsupported HC compute inj codec".into(),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn shared_add_hc_combine_mat_dev(
         &mut self,
         hyper_in_dev: &phonon_kernels::DeviceBuf,
