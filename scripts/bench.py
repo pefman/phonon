@@ -359,12 +359,14 @@ def stream_chat_request(
     max_tokens: int,
     seed: int = 42,
     timeout_s: float = 300.0,
+    system: str | None = None,
 ) -> dict[str, Any]:
     """Send one streaming greedy chat completion request and measure exact timings."""
     payload = json.dumps(
         {
             "model": "qwen4-35b-a3b-nvfp4",
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": ([{"role": "system", "content": system}] if system else [])
+            + [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens,
             "temperature": 0.0,
             "seed": seed,
@@ -386,6 +388,7 @@ def stream_chat_request(
     tok_times: list[float] = []
     content_parts: list[str] = []
     prompt_tokens = 0
+    cached_tokens = 0
     completion_tokens = 0
     finish_reason = None
 
@@ -407,6 +410,8 @@ def stream_chat_request(
         if obj.get("usage"):
             prompt_tokens = int(obj["usage"].get("prompt_tokens", prompt_tokens))
             completion_tokens = int(obj["usage"].get("completion_tokens", completion_tokens))
+            details = obj["usage"].get("prompt_tokens_details") or {}
+            cached_tokens = int(details.get("cached_tokens", cached_tokens) or 0)
         choices = obj.get("choices") or []
         if choices:
             delta = choices[0].get("delta") or {}
@@ -434,6 +439,7 @@ def stream_chat_request(
 
     return {
         "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
         "completion_tokens": out_toks,
         "emitted_chunks": len(tok_times),
         "ttft_ms": ttft_ms,
@@ -732,6 +738,102 @@ def format_wall(seconds: float) -> str:
     return f"{mins}m {secs:.1f}s ({seconds:.1f} s)"
 
 
+WARM_PREFIX_WORDS = (("warm-8k+turn/64", 6090), ("warm-28k+turn/64", 21300))
+WARM_TURNS = (
+    "In two sentences, what is the main risk described above?",
+    "List three concrete next steps based on the context.",
+    "Which detail above matters most for latency, and why?",
+    "Summarize the context in one short paragraph.",
+    "What question would you ask the author first?",
+    "Name one assumption above that could be wrong.",
+)
+
+
+def run_warm_prefix_workload(port: int, name: str, words: int, seed: int, runs: int, vram_tracker: list[int]) -> dict[str, Any]:
+    """Shared long system prefix + a short new user turn per request (agent-style follow-ups).
+
+    The first request primes the prompt-prefix cache and is recorded as the cold reference;
+    the following requests each send a different short turn and measure warm TTFT."""
+    system = make_seeded_text(words, seed, "You are a coding agent. Use the context above.")
+    cold = stream_chat_request(port, WARM_TURNS[0], max_tokens=64, seed=seed, system=system)
+    vram_tracker[0] = max(vram_tracker[0], query_vram_used_mib())
+    samples = []
+    for i in range(runs):
+        turn = WARM_TURNS[1 + i % (len(WARM_TURNS) - 1)]
+        samples.append(stream_chat_request(port, turn, max_tokens=64, seed=seed, system=system))
+        vram_tracker[0] = max(vram_tracker[0], query_vram_used_mib())
+    return {
+        "name": name,
+        "label": "warm (prefix cached)",
+        "prompt_tokens": samples[0]["prompt_tokens"],
+        "cached_tokens_median": int(round(statistics.median([s["cached_tokens"] for s in samples]))),
+        "runs": runs,
+        "cold_ttft_ms": round(cold["ttft_ms"], 3),
+        "cold_cached_tokens": cold["cached_tokens"],
+        "ttft_ms": summarize_latency([s["ttft_ms"] for s in samples]),
+        "decode_tok_s": summarize_throughput([s["decode_tok_s"] for s in samples if s["decode_tok_s"] > 0]),
+        "raw_ttft_ms": [round(s["ttft_ms"], 3) for s in samples],
+        "raw_cached_tokens": [s["cached_tokens"] for s in samples],
+    }
+
+
+def run_warm_pass(args: Any, style: str, server_bin: Path, model_path: Path, tok_path: Path | None, extra_env: dict[str, str], vram_hwm: list[int]) -> dict[str, Any] | None:
+    """Second server pass with --prefix-cache on. Skipped for binaries without the flag."""
+    if not server_supports_flag(server_bin, style, "--prefix-cache"):
+        print("[bench] server has no --prefix-cache flag; skipping warm rows", flush=True)
+        return None
+    port = find_free_port()
+    serve_args = [a for a in args.serve_arg]
+    if "--prefix-cache" not in serve_args:
+        serve_args += ["--prefix-cache", "on"]
+    cmd = build_server_cmd(style, server_bin, model_path, tok_path, port, 32768, args.kv_cache, args.dflash, 1, serve_args)
+    print(f"[bench] warm pass ({style}): {' '.join(cmd)}", flush=True)
+    proc, _lines, _t = start_server(cmd, port, extra_env, run_label=f"{args.label}-warm")
+    out: dict[str, Any] = {}
+    try:
+        stream_chat_request(port, TG_INSTRUCTION, max_tokens=8, seed=args.seed)
+        for k, (name, words) in enumerate(WARM_PREFIX_WORDS):
+            w = run_warm_prefix_workload(port, name, words, args.seed + 20 + k, 5, vram_hwm)
+            out[name] = w
+            print(
+                f"[bench] {name}: prompt={w['prompt_tokens']} cached_tok={w['cached_tokens_median']} "
+                f"cold TTFT {w['cold_ttft_ms']:.1f} ms -> warm TTFT p50 {w['ttft_ms']['p50']:.1f} ms",
+                flush=True,
+            )
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    return out
+
+
+def render_warm_markdown(warm: dict[str, Any] | None) -> list[str]:
+    if not warm:
+        return []
+    lines = [
+        "",
+        "## Warm (prefix cached): agent-style follow-up turns",
+        "",
+        "All rows above are **cold** (prompt-prefix cache off). These rows run in a separate server pass with "
+        "`--prefix-cache on`: a shared long system prompt, then a different short user turn per request. "
+        "Cold TTFT is the first request of the pass (cache empty); warm TTFT is the median of the follow-ups.",
+        "",
+        "| Workload | Prompt tok | cached_tok | Cold TTFT (ms) | Warm TTFT p50 / p99 (ms) | Speed-up |",
+        "|---|---:|---:|---:|---|---:|",
+    ]
+    for name, w in warm.items():
+        tt = w["ttft_ms"]
+        sp = w["cold_ttft_ms"] / tt["p50"] if tt["p50"] > 0 else 0.0
+        lines.append(
+            f"| `{name}` warm (prefix cached) | {w['prompt_tokens']} | {w['cached_tokens_median']} | "
+            f"{w['cold_ttft_ms']:.1f} | {tt['p50']:.1f} / {tt['p99']:.1f} | {sp:.1f}x |"
+        )
+    return lines
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     hw = report["hardware"]
     wl = report["workloads"]
@@ -756,7 +858,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"| Host memory | {hw['ram_gib']} GiB {hw['ram_type']} |",
         f"| Recorded | {hw['recorded_utc']} |",
         "",
-        "## Headline metrics (standard suite)",
+        "## Headline metrics (standard suite, cold: prefix cache off)",
         "",
         "| Workload | Prompt tok | Gen tok | Prefill tok/s (med, min–max, ±σ) | Decode tok/s (med, min–max, ±σ) | TTFT p50 / p99 (ms) | ITL p50 / p99 (ms) |",
         "|---|---:|---:|---|---|---|---|",
@@ -781,6 +883,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| `{key}` | {w['prompt_tokens']} | {w['completion_tokens_median']} | {pf_s} | {dc_s} | "
             f"{tt['p50']:.1f} / {tt['p99']:.1f} | {itl_s} |"
         )
+
+    lines += render_warm_markdown(report.get("warm"))
 
     if "chat-1k/256" in wl:
         c = wl["chat-1k/256"]
@@ -1060,6 +1164,10 @@ def main(argv: list[str] | None = None) -> int:
             proc.kill()
             proc.wait(timeout=5)
 
+    warm = None
+    if args.suite == "standard" and not args.concurrency_only:
+        warm = run_warm_pass(args, style, server_bin, model_path, tok_path, extra_env, vram_hwm)
+
     stderr_info = parse_server_stderr(stderr_lines)
     wall_s = time.perf_counter() - t_suite_start
 
@@ -1086,6 +1194,7 @@ def main(argv: list[str] | None = None) -> int:
             **stderr_info,
         },
         "extended": extended,
+        "warm": warm,
     }
 
     out_dir.mkdir(parents=True, exist_ok=True)

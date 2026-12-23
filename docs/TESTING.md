@@ -98,6 +98,12 @@ systemd-run --user --scope --slice=background.slice \
 
 - **README speed table:** Every version's exit gate must also add that version's benchmark medians (prefill, decode, TTFT, hardware) and a link to its `docs/benchmarks/` file to the README roadmap speed table; earlier rows stay unchanged (append-only).
 
+### Cold vs warm (prompt-prefix cache)
+
+- **Cold rows (headline table):** `pp512`, `tg128`, `pp2048`, `pp8192`, `tg128@d8192` and `chat-1k/256` always run with the prompt-prefix cache off (`bench.py` passes `--prefix-cache off` when the server supports it), because the suite repeats identical prompts. These numbers measure full prefill and stay comparable with older releases.
+- **Warm rows:** the standard suite then starts a second server pass with `--prefix-cache on` and reports `warm-8k+turn/64` and `warm-28k+turn/64`, labeled **warm (prefix cached)**: a shared ~8K / ~28K-token system prompt followed by a different short user turn per request (agent-style follow-ups). Each row shows prompt tokens, `cached_tok` (from `usage.prompt_tokens_details.cached_tokens`), the cold TTFT of the first request and the warm TTFT p50/p99 of the follow-ups.
+- **Older binaries** without the `--prefix-cache` flag skip the warm rows; never compare a warm row with a cold row as if they were the same workload.
+
 ## 6. Agent harness gate (advisory in v0.5.1)
 
 End-to-end tests drive real coding-agent harnesses (`pi` and `opencode`) against a live `phonon serve` instance on port `18082` (`--context 131072`) using isolated repo-local configs under `tests/harness/` (user configs in `~/.pi` and `~/.config/opencode` are never touched).
@@ -151,6 +157,7 @@ Verified in `xtask/src/quality.rs` (`cargo xtask quality [--v1 PATH] [--v2 PATH]
 - **2026-12-21:** Added §6 Agent harness gate (`scripts/harness-test.sh`, `pi` + `opencode`, thinking on/off, default minimal system prompt with optional `--full-prompt`) as an advisory gate in v0.5.1.
 - **2026-12-23:** Made the community benchmark `reference_prefix` check configuration-aware (`all-vram` vs `offloaded` expert residency). `benchmarks/community/reference/v<version>.json` (`phonon-community-reference/2`) now stores per-configuration references; `--capture-reference` merges new configurations without overwriting existing ones. Submissions are checked against the matching configuration's reference (mandatory whenever present, `>= 5/6` prompts matching 32-token greedy prefix). When no reference has been captured for a submission's configuration yet, `reference_prefix` records `pass: null` with `status: "no_reference_for_config"` (or `"config_mismatch"`), and `q2_tasks` (`>= 24/30`) plus `dflash_identity` (`3/3`) remain mandatory hard gates for `overall: "pass"`. Owner-approved 2026-12-23.
 - **2026-12-22:** Recalibrated Format v2 Gate Q1 thresholds (`KLD <= 0.052`, `Top-1 >= 93.5%`, `PPL ratio <= 1.010`, replacing the initial pre-measurement `0.015` / `97.5%` draft limits) based on the measured 40-layer MoE sensitivity controls (v1 BF16-KV vs NVFP4-KV: KLD `0.0427` / Top-1 `94.75%`; single layer-0 1-ULP flip: KLD `0.0467` / Top-1 `95.20%`; full v2: KLD `0.0466-0.0470` / Top-1 `94.57-94.61%` / PPL `0.9922-0.9936`), and added Gate Q2 greedy task-accuracy check (`tests/quality/tasks.json`, 30 tasks, pass if `v2 >= v1 - 1`). Owner-approved 2026-12-22.
+- **2026-12-23:** Benchmarks now report cold and warm separately: the headline table is cold (prefix cache off); a second pass adds **warm (prefix cached)** rows with `cached_tok` (§5).
 
 ## 8. Standard eval subsets, G-24 golden, and CI coverage
 

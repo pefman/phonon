@@ -30,7 +30,8 @@ use crate::chat_template::{RenderOpts, render_qwen4_prompt, resolve_effort};
 use crate::openai::{
     ChatChoice, ChatChunkChoice, ChatCompletionChunk, ChatCompletionRequest,
     ChatCompletionResponse, ChatDelta, ChatResponseMessage, ErrorBody, ErrorResponse,
-    HealthResponse, ModelObject, ModelsResponse, ToolCallDelta, ToolCallFunctionDelta, Usage,
+    HealthResponse, ModelObject, ModelsResponse, PromptTokensDetails, ToolCallDelta,
+    ToolCallFunctionDelta, Usage,
 };
 use crate::parser::{OutputParser, ParseOutput};
 use crate::scheduler::{SchedulerHandle, SubmitRequest, TokenEvent};
@@ -497,6 +498,9 @@ async fn handle_chat_completions(
                 prompt_tokens: prompt_len,
                 completion_tokens: total_gen,
                 total_tokens: prompt_len + total_gen,
+                prompt_tokens_details: Some(PromptTokensDetails {
+                    cached_tokens: cached_tok,
+                }),
             },
         })
         .into_response()
@@ -692,6 +696,9 @@ async fn handle_chat_completions(
                         prompt_tokens,
                         completion_tokens,
                         total_tokens: prompt_tokens + completion_tokens,
+                        prompt_tokens_details: Some(PromptTokensDetails {
+                            cached_tokens: cached_tok,
+                        }),
                     }),
                 };
                 if let Ok(s) = serde_json::to_string(&usage_chunk) {
