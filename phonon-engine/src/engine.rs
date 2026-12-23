@@ -225,6 +225,44 @@ fn prefix_cache_max_snaps() -> usize {
 }
 
 /// Length of the common token prefix of two sequences.
+/// Split prompt_ids[start..] into prefill chunks on the global chunk grid: after a restore
+/// at an unaligned boundary the first chunk only runs up to the next chunk multiple.
+fn prefill_spans(prompt_ids: &[u32], start: usize, chunk: usize) -> Vec<&[u32]> {
+    let mut out = Vec::new();
+    let mut a = start;
+    while a < prompt_ids.len() {
+        let b = ((a / chunk + 1) * chunk).min(prompt_ids.len());
+        out.push(&prompt_ids[a..b]);
+        a = b;
+    }
+    out
+}
+
+fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name).ok().as_deref() {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => default,
+    }
+}
+
+/// Exact mode (default): restore only at prefill-chunk multiples, so the remaining chunk
+/// partition (and with it every per-chunk activation scale) matches a cold run bit for bit.
+/// PHONON_PREFIX_EXACT=0 also snapshots at the exact prompt end and after the reply and
+/// restores from any boundary: follow-ups prefill only their new tokens, but results are no
+/// longer bit-identical to a cold run (same numerics class as a different chunk size).
+fn prefix_exact() -> bool {
+    env_flag("PHONON_PREFIX_EXACT", true)
+}
+
+fn prefix_restorable(boundary: usize, chunk: usize) -> bool {
+    boundary.is_multiple_of(chunk) || !prefix_exact()
+}
+
+fn prefix_trace() -> bool {
+    env_flag("PHONON_PREFIX_TRACE", false)
+}
+
 pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
@@ -290,6 +328,7 @@ pub struct Engine {
     prefix_cache_enabled: bool,
     /// Tokens served from the prefix cache by the most recent solo generation.
     prefix_hit: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    prefix_last_usable: bool,
 }
 
 impl Engine {
@@ -924,6 +963,7 @@ impl Engine {
                 .map(|v| v != "0" && v != "off")
                 .unwrap_or(true),
             prefix_hit: Default::default(),
+            prefix_last_usable: false,
         };
 
         // Optional --calibrate startup pass (prefill-only on ~40 mixed tokens before allocating slabs).
@@ -1149,8 +1189,9 @@ impl Engine {
             let common = common_prefix_len(&cache.tokens, prompt);
             cache.truncate(common);
             if let Some(i) = cache.snaps.iter().rposition(|s| {
-                s.boundary < prompt.len() && s.boundary.is_multiple_of(self.prefill_chunk)
+                s.boundary < prompt.len() && prefix_restorable(s.boundary, self.prefill_chunk)
             }) {
+                let tr = Instant::now();
                 if let Err(e) = self.prefix_restore(&cache.snaps[i]) {
                     cache.invalidate();
                     self.prefix_cache = cache;
@@ -1158,6 +1199,14 @@ impl Engine {
                     return Err(e);
                 }
                 start = cache.snaps[i].boundary;
+                if prefix_trace() {
+                    eprintln!(
+                        "prefix-trace: restore boundary={} new_tok={} restore_ms={:.2}",
+                        start,
+                        prompt.len() - start,
+                        tr.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
             }
             cache.tokens = prompt.to_vec();
         } else {
@@ -1274,7 +1323,19 @@ impl Engine {
             ngram,
         });
         cache.snaps.sort_by_key(|s| s.boundary);
-        // Thin evenly (keep first and last) when over budget.
+        // Over budget: first drop older unaligned (junction) snapshots, keeping the newest
+        // two, then thin evenly (keep first and last).
+        let chunk = self.prefill_chunk;
+        while cache.snaps.len() > max_snaps {
+            let n = cache.snaps.len();
+            let Some(j) =
+                (0..n.saturating_sub(2)).find(|&j| !cache.snaps[j].boundary.is_multiple_of(chunk))
+            else {
+                break;
+            };
+            let s = cache.snaps.remove(j);
+            cache.free.push(s.buf);
+        }
         let mut i = 1;
         while cache.snaps.len() > max_snaps && cache.snaps.len() > 2 {
             if i >= cache.snaps.len() - 1 {
@@ -3948,7 +4009,48 @@ impl Engine {
     /// Prefills in 512-token chunks so long contexts (up to max_seq_len, e.g. 128K)
     /// fit comfortably within fixed GPU workspaces. Returning false from on_token
     /// stops generation early (e.g. client disconnect).
+    /// Generate for one prompt; afterwards snapshot the full conversation state (prompt plus
+    /// fed generated tokens) so a follow-up turn only prefills its truly new tokens.
     pub fn generate_streaming<F>(
+        &mut self,
+        prompt_ids: &[u32],
+        gen_opts: GenerateOpts,
+        hooks: &mut HookBus,
+        on_token: F,
+    ) -> EngineResult<Generation>
+    where
+        F: FnMut(u32, f32) -> bool,
+    {
+        self.prefix_last_usable = false;
+        let t = Instant::now();
+        let mut first_ms = None;
+        let mut on_token = on_token;
+        let g = self.generate_streaming_inner(prompt_ids, gen_opts, hooks, |id, lp| {
+            if first_ms.is_none() {
+                first_ms = Some(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            on_token(id, lp)
+        })?;
+        if prefix_trace() {
+            eprintln!(
+                "prefix-trace: first_token_ms={:.2} prefill_ms={:.2}",
+                first_ms.unwrap_or(0.0),
+                g.prefill_ms
+            );
+        }
+        if self.prefix_last_usable && !prefix_exact() {
+            let pos = self.slots[0].pos_cursor;
+            if pos > prompt_ids.len() && pos <= prompt_ids.len() + g.token_ids.len() {
+                let mut toks = prompt_ids.to_vec();
+                toks.extend_from_slice(&g.token_ids[..pos - prompt_ids.len()]);
+                self.prefix_cache.tokens = toks;
+                self.prefix_snapshot(pos)?;
+            }
+        }
+        Ok(g)
+    }
+
+    fn generate_streaming_inner<F>(
         &mut self,
         prompt_ids: &[u32],
         gen_opts: GenerateOpts,
@@ -4005,6 +4107,7 @@ impl Engine {
             && !hooks.is_enabled()
             && !gen_opts.record_routed_experts;
         let start = self.prefix_begin(prompt_ids, prefix_usable)?;
+        self.prefix_last_usable = prefix_usable && self.prefix_cache_enabled;
         if start > 0
             && let Some(p) = &self.prefill_progress
         {
@@ -4023,9 +4126,14 @@ impl Engine {
         }
 
         // Chunked prefill sized to GPU workspace capacity (2048 on >=14 GiB VRAM, 1024 on 12 GiB floor).
+        if let Some(m) = self.moe_ws.as_mut() {
+            m.last_vram_experts = 0;
+            m.last_stream_experts = 0;
+        }
         let t0 = Instant::now();
         let mut last_out = ForwardOut::Logits(Vec::new());
-        let chunks: Vec<&[u32]> = prompt_ids[start..].chunks(self.prefill_chunk).collect();
+        let chunks: Vec<&[u32]> = prefill_spans(prompt_ids, start, self.prefill_chunk);
+        let mut chunk_end = start;
         for (ci, chunk) in chunks.iter().enumerate() {
             if let Some(ref cf) = self.cancel_flag
                 && cf.load(std::sync::atomic::Ordering::Relaxed)
@@ -4069,12 +4177,29 @@ impl Engine {
             if let Some(p) = &self.prefill_progress {
                 p.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
             }
-            let end = start + ci * self.prefill_chunk + chunk.len();
-            if prefix_usable && end.is_multiple_of(self.prefill_chunk) {
+            chunk_end += chunk.len();
+            let end = chunk_end;
+            if prefix_usable && prefix_restorable(end, self.prefill_chunk) {
                 self.prefix_snapshot(end)?;
             }
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if prefix_trace() {
+            let (ve, se) = self
+                .moe_ws
+                .as_ref()
+                .map(|m| (m.last_vram_experts, m.last_stream_experts))
+                .unwrap_or((0, 0));
+            let mb = se as f64 * (1728.0 * 1024.0) / (1024.0 * 1024.0);
+            eprintln!(
+                "prefix-trace: prefill new_tok={} prefill_ms={:.2} vram_exp={} stream_exp={} stream_mib={:.1}",
+                prompt_ids.len() - start,
+                prefill_ms,
+                ve,
+                se,
+                mb
+            );
+        }
 
         let mut rng_state = gen_opts.sampling.map(|s| s.seed.max(1)).unwrap_or(1);
         let t_dec = Instant::now();
@@ -4960,9 +5085,14 @@ impl Engine {
         let mut top5 = Vec::with_capacity(gen_opts.max_tokens);
         let mut stats = DFlash2Stats::default();
 
+        if let Some(m) = self.moe_ws.as_mut() {
+            m.last_vram_experts = 0;
+            m.last_stream_experts = 0;
+        }
         let t0 = Instant::now();
         let mut last_out = ForwardOut::Logits(Vec::new());
-        let chunks: Vec<&[u32]> = prompt_ids[start..].chunks(self.prefill_chunk).collect();
+        let chunks: Vec<&[u32]> = prefill_spans(prompt_ids, start, self.prefill_chunk);
+        let mut chunk_end = start;
         for (ci, chunk) in chunks.iter().enumerate() {
             if let Some(ref cf) = self.cancel_flag
                 && cf.load(std::sync::atomic::Ordering::Relaxed)
@@ -4990,12 +5120,29 @@ impl Engine {
             if let Some(p) = &self.prefill_progress {
                 p.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
             }
-            let end = start + ci * self.prefill_chunk + chunk.len();
-            if prefix_usable && end.is_multiple_of(self.prefill_chunk) {
+            chunk_end += chunk.len();
+            let end = chunk_end;
+            if prefix_usable && prefix_restorable(end, self.prefill_chunk) {
                 self.prefix_snapshot(end)?;
             }
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if prefix_trace() {
+            let (ve, se) = self
+                .moe_ws
+                .as_ref()
+                .map(|m| (m.last_vram_experts, m.last_stream_experts))
+                .unwrap_or((0, 0));
+            let mb = se as f64 * (1728.0 * 1024.0) / (1024.0 * 1024.0);
+            eprintln!(
+                "prefix-trace: prefill new_tok={} prefill_ms={:.2} vram_exp={} stream_exp={} stream_mib={:.1}",
+                prompt_ids.len() - start,
+                prefill_ms,
+                ve,
+                se,
+                mb
+            );
+        }
 
         let (first_id, first_lp, first_top5) = match last_out {
             ForwardOut::GreedyTop5(id, lp, t5) => (id, lp, t5),

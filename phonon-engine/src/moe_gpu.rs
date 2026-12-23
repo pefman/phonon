@@ -365,6 +365,8 @@ pub struct MoeWorkspace {
     split_t1_overlap: bool,
     stats_enabled: bool,
     stats: MoeResidencyStats,
+    pub last_stream_experts: u64,
+    pub last_vram_experts: u64,
 }
 
 struct MoeResidencyStats {
@@ -581,6 +583,8 @@ impl MoeWorkspace {
             split_t1_overlap: std::env::var("PHONON_SPLIT_T1").ok().as_deref() == Some("1"),
             stats_enabled: std::env::var("PHONON_MOE_STATS").ok().as_deref() == Some("1"),
             stats: MoeResidencyStats::default(),
+            last_stream_experts: 0,
+            last_vram_experts: 0,
         })
     }
 
@@ -1890,6 +1894,8 @@ impl MoeWorkspace {
             }
         }
 
+        self.last_vram_experts += (ready_vram_entries.len() + promoted_lru_entries.len()) as u64;
+        self.last_stream_experts += stream_entries.len() as u64;
         let mut ready_vram_buckets: Vec<ExpertBucket> =
             Vec::with_capacity(ready_vram_entries.len());
         let mut ready_vram_ptrs: Vec<*const u8> = Vec::with_capacity(ready_vram_entries.len());
