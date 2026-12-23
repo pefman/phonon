@@ -222,6 +222,10 @@ struct LruState {
     ram_backing: Vec<Vec<Option<(usize, usize)>>>,
     /// Per-layer list of LRU-eligible VRAM slots (only slots whose resident expert has ram_backing).
     slots: Vec<Vec<LruSlot>>,
+    /// Decaying per-(layer, expert) route frequency for scan-resistant LFU-LRU eviction/admission.
+    freq: Vec<Vec<u16>>,
+    /// Per-layer step counter to periodically halve frequency counters.
+    layer_steps: Vec<u32>,
     clock: u64,
     hits: u64,
     misses: u64,
@@ -286,6 +290,8 @@ impl ExpertPool {
                 locs,
                 ram_backing: vec![vec![None; experts_per_layer]; num_layers],
                 slots: vec![Vec::new(); num_layers],
+                freq: vec![vec![0; experts_per_layer]; num_layers],
+                layer_steps: vec![0; num_layers],
                 clock: 0,
                 hits: 0,
                 misses: 0,
@@ -843,6 +849,8 @@ impl ExpertPool {
                 locs,
                 ram_backing,
                 slots: lru_slots,
+                freq: vec![vec![0; plan.experts_per_layer]; plan.num_layers],
+                layer_steps: vec![0; plan.num_layers],
                 clock: 0,
                 hits: 0,
                 misses: 0,
@@ -962,7 +970,14 @@ impl ExpertPool {
         let has_slots = !st.slots[layer].is_empty();
 
         if has_slots {
+            st.layer_steps[layer] = st.layer_steps[layer].wrapping_add(1);
+            if st.layer_steps[layer].is_multiple_of(512) {
+                for f in &mut st.freq[layer] {
+                    *f >>= 1;
+                }
+            }
             for &e in active_experts {
+                st.freq[layer][e] = st.freq[layer][e].saturating_add(1);
                 if matches!(st.locs[layer][e], ExpertLoc::Vram { .. }) {
                     st.hits += 1;
                     if let Some(slot) = st.slots[layer].iter_mut().find(|s| s.expert == e) {
@@ -975,15 +990,21 @@ impl ExpertPool {
                     ExpertLoc::PinnedRam { slab, byte_off } => (slab, byte_off),
                     _ => continue,
                 };
+                let e_freq = st.freq[layer][e];
                 let victim_idx = st.slots[layer]
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| !active_experts.contains(&s.expert))
-                    .min_by_key(|(_, s)| s.last_used)
+                    .min_by_key(|(_, s)| (st.freq[layer][s.expert], s.last_used))
                     .map(|(idx, _)| idx);
                 if let Some(vidx) = victim_idx {
                     st.misses += 1;
                     let victim = st.slots[layer][vidx];
+                    // Scan-resistant admission: only evict a resident expert if the incoming expert
+                    // is at least as frequent; otherwise stream the cold expert via staging buffer.
+                    if st.freq[layer][victim.expert] > e_freq {
+                        continue;
+                    }
                     if let Some((v_rslab, v_roff)) = st.ram_backing[layer][victim.expert] {
                         st.locs[layer][victim.expert] = ExpertLoc::PinnedRam {
                             slab: v_rslab,
