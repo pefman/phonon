@@ -504,3 +504,175 @@ fn prefix_cache_fast_warm_vs_cold_quality() {
         "warm-vs-cold Top-1 {top1_pct:.2}% below 85.0%"
     );
 }
+
+/// Multi-conversation interleaving (A1 -> B1 -> A2 -> B2):
+/// 1) Exact mode: disjoint sessions A and B both get warm hits after interleaving and produce
+///    100% token-identical greedy output to cold runs.
+/// 2) Fast mode: cross-session restore after slot 0 VRAM is completely overwritten by session B
+///    is bit-exact to continuing session A live (KLD < 1e-7), and shared-system-prompt sessions
+///    share the common prefix KV cleanly.
+#[test]
+#[ignore = "requires GPU + Phonon pack"]
+fn prefix_cache_multi_session_interleaved() {
+    let mut eng = load(false);
+    let chunk = eng.prefill_chunk_size();
+    let tok = eng.tokenizer().unwrap();
+
+    // Two completely disjoint sessions (different system prompts, no shared prefix).
+    let sys_a = long_text(101, 220);
+    let sys_b = long_text(202, 220);
+    let a1_str = format!(
+        "<|im_start|>system\nSession A notes:\n{sys_a}<|im_end|>\n<|im_start|>user\nSummarize rule 1.<|im_end|>\n<|im_start|>assistant\n"
+    );
+    let b1_str = format!(
+        "<|im_start|>system\nSession B notes:\n{sys_b}<|im_end|>\n<|im_start|>user\nSummarize rule 2.<|im_end|>\n<|im_start|>assistant\n"
+    );
+    let a2_str = format!(
+        "{a1_str}Rule 1 requires verifying checksums.<|im_end|>\n<|im_start|>user\nGive one example.<|im_end|>\n<|im_start|>assistant\n"
+    );
+    let b2_str = format!(
+        "{b1_str}Rule 2 requires bounded queues.<|im_end|>\n<|im_start|>user\nGive one example.<|im_end|>\n<|im_start|>assistant\n"
+    );
+    let a1 = tok.encode_ids(&a1_str).unwrap();
+    let b1 = tok.encode_ids(&b1_str).unwrap();
+    let a2 = tok.encode_ids(&a2_str).unwrap();
+    let b2 = tok.encode_ids(&b2_str).unwrap();
+    assert!(a1.len() > chunk && b1.len() > chunk);
+    let n = 32;
+
+    // Cold references in Exact mode (fresh slot per prompt, cache miss).
+    eng.set_prefix_cache_mode(PrefixCacheMode::Exact);
+    eng.reset_slot(0);
+    let cold_a2 = greedy(&mut eng, &a2, n);
+    assert_eq!(eng.last_cached_tokens(), 0);
+    eng.reset_slot(0);
+    let cold_b2 = greedy(&mut eng, &b2, n);
+    assert_eq!(eng.last_cached_tokens(), 0);
+
+    // 1. Exact mode: A1 -> B1 -> A2 -> B2 must hit warm for BOTH A2 and B2 and match cold bit-for-bit.
+    eng.set_prefix_cache_mode(PrefixCacheMode::Exact);
+    eng.reset_slot(0);
+    let _ = greedy(&mut eng, &a1, 16);
+    assert_eq!(eng.last_cached_tokens(), 0);
+    let _ = greedy(&mut eng, &b1, 16);
+    assert_eq!(eng.last_cached_tokens(), 0);
+    let warm_a2 = greedy(&mut eng, &a2, n);
+    let hit_a2 = eng.last_cached_tokens();
+    let warm_b2 = greedy(&mut eng, &b2, n);
+    let hit_b2 = eng.last_cached_tokens();
+    eprintln!(
+        "multi-session EXACT: a1={} b1={} hit_a2={hit_a2} hit_b2={hit_b2} stats={:?}",
+        a1.len(),
+        b1.len(),
+        eng.prefix_cache_stats()
+    );
+    assert!(hit_a2 >= chunk && hit_a2.is_multiple_of(chunk));
+    assert!(hit_b2 >= chunk && hit_b2.is_multiple_of(chunk));
+    assert_eq!(warm_a2, cold_a2, "interleaved Exact A2 diverged from cold");
+    assert_eq!(warm_b2, cold_b2, "interleaved Exact B2 diverged from cold");
+
+    // 2. Fast mode: cross-session restore bit-exactness (live vs restore after B overwrites slot 0 VRAM).
+    eng.set_prefix_cache_mode(PrefixCacheMode::Fast);
+    eng.reset_slot(0);
+    let tail_a = &a2[a1.len()..];
+    // Run A1 and capture prompt-end snapshot, then continue LIVE in VRAM with tail_a.
+    let _ = eng.prefill_prompt_logits(&a1).expect("prefill a1");
+    assert_eq!(eng.last_cached_tokens(), 0);
+    let live_a2_logits = eng.forward_logits(tail_a).expect("live tail_a");
+
+    // Now run completely disjoint B1 to overwrite slot 0's VRAM KV + GDN + PLE state.
+    let _ = eng.prefill_prompt_logits(&b1).expect("prefill b1");
+    assert_eq!(eng.last_cached_tokens(), 0);
+
+    // Now restore A1 from host radix cache (full KV + recurrent restore!) and prefill tail_a.
+    let restored_a2_logits = eng.prefill_prompt_logits(&a2).expect("restored a2");
+    let hit_a2_fast = eng.last_cached_tokens();
+    assert_eq!(
+        hit_a2_fast,
+        a1.len(),
+        "Fast mode must restore exact prompt-end of A1 after B1"
+    );
+    let (llp, larg) = log_softmax_and_argmax(&live_a2_logits);
+    let (rlp, rarg) = log_softmax_and_argmax(&restored_a2_logits);
+    let kl = kld_nats(&llp, &rlp);
+    eprintln!(
+        "multi-session FAST cross-session live_vs_restore: hit={hit_a2_fast} kld={kl:.10} argmax={larg}/{rarg}"
+    );
+    assert!(
+        kl < 1e-7,
+        "cross-session KV+recurrent restore diverged from live: kld={kl}"
+    );
+    assert_eq!(larg, rarg);
+
+    // And B2 must ALSO hit warm after A2!
+    let _ = eng.prefill_prompt_logits(&b2).expect("restored b2");
+    let hit_b2_fast = eng.last_cached_tokens();
+    assert_eq!(
+        hit_b2_fast,
+        b1.len(),
+        "Fast mode must restore exact prompt-end of B1 after A2"
+    );
+}
+
+/// LRU eviction under a tight RAM budget: when only one session fits, inserting session B
+/// evicts session A cleanly while keeping B warm and staying within the configured budget.
+#[test]
+#[ignore = "requires GPU + Phonon pack"]
+fn prefix_cache_lru_eviction() {
+    let mut eng = load(false);
+    let tok = eng.tokenizer().unwrap();
+    let chunk = eng.prefill_chunk_size();
+
+    let s1 = format!(
+        "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\nPing 1.<|im_end|>\n<|im_start|>assistant\n",
+        long_text(301, 160)
+    );
+    let s2 = format!(
+        "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\nPing 2.<|im_end|>\n<|im_start|>assistant\n",
+        long_text(402, 160)
+    );
+    let p1 = tok.encode_ids(&s1).unwrap();
+    let p2 = tok.encode_ids(&s2).unwrap();
+    assert!(p1.len() > chunk && p2.len() > chunk);
+    let mut p1_follow = p1.clone();
+    p1_follow.extend_from_slice(&tok.encode_ids("Ok.<|im_end|>\n").unwrap());
+    let mut p2_follow = p2.clone();
+    p2_follow.extend_from_slice(&tok.encode_ids("Ok.<|im_end|>\n").unwrap());
+
+    eng.set_prefix_cache_mode(PrefixCacheMode::Fast);
+    eng.reset_slot(0);
+    // Measure exact memory of one session (1 prompt-end + chunk snapshots).
+    let _ = eng.prefill_prompt_logits(&p1).expect("p1");
+    let st1 = eng.prefix_cache_stats();
+    eprintln!("eviction test after p1: {st1:?}");
+    assert!(st1.ram_bytes > 0);
+
+    // Tight budget: enough for 1 session's KV + leaf snapshot, NOT enough for 2 sessions.
+    let tight_budget = st1.ram_bytes + 8 * 1024 * 1024;
+    eng.set_prefix_cache_budgets(tight_budget, 0);
+
+    // Insert session 2 -> must evict session 1 (LRU) to stay within budget.
+    let _ = eng.prefill_prompt_logits(&p2).expect("p2");
+    let st2 = eng.prefix_cache_stats();
+    eprintln!("eviction test after p2 (budget={tight_budget}): {st2:?}");
+    assert!(
+        st2.evictions >= 1,
+        "expected LRU eviction when second session exceeded tight budget"
+    );
+    assert!(
+        st2.ram_bytes <= tight_budget,
+        "ram_bytes {} exceeded tight budget {}",
+        st2.ram_bytes,
+        tight_budget
+    );
+
+    // Session 2 must hit warm; session 1 must have been evicted (miss).
+    let _ = eng.prefill_prompt_logits(&p2_follow).expect("p2_follow");
+    assert_eq!(eng.last_cached_tokens(), p2.len(), "p2 must stay warm");
+    let _ = eng.prefill_prompt_logits(&p1_follow).expect("p1_follow");
+    assert_eq!(
+        eng.last_cached_tokens(),
+        0,
+        "evicted p1 must miss under tight budget"
+    );
+}

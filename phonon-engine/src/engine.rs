@@ -31,6 +31,11 @@ use crate::ple::{
     NgramStore, PleConvStateGpu, PleState, PleWeightsGpu, compute_ngram_ids, ple_dilated_conv_seq,
     ple_gate_cpu,
 };
+use crate::prefix_cache::{
+    CacheBuf, KvLayerSpec, NodeId, RadixPrefixCache, RecurrentSnap, capture_kv_slice_async,
+    prefix_restorable, restore_kv_slice_async,
+};
+pub use crate::prefix_cache::{PrefixCacheMode, PrefixCacheStats, common_prefix_len};
 use crate::qsa::{QsaConfig, QsaGpuWorkspace, QsaWeightsGpu, qsa_core_forward};
 use crate::registry::{LayerKind, Registry};
 use crate::sampling::{logits_to_top_p_probs, sample_from_probs};
@@ -176,54 +181,6 @@ enum ChainOutMode {
     SkipLogits,
 }
 
-/// Host-pinned copy of one slot's recurrent state (all GDN conv/ssm states + PLE conv state)
-/// taken at a prefill-chunk-aligned token boundary.
-struct PrefixSnapshot {
-    boundary: usize,
-    buf: phonon_kernels::PinnedBuf,
-    ngram: Vec<u32>,
-}
-
-/// Prompt-prefix cache for slot 0: token history plus recurrent-state snapshots.
-/// Attention KV for positions below a snapshot boundary stays resident in the slot's VRAM
-/// KV cache, so restoring a snapshot only needs the recurrent state and a KV length rewind.
-#[derive(Default)]
-struct PrefixCache {
-    tokens: Vec<u32>,
-    snaps: Vec<PrefixSnapshot>,
-    free: Vec<phonon_kernels::PinnedBuf>,
-}
-
-impl PrefixCache {
-    fn invalidate(&mut self) {
-        self.tokens.clear();
-        for s in self.snaps.drain(..) {
-            self.free.push(s.buf);
-        }
-    }
-
-    /// Drop every snapshot whose boundary lies beyond the given token count.
-    fn truncate(&mut self, upto: usize) {
-        let mut i = 0;
-        while i < self.snaps.len() {
-            if self.snaps[i].boundary > upto {
-                let s = self.snaps.remove(i);
-                self.free.push(s.buf);
-            } else {
-                i += 1;
-            }
-        }
-    }
-}
-
-/// Maximum number of prefix snapshots kept in pinned host RAM (~63 MiB each for Qwen4).
-fn prefix_cache_max_snaps() -> usize {
-    std::env::var("PHONON_PREFIX_CACHE_SNAPSHOTS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(16)
-}
-
 /// Length of the common token prefix of two sequences.
 /// Split prompt_ids[start..] into prefill chunks on the global chunk grid: after a restore
 /// at an unaligned boundary the first chunk only runs up to the next chunk multiple.
@@ -238,58 +195,6 @@ fn prefill_spans(prompt_ids: &[u32], start: usize, chunk: usize) -> Vec<&[u32]> 
     out
 }
 
-/// Prompt-prefix cache mode across consecutive solo requests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PrefixCacheMode {
-    /// Disabled: every request prefills from scratch.
-    Off,
-    /// Chunk-aligned snapshots only: bit-identical to cold prefill.
-    Exact,
-    /// Chunk-aligned plus exact prompt-end and post-reply snapshots (default):
-    /// follow-up turns prefill only their newly added tokens.
-    #[default]
-    Fast,
-}
-
-impl PrefixCacheMode {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "fast" | "on" | "1" | "true" => Some(Self::Fast),
-            "exact" => Some(Self::Exact),
-            "off" | "0" | "false" => Some(Self::Off),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Exact => "exact",
-            Self::Fast => "fast",
-        }
-    }
-
-    pub fn is_enabled(self) -> bool {
-        self != Self::Off
-    }
-
-    pub fn from_env() -> Self {
-        let mut mode = std::env::var("PHONON_PREFIX_CACHE")
-            .ok()
-            .and_then(|v| Self::parse(&v))
-            .unwrap_or(Self::Fast);
-        // Debug override kept for bisecting exact vs fast behavior.
-        if mode.is_enabled() {
-            match std::env::var("PHONON_PREFIX_EXACT").ok().as_deref() {
-                Some("1" | "on" | "true") => mode = Self::Exact,
-                Some("0" | "off" | "false") => mode = Self::Fast,
-                _ => {}
-            }
-        }
-        mode
-    }
-}
-
 fn env_flag(name: &str, default: bool) -> bool {
     match std::env::var(name).ok().as_deref() {
         Some("0" | "off" | "false") => false,
@@ -298,20 +203,8 @@ fn env_flag(name: &str, default: bool) -> bool {
     }
 }
 
-fn prefix_restorable(boundary: usize, chunk: usize, mode: PrefixCacheMode) -> bool {
-    match mode {
-        PrefixCacheMode::Off => false,
-        PrefixCacheMode::Exact => boundary.is_multiple_of(chunk),
-        PrefixCacheMode::Fast => true,
-    }
-}
-
 fn prefix_trace() -> bool {
     env_flag("PHONON_PREFIX_TRACE", false)
-}
-
-pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 /// Per-sequence mutable state (KV cache, GDN recurrent state, PLE conv state, cursor).
@@ -403,7 +296,7 @@ pub struct Engine {
     /// Number of T=1 decode steps timed so far (first 2 skipped to avoid CUDA-graph capture noise).
     dflash_t1_samples: usize,
     /// Prompt-prefix cache (slot 0, solo generation path).
-    prefix_cache: PrefixCache,
+    prefix_cache: RadixPrefixCache,
     prefix_cache_mode: PrefixCacheMode,
     /// Tokens served from the prefix cache by the most recent solo generation.
     prefix_hit: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -1067,7 +960,7 @@ impl Engine {
             dflash_last_captured_end_pos: 0,
             dflash_t1_ms_ema: 0.0,
             dflash_t1_samples: 0,
-            prefix_cache: PrefixCache::default(),
+            prefix_cache: RadixPrefixCache::default(),
             prefix_cache_mode: PrefixCacheMode::from_env(),
             prefix_hit: Default::default(),
             prefix_last_usable: false,
@@ -1170,6 +1063,9 @@ impl Engine {
         engine.expert_pool = expert_pool;
         engine.ngram_store = ngram_store;
         engine.tier_plan = tier_plan;
+        engine
+            .prefix_cache
+            .configure_budgets(engine.tier_plan.vram_reserve_bytes);
         Ok(engine)
     }
 
@@ -1261,7 +1157,7 @@ impl Engine {
         self.prefix_cache_mode = mode;
         if !mode.is_enabled() {
             self.prefix_cache.invalidate();
-            self.prefix_cache.free.clear();
+            self.prefix_cache.clear_free_pool();
         }
     }
 
@@ -1291,54 +1187,82 @@ impl Engine {
         self.prefix_hit.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Number of prefix snapshots currently held in pinned host RAM.
+    /// Number of prefix snapshots currently held in the radix prefix cache.
     pub fn prefix_snapshot_count(&self) -> usize {
-        self.prefix_cache.snaps.len()
+        self.prefix_cache.snapshot_count()
+    }
+
+    /// Current prefix-cache occupancy, budgets, and eviction count.
+    pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
+        self.prefix_cache.stats()
+    }
+
+    /// Override host RAM and VRAM budgets in bytes (triggers LRU eviction if over budget).
+    pub fn set_prefix_cache_budgets(&mut self, ram_budget_bytes: usize, vram_budget_bytes: usize) {
+        self.prefix_cache
+            .set_budgets(ram_budget_bytes, vram_budget_bytes);
+    }
+
+    fn prefix_kv_specs(&self) -> Vec<KvLayerSpec> {
+        self.slots[0]
+            .kv_caches_gpu
+            .iter()
+            .flatten()
+            .map(KvLayerSpec::from_kv)
+            .collect()
     }
 
     /// Reset slot 0 for a new prompt and restore the deepest cached snapshot whose boundary
-    /// lies within the common token prefix (and strictly before the prompt end). Returns the
-    /// number of prompt tokens that no longer need prefill. Boundaries are multiples of the
-    /// prefill chunk, so the remaining chunks are identical to a cold run's (bit-exact).
+    /// lies within the matched radix prefix (and strictly before the prompt end). Returns the
+    /// number of prompt tokens that no longer need prefill.
     fn prefix_begin(&mut self, prompt: &[u32], usable: bool) -> EngineResult<usize> {
-        let mut cache = std::mem::take(&mut self.prefix_cache);
-        self.reset_state();
+        let prev_slot0 = std::mem::take(&mut self.prefix_cache.slot0_tokens);
+        self.reset_state_keep_prefix();
         let mut start = 0usize;
         let mode = self.prefix_cache_mode;
         if usable && mode.is_enabled() {
-            let common = common_prefix_len(&cache.tokens, prompt);
-            cache.truncate(common);
-            if let Some(i) = cache.snaps.iter().rposition(|s| {
-                s.boundary < prompt.len() && prefix_restorable(s.boundary, self.prefill_chunk, mode)
-            }) {
+            if let Some((target_id, boundary)) =
+                self.prefix_cache
+                    .match_prefix(prompt, self.prefill_chunk, mode)
+            {
+                let resident = common_prefix_len(&prev_slot0, prompt).min(boundary);
                 let tr = Instant::now();
-                if let Err(e) = self.prefix_restore(&cache.snaps[i]) {
-                    cache.invalidate();
-                    self.prefix_cache = cache;
-                    self.reset_state();
+                if let Err(e) = self.prefix_restore_node(target_id, boundary, resident) {
+                    self.prefix_cache.invalidate();
+                    self.reset_state_keep_prefix();
                     return Err(e);
                 }
-                start = cache.snaps[i].boundary;
+                let path = self.prefix_cache.path_to(target_id);
+                self.prefix_cache.touch_path(&path);
+                start = boundary;
                 if prefix_trace() {
                     eprintln!(
-                        "prefix-trace: restore boundary={} new_tok={} restore_ms={:.2}",
+                        "prefix-trace: restore boundary={} resident={} kv_dma_tok={} new_tok={} restore_ms={:.2}",
                         start,
+                        resident,
+                        start.saturating_sub(resident),
                         prompt.len() - start,
                         tr.elapsed().as_secs_f64() * 1000.0
                     );
                 }
             }
-            cache.tokens = prompt.to_vec();
+            self.prefix_cache.active_tokens = prompt.to_vec();
+            self.prefix_cache.slot0_tokens = prompt[..start].to_vec();
         } else {
-            cache.invalidate();
+            self.prefix_cache.active_tokens.clear();
+            self.prefix_cache.slot0_tokens.clear();
         }
-        self.prefix_cache = cache;
         self.prefix_hit
             .store(start, std::sync::atomic::Ordering::Relaxed);
         Ok(start)
     }
 
-    fn prefix_restore(&mut self, snap: &PrefixSnapshot) -> EngineResult<()> {
+    fn prefix_restore_node(
+        &mut self,
+        target_id: NodeId,
+        boundary: usize,
+        resident: usize,
+    ) -> EngineResult<()> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let Some(chain) = self.chain_ws.as_ref() else {
             return Err(EngineError::Invalid(
@@ -1346,37 +1270,51 @@ impl Engine {
             ));
         };
         let stream = &chain.stream;
+        let path = self.prefix_cache.path_to(target_id);
         let slot = &mut self.slots[0];
-        let src = snap.buf.as_slice();
+
+        // 1. Restore any KV edge along the radix path that is not already resident in slot 0 VRAM.
+        for &nid in &path {
+            if let Some(kv_slice) = self.prefix_cache.node_kv(nid)
+                && kv_slice.end > resident
+            {
+                restore_kv_slice_async(&mut slot.kv_caches_gpu, kv_slice, stream)?;
+            }
+        }
+
+        // 2. Restore the recurrent-state checkpoint at target_id.
+        let snap = self.prefix_cache.node_recurrent(target_id).ok_or_else(|| {
+            EngineError::Invalid("missing recurrent snapshot on target node".into())
+        })?;
         let mut off = 0usize;
         for s in slot.gdn_states_gpu.iter_mut().flatten() {
             let c = s.conv_state.len_bytes();
-            phonon_kernels::copy_h2d_async(&mut s.conv_state, 0, &src[off..off + c], stream)
-                .map_err(map_err)?;
+            snap.buf
+                .copy_to_device_async(off, &mut s.conv_state, 0, c, stream)?;
             off += c;
             let n = s.ssm_state.len_bytes();
-            phonon_kernels::copy_h2d_async(&mut s.ssm_state, 0, &src[off..off + n], stream)
-                .map_err(map_err)?;
+            snap.buf
+                .copy_to_device_async(off, &mut s.ssm_state, 0, n, stream)?;
             off += n;
         }
         if let Some(p) = slot.ple_state_gpu.as_mut() {
             let c = p.conv_state.len_bytes();
-            phonon_kernels::copy_h2d_async(&mut p.conv_state, 0, &src[off..off + c], stream)
-                .map_err(map_err)?;
+            snap.buf
+                .copy_to_device_async(off, &mut p.conv_state, 0, c, stream)?;
             off += c;
         }
         for kv in slot.kv_caches_gpu.iter_mut().flatten() {
             let c = kv.idx_k_raw_tail.len_bytes();
-            phonon_kernels::copy_h2d_async(&mut kv.idx_k_raw_tail, 0, &src[off..off + c], stream)
-                .map_err(map_err)?;
+            snap.buf
+                .copy_to_device_async(off, &mut kv.idx_k_raw_tail, 0, c, stream)?;
             off += c;
         }
         phonon_kernels::stream_sync(stream).map_err(map_err)?;
         slot.ple_state.ngram_context.copy_from_slice(&snap.ngram);
         for kv in slot.kv_caches_gpu.iter_mut().flatten() {
-            kv.seq_len = snap.boundary;
+            kv.seq_len = boundary;
         }
-        slot.pos_cursor = snap.boundary;
+        slot.pos_cursor = boundary;
         Ok(())
     }
 
@@ -1395,27 +1333,29 @@ impl Engine {
         n
     }
 
-    /// Copy slot 0's recurrent state at the given prompt-token boundary into pinned host RAM.
-    /// Allocation failure only skips the snapshot (the cache is an optimization).
+    /// Snapshot slot 0's recurrent state and incremental KV edge at boundary into the radix
+    /// prefix cache. Allocation failure only skips the snapshot (the cache is an optimization).
     fn prefix_snapshot(&mut self, boundary: usize) -> EngineResult<()> {
-        let max_snaps = prefix_cache_max_snaps();
-        if !self.prefix_cache_mode.is_enabled() || max_snaps == 0 {
+        if !self.prefix_cache_mode.is_enabled() || self.prefix_cache.is_disabled_by_budget() {
             return Ok(());
         }
+        if boundary == 0 || boundary > self.prefix_cache.active_tokens.len() {
+            return Ok(());
+        }
+        // Slot 0 VRAM KV now holds active_tokens[..boundary].
+        self.prefix_cache.slot0_tokens = self.prefix_cache.active_tokens[..boundary].to_vec();
         if self
             .prefix_cache
-            .snaps
-            .iter()
-            .any(|s| s.boundary == boundary)
+            .has_snapshot(&self.prefix_cache.active_tokens, boundary)
         {
             return Ok(());
         }
         let bytes = self.prefix_state_bytes();
-        let mut buf = match self.prefix_cache.free.pop() {
-            Some(b) if b.len_bytes() >= bytes => b,
-            _ => match phonon_kernels::alloc_pinned_bytes(bytes) {
-                Ok(b) => b,
-                Err(_) => return Ok(()),
+        let mut rec_buf = match self.prefix_cache.alloc_cache_buf(bytes) {
+            Some(b) => b,
+            None => match self.prefix_cache.alloc_recurrent_pinned(bytes) {
+                Some(pb) => CacheBuf::Pinned(pb),
+                None => return Ok(()),
             },
         };
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
@@ -1425,69 +1365,46 @@ impl Engine {
         let stream = &chain.stream;
         phonon_kernels::stream_sync(stream).map_err(map_err)?;
         let slot = &self.slots[0];
-        {
-            let dst = buf.as_mut_slice();
-            let mut off = 0usize;
-            for s in slot.gdn_states_gpu.iter().flatten() {
-                let c = s.conv_state.len_bytes();
-                phonon_kernels::copy_d2h_async(&s.conv_state, 0, &mut dst[off..off + c], stream)
-                    .map_err(map_err)?;
-                off += c;
-                let n = s.ssm_state.len_bytes();
-                phonon_kernels::copy_d2h_async(&s.ssm_state, 0, &mut dst[off..off + n], stream)
-                    .map_err(map_err)?;
-                off += n;
-            }
-            if let Some(p) = slot.ple_state_gpu.as_ref() {
-                let c = p.conv_state.len_bytes();
-                phonon_kernels::copy_d2h_async(&p.conv_state, 0, &mut dst[off..off + c], stream)
-                    .map_err(map_err)?;
-                off += c;
-            }
-            for kv in slot.kv_caches_gpu.iter().flatten() {
-                let c = kv.idx_k_raw_tail.len_bytes();
-                phonon_kernels::copy_d2h_async(
-                    &kv.idx_k_raw_tail,
-                    0,
-                    &mut dst[off..off + c],
-                    stream,
-                )
-                .map_err(map_err)?;
-                off += c;
-            }
+        let mut off = 0usize;
+        for s in slot.gdn_states_gpu.iter().flatten() {
+            let c = s.conv_state.len_bytes();
+            rec_buf.copy_from_device_async(off, &s.conv_state, 0, c, stream)?;
+            off += c;
+            let n = s.ssm_state.len_bytes();
+            rec_buf.copy_from_device_async(off, &s.ssm_state, 0, n, stream)?;
+            off += n;
+        }
+        if let Some(p) = slot.ple_state_gpu.as_ref() {
+            let c = p.conv_state.len_bytes();
+            rec_buf.copy_from_device_async(off, &p.conv_state, 0, c, stream)?;
+            off += c;
+        }
+        for kv in slot.kv_caches_gpu.iter().flatten() {
+            let c = kv.idx_k_raw_tail.len_bytes();
+            rec_buf.copy_from_device_async(off, &kv.idx_k_raw_tail, 0, c, stream)?;
+            off += c;
         }
         phonon_kernels::stream_sync(stream).map_err(map_err)?;
         let ngram = slot.ple_state.ngram_context.clone();
-        let cache = &mut self.prefix_cache;
-        cache.snaps.push(PrefixSnapshot {
-            boundary,
-            buf,
-            ngram,
-        });
-        cache.snaps.sort_by_key(|s| s.boundary);
-        // Over budget: first drop older unaligned (junction) snapshots, keeping the newest
-        // two, then thin evenly (keep first and last).
+        let specs = self.prefix_kv_specs();
+        let tokens = self.prefix_cache.active_tokens.clone();
         let chunk = self.prefill_chunk;
-        while cache.snaps.len() > max_snaps {
-            let n = cache.snaps.len();
-            let Some(j) =
-                (0..n.saturating_sub(2)).find(|&j| !cache.snaps[j].boundary.is_multiple_of(chunk))
-            else {
-                break;
-            };
-            let s = cache.snaps.remove(j);
-            cache.free.push(s.buf);
-        }
-        let mut i = 1;
-        while cache.snaps.len() > max_snaps && cache.snaps.len() > 2 {
-            if i >= cache.snaps.len() - 1 {
-                i = 1;
-            }
-            let s = cache.snaps.remove(i);
-            cache.free.push(s.buf);
-            i += 1;
-        }
-        Ok(())
+        let kv_caches = &self.slots[0].kv_caches_gpu;
+        self.prefix_cache.insert_snapshot(
+            &tokens,
+            boundary,
+            RecurrentSnap {
+                buf: rec_buf,
+                ngram,
+            },
+            &specs,
+            chunk,
+            Some(stream),
+            |start, end, dst| {
+                capture_kv_slice_async(kv_caches, start, end, dst, stream)?;
+                phonon_kernels::stream_sync(stream).map_err(map_err)
+            },
+        )
     }
 
     pub fn prefill_chunk_size(&self) -> usize {
@@ -1498,9 +1415,14 @@ impl Engine {
         self.slots[slot_id].pos_cursor
     }
 
-    /// Zero recurrent GDN, KV, and PLE states for a single sequence slot.
-    pub fn reset_slot(&mut self, slot_id: usize) {
-        if slot_id == 0 {
+    fn reset_state_keep_prefix(&mut self) {
+        for sid in 0..self.slots.len() {
+            self.reset_slot_inner(sid, false);
+        }
+    }
+
+    fn reset_slot_inner(&mut self, slot_id: usize, invalidate_prefix: bool) {
+        if slot_id == 0 && invalidate_prefix {
             self.prefix_cache.invalidate();
         }
         let slot = &mut self.slots[slot_id];
@@ -1525,6 +1447,11 @@ impl Engine {
         }
         slot.ple_state.reset();
         slot.pos_cursor = 0;
+    }
+
+    /// Zero recurrent GDN, KV, and PLE states for a single sequence slot.
+    pub fn reset_slot(&mut self, slot_id: usize) {
+        self.reset_slot_inner(slot_id, true);
     }
 
     /// Reset all recurrent (GDN, PLE) and KV-cache states for all slots.
@@ -1801,18 +1728,19 @@ impl Engine {
         };
         let mut pending_snaps: Vec<(usize, phonon_kernels::PinnedBuf, Vec<u32>)> =
             Vec::with_capacity(snap_boundaries.len());
-        for &b in snap_boundaries {
-            if self.prefix_cache.snaps.iter().any(|s| s.boundary == b) {
-                continue;
+        if !self.prefix_cache.is_disabled_by_budget() {
+            for &b in snap_boundaries {
+                if self
+                    .prefix_cache
+                    .has_snapshot(&self.prefix_cache.active_tokens, b)
+                {
+                    continue;
+                }
+                let Some(buf) = self.prefix_cache.alloc_recurrent_pinned(snap_bytes) else {
+                    continue;
+                };
+                pending_snaps.push((b, buf, Vec::new()));
             }
-            let buf = match self.prefix_cache.free.pop() {
-                Some(pb) if pb.len_bytes() >= snap_bytes => pb,
-                _ => match phonon_kernels::alloc_pinned_bytes(snap_bytes) {
-                    Ok(pb) => pb,
-                    Err(_) => continue,
-                },
-            };
-            pending_snaps.push((b, buf, Vec::new()));
         }
 
         // Precompute GDN/PLE/QSA-tail byte offsets in PrefixSnapshot layout (matches prefix_snapshot()).
@@ -2634,38 +2562,39 @@ impl Engine {
             self.dflash_last_captured_end_pos = slot.pos_cursor;
         }
 
-        // Finalize any captured prefix snapshots.
+        // Finalize any captured prefix snapshots (KV is append-only across micro-chunks,
+        // so we capture each new edge's KV slice now after all layers finished).
         if !pending_snaps.is_empty() {
             phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
-            let max_snaps = prefix_cache_max_snaps();
+            let specs: Vec<KvLayerSpec> = slot
+                .kv_caches_gpu
+                .iter()
+                .flatten()
+                .map(KvLayerSpec::from_kv)
+                .collect();
+            let tokens = self.prefix_cache.active_tokens.clone();
             let chunk_grid = self.prefill_chunk;
-            let cache = &mut self.prefix_cache;
+            let stream = &chain.stream;
+            let kv_caches = &slot.kv_caches_gpu;
             for (boundary, buf, ngram) in pending_snaps {
-                cache.snaps.push(PrefixSnapshot {
-                    boundary,
-                    buf,
-                    ngram,
-                });
-            }
-            cache.snaps.sort_by_key(|s| s.boundary);
-            while cache.snaps.len() > max_snaps {
-                let n = cache.snaps.len();
-                let Some(j) = (0..n.saturating_sub(2))
-                    .find(|&j| !cache.snaps[j].boundary.is_multiple_of(chunk_grid))
-                else {
-                    break;
-                };
-                let s = cache.snaps.remove(j);
-                cache.free.push(s.buf);
-            }
-            let mut i = 1;
-            while cache.snaps.len() > max_snaps && cache.snaps.len() > 2 {
-                if i >= cache.snaps.len() - 1 {
-                    i = 1;
+                if boundary <= tokens.len() {
+                    self.prefix_cache.slot0_tokens = tokens[..boundary].to_vec();
                 }
-                let s = cache.snaps.remove(i);
-                cache.free.push(s.buf);
-                i += 1;
+                self.prefix_cache.insert_snapshot(
+                    &tokens,
+                    boundary,
+                    RecurrentSnap {
+                        buf: CacheBuf::Pinned(buf),
+                        ngram,
+                    },
+                    &specs,
+                    chunk_grid,
+                    Some(stream),
+                    |start, end, dst| {
+                        capture_kv_slice_async(kv_caches, start, end, dst, stream)?;
+                        phonon_kernels::stream_sync(stream).map_err(map_err)
+                    },
+                )?;
             }
         }
 
@@ -2902,6 +2831,12 @@ impl Engine {
                 .map_err(|e| EngineError::Cuda(e.to_string()))?;
         }
         drop(ephemeral_macro_ws);
+        if prefix_usable
+            && self.prefix_cache_mode.is_enabled()
+            && chunk_end <= self.prefix_cache.active_tokens.len()
+        {
+            self.prefix_cache.slot0_tokens = self.prefix_cache.active_tokens[..chunk_end].to_vec();
+        }
         Ok(Some((last_out, routed_all)))
     }
 
@@ -5387,7 +5322,7 @@ impl Engine {
             if pos > prompt_ids.len() && pos <= prompt_ids.len() + g.token_ids.len() {
                 let mut toks = prompt_ids.to_vec();
                 toks.extend_from_slice(&g.token_ids[..pos - prompt_ids.len()]);
-                self.prefix_cache.tokens = toks;
+                self.prefix_cache.active_tokens = toks;
                 self.prefix_snapshot(pos)?;
             }
         }
