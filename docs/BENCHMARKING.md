@@ -124,7 +124,6 @@ Offline tests (no GPU required): `scripts/test-sweep.sh`.
 
 - Files in `docs/benchmarks/` are append-only; a new version gets a new file.
 - Each release adds a row to the README Performance table with its standard-suite medians and a link to its log.
-- Every speed change ships with an OPT note in [notes/](notes/) (what changed, why, measured delta, commit range).
 
 ## Cloud runs
 

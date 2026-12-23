@@ -2,7 +2,7 @@
 
 This is the standard for every Phonon release. A version is released only when all of it is done.
 
-Releases are bundled (AGENTS.md hard rule 9):
+Releases are bundled:
 
 - **Fewer, larger releases.** Several features and fixes ship together; never one release per feature.
 - **Work accumulates on main** under `## [Unreleased]` in CHANGELOG.md, with no version bump, tag or GitHub release until the bundle ships.
@@ -26,13 +26,12 @@ Format rules:
 
 ## Exit gate first
 
-A release happens only after that version's exit gate in [PLAN.md](../PLAN.md) §7 is green:
+A release happens only after the release exit gates ([TESTING.md](TESTING.md)) are green:
 
 1. `cargo build --release` and `cargo test --workspace --locked` pass.
 2. The golden suite passes all hard gates ([TESTING.md](TESTING.md)) whenever the engine changed, on the default config and on the simulated support floor.
 3. The agent harnesses pass (`scripts/harness-test.sh`, pi and opencode).
-4. The CHANGELOG.md entry has the version's medians (plus a link to its benchmark file in [benchmarks/](benchmarks/)), and the README Performance section shows the current numbers. A release with no engine change reuses the previous medians and says so. The README has no per-version speed table.
-5. Every speed change has an OPT note in [notes/](notes/).
+4. The CHANGELOG.md entry has the version's medians (plus a link to its benchmark file in [benchmarks/](benchmarks/)), and the README Performance table shows the current numbers. A release with no engine change reuses the previous medians and says so.
 
 All test runs are logged with `scripts/logrun.sh`.
 
@@ -73,7 +72,7 @@ Median of 5 on the fixed prompt set, RTX 5080 16 GB. Full log: docs/benchmarks/<
 - None, or what to change.
 
 ## Gate evidence
-- Workspace tests, golden gates, harness result, benchmark file, OPT note.
+- Workspace tests, golden gates, quality evals, benchmark file.
 
 See CHANGELOG.md for the full list.
 ```
@@ -82,11 +81,10 @@ Public text (notes, CHANGELOG, model cards) never contains private machine detai
 
 ## Checklist
 
-1. Confirm the exit gate in PLAN.md §7 is green and the evidence is recorded there.
-2. Check the CHANGELOG speeds, the README Performance section, and the benchmark file and OPT note links.
+1. Confirm all exit gates in [TESTING.md](TESTING.md) are green.
+2. Check the CHANGELOG speeds, the README Performance table, and the benchmark file link.
 3. Bump crate versions only where a crate's version tracks releases.
 4. Get Peter's explicit yes for this release, then rename the CHANGELOG.md [Unreleased] section to the version entry; commit and push to main.
 5. `git tag -a vX.Y.Z -m "Phonon vX.Y.Z: <one line>"` on the release commit; `git push origin vX.Y.Z`.
 6. Write the notes from the template; `gh release create vX.Y.Z --title "Phonon vX.Y.Z" --notes-file <notes.md>` (no binaries).
 7. If the pack or card changed: write an upload plan, get Peter's approval, then upload to Hugging Face (new repo if the format version changed).
-8. Record the release in AGENTS.md (current state and decision log).
