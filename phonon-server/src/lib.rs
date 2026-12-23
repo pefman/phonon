@@ -387,6 +387,7 @@ async fn handle_chat_completions(
 
         let mut acc_ids: Vec<u32> = Vec::with_capacity(max_tokens.min(4096));
         let mut total_gen = 0usize;
+        let mut cached_tok = 0usize;
         let mut hit_stop = false;
         let tok_arc = state.tok.clone();
 
@@ -409,6 +410,7 @@ async fn handle_chat_completions(
                         break;
                     }
                 }
+                TokenEvent::Prefilled { cached_tokens } => cached_tok = cached_tokens,
                 TokenEvent::Done => break,
                 TokenEvent::Error(e) => {
                     return api_error(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -470,11 +472,12 @@ async fn handle_chat_completions(
             tool_calls,
         };
         progress.log_line(&format!(
-            "phonon-server: req={} stream=false effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}",
+            "phonon-server: req={} stream=false effort={} tools={} prompt_tok={} cached_tok={} gen_tok={} tool_calls={} finish={}",
             req_id_bg,
             effort.as_str(),
             tools_count,
             prompt_len,
+            cached_tok,
             total_gen,
             message.tool_calls.as_ref().map(|v| v.len()).unwrap_or(0),
             finish_reason
@@ -575,6 +578,7 @@ async fn handle_chat_completions(
             let mut prev_text = String::new();
             let mut hit_stop = false;
             let mut hit_error = false;
+            let mut cached_tok = 0usize;
             let mut completion_tokens = 0usize;
             let tools_count = tools_bg.len();
             let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
@@ -632,6 +636,7 @@ async fn handle_chat_completions(
                             break;
                         }
                     }
+                    TokenEvent::Prefilled { cached_tokens } => cached_tok = cached_tokens,
                     TokenEvent::Done => break,
                     TokenEvent::Error(_) => {
                         hit_error = true;
@@ -695,11 +700,12 @@ async fn handle_chat_completions(
             }
 
             progress.log_line(&format!(
-                "phonon-server: req={} stream=true effort={} tools={} prompt_tok={} gen_tok={} tool_calls={} finish={}",
+                "phonon-server: req={} stream=true effort={} tools={} prompt_tok={} cached_tok={} gen_tok={} tool_calls={} finish={}",
                 req_id_bg,
                 effort.as_str(),
                 tools_count,
                 prompt_tokens,
+                cached_tok,
                 completion_tokens,
                 parser.tool_call_count(),
                 finish_reason

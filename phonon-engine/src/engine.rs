@@ -165,8 +165,68 @@ enum ForwardOut {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainOutMode {
-    LastToken { fast_greedy: bool },
-    DFlashVerify { fast_greedy: bool },
+    LastToken {
+        fast_greedy: bool,
+    },
+    DFlashVerify {
+        fast_greedy: bool,
+    },
+    /// Non-final prefill chunk: advance all sequence state but skip the final mixer,
+    /// lm_head, and logits D2H (their output would be discarded).
+    SkipLogits,
+}
+
+/// Host-pinned copy of one slot's recurrent state (all GDN conv/ssm states + PLE conv state)
+/// taken at a prefill-chunk-aligned token boundary.
+struct PrefixSnapshot {
+    boundary: usize,
+    buf: phonon_kernels::PinnedBuf,
+    ngram: Vec<u32>,
+}
+
+/// Prompt-prefix cache for slot 0: token history plus recurrent-state snapshots.
+/// Attention KV for positions below a snapshot boundary stays resident in the slot's VRAM
+/// KV cache, so restoring a snapshot only needs the recurrent state and a KV length rewind.
+#[derive(Default)]
+struct PrefixCache {
+    tokens: Vec<u32>,
+    snaps: Vec<PrefixSnapshot>,
+    free: Vec<phonon_kernels::PinnedBuf>,
+}
+
+impl PrefixCache {
+    fn invalidate(&mut self) {
+        self.tokens.clear();
+        for s in self.snaps.drain(..) {
+            self.free.push(s.buf);
+        }
+    }
+
+    /// Drop every snapshot whose boundary lies beyond the given token count.
+    fn truncate(&mut self, upto: usize) {
+        let mut i = 0;
+        while i < self.snaps.len() {
+            if self.snaps[i].boundary > upto {
+                let s = self.snaps.remove(i);
+                self.free.push(s.buf);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Maximum number of prefix snapshots kept in pinned host RAM (~63 MiB each for Qwen4).
+fn prefix_cache_max_snaps() -> usize {
+    std::env::var("PHONON_PREFIX_CACHE_SNAPSHOTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(16)
+}
+
+/// Length of the common token prefix of two sequences.
+pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 /// Per-sequence mutable state (KV cache, GDN recurrent state, PLE conv state, cursor).
@@ -225,6 +285,11 @@ pub struct Engine {
     dflash_t1_ms_ema: f64,
     /// Number of T=1 decode steps timed so far (first 2 skipped to avoid CUDA-graph capture noise).
     dflash_t1_samples: usize,
+    /// Prompt-prefix cache (slot 0, solo generation path).
+    prefix_cache: PrefixCache,
+    prefix_cache_enabled: bool,
+    /// Tokens served from the prefix cache by the most recent solo generation.
+    prefix_hit: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Engine {
@@ -854,6 +919,11 @@ impl Engine {
             dflash_last_captured_end_pos: 0,
             dflash_t1_ms_ema: 0.0,
             dflash_t1_samples: 0,
+            prefix_cache: PrefixCache::default(),
+            prefix_cache_enabled: std::env::var("PHONON_PREFIX_CACHE")
+                .map(|v| v != "0" && v != "off")
+                .unwrap_or(true),
+            prefix_hit: Default::default(),
         };
 
         // Optional --calibrate startup pass (prefill-only on ~40 mixed tokens before allocating slabs).
@@ -1039,6 +1109,184 @@ impl Engine {
         self.opts.max_running
     }
 
+    /// Enable or disable the prompt-prefix cache (on by default; env PHONON_PREFIX_CACHE=off).
+    pub fn set_prefix_cache(&mut self, enabled: bool) {
+        self.prefix_cache_enabled = enabled;
+        if !enabled {
+            self.prefix_cache.invalidate();
+            self.prefix_cache.free.clear();
+        }
+    }
+
+    pub fn prefix_cache_enabled(&self) -> bool {
+        self.prefix_cache_enabled
+    }
+
+    /// Shared counter holding the prompt tokens served from the prefix cache by the
+    /// most recent solo generation (0 on a miss).
+    pub fn prefix_hit_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.prefix_hit.clone()
+    }
+
+    pub fn last_cached_tokens(&self) -> usize {
+        self.prefix_hit.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of prefix snapshots currently held in pinned host RAM.
+    pub fn prefix_snapshot_count(&self) -> usize {
+        self.prefix_cache.snaps.len()
+    }
+
+    /// Reset slot 0 for a new prompt and restore the deepest cached snapshot whose boundary
+    /// lies within the common token prefix (and strictly before the prompt end). Returns the
+    /// number of prompt tokens that no longer need prefill. Boundaries are multiples of the
+    /// prefill chunk, so the remaining chunks are identical to a cold run's (bit-exact).
+    fn prefix_begin(&mut self, prompt: &[u32], usable: bool) -> EngineResult<usize> {
+        let mut cache = std::mem::take(&mut self.prefix_cache);
+        self.reset_state();
+        let mut start = 0usize;
+        if usable && self.prefix_cache_enabled {
+            let common = common_prefix_len(&cache.tokens, prompt);
+            cache.truncate(common);
+            if let Some(i) = cache.snaps.iter().rposition(|s| {
+                s.boundary < prompt.len() && s.boundary.is_multiple_of(self.prefill_chunk)
+            }) {
+                if let Err(e) = self.prefix_restore(&cache.snaps[i]) {
+                    cache.invalidate();
+                    self.prefix_cache = cache;
+                    self.reset_state();
+                    return Err(e);
+                }
+                start = cache.snaps[i].boundary;
+            }
+            cache.tokens = prompt.to_vec();
+        } else {
+            cache.invalidate();
+        }
+        self.prefix_cache = cache;
+        self.prefix_hit
+            .store(start, std::sync::atomic::Ordering::Relaxed);
+        Ok(start)
+    }
+
+    fn prefix_restore(&mut self, snap: &PrefixSnapshot) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let Some(chain) = self.chain_ws.as_ref() else {
+            return Err(EngineError::Invalid(
+                "prefix restore needs the GPU chain".into(),
+            ));
+        };
+        let stream = &chain.stream;
+        let slot = &mut self.slots[0];
+        let src = snap.buf.as_slice();
+        let mut off = 0usize;
+        for s in slot.gdn_states_gpu.iter_mut().flatten() {
+            let c = s.conv_state.len_bytes();
+            phonon_kernels::copy_h2d_async(&mut s.conv_state, 0, &src[off..off + c], stream)
+                .map_err(map_err)?;
+            off += c;
+            let n = s.ssm_state.len_bytes();
+            phonon_kernels::copy_h2d_async(&mut s.ssm_state, 0, &src[off..off + n], stream)
+                .map_err(map_err)?;
+            off += n;
+        }
+        if let Some(p) = slot.ple_state_gpu.as_mut() {
+            let c = p.conv_state.len_bytes();
+            phonon_kernels::copy_h2d_async(&mut p.conv_state, 0, &src[off..off + c], stream)
+                .map_err(map_err)?;
+        }
+        phonon_kernels::stream_sync(stream).map_err(map_err)?;
+        slot.ple_state.ngram_context.copy_from_slice(&snap.ngram);
+        for kv in slot.kv_caches_gpu.iter_mut().flatten() {
+            kv.seq_len = snap.boundary;
+        }
+        slot.pos_cursor = snap.boundary;
+        Ok(())
+    }
+
+    fn prefix_state_bytes(&self) -> usize {
+        let slot = &self.slots[0];
+        let mut n = 0usize;
+        for s in slot.gdn_states_gpu.iter().flatten() {
+            n += s.conv_state.len_bytes() + s.ssm_state.len_bytes();
+        }
+        if let Some(p) = slot.ple_state_gpu.as_ref() {
+            n += p.conv_state.len_bytes();
+        }
+        n
+    }
+
+    /// Copy slot 0's recurrent state at the given prompt-token boundary into pinned host RAM.
+    /// Allocation failure only skips the snapshot (the cache is an optimization).
+    fn prefix_snapshot(&mut self, boundary: usize) -> EngineResult<()> {
+        let max_snaps = prefix_cache_max_snaps();
+        if !self.prefix_cache_enabled || max_snaps == 0 {
+            return Ok(());
+        }
+        if self
+            .prefix_cache
+            .snaps
+            .iter()
+            .any(|s| s.boundary == boundary)
+        {
+            return Ok(());
+        }
+        let bytes = self.prefix_state_bytes();
+        let mut buf = match self.prefix_cache.free.pop() {
+            Some(b) if b.len_bytes() >= bytes => b,
+            _ => match phonon_kernels::alloc_pinned_bytes(bytes) {
+                Ok(b) => b,
+                Err(_) => return Ok(()),
+            },
+        };
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let Some(chain) = self.chain_ws.as_ref() else {
+            return Ok(());
+        };
+        let stream = &chain.stream;
+        phonon_kernels::stream_sync(stream).map_err(map_err)?;
+        let slot = &self.slots[0];
+        {
+            let dst = buf.as_mut_slice();
+            let mut off = 0usize;
+            for s in slot.gdn_states_gpu.iter().flatten() {
+                let c = s.conv_state.len_bytes();
+                phonon_kernels::copy_d2h_async(&s.conv_state, 0, &mut dst[off..off + c], stream)
+                    .map_err(map_err)?;
+                off += c;
+                let n = s.ssm_state.len_bytes();
+                phonon_kernels::copy_d2h_async(&s.ssm_state, 0, &mut dst[off..off + n], stream)
+                    .map_err(map_err)?;
+                off += n;
+            }
+            if let Some(p) = slot.ple_state_gpu.as_ref() {
+                let c = p.conv_state.len_bytes();
+                phonon_kernels::copy_d2h_async(&p.conv_state, 0, &mut dst[off..off + c], stream)
+                    .map_err(map_err)?;
+            }
+        }
+        phonon_kernels::stream_sync(stream).map_err(map_err)?;
+        let ngram = slot.ple_state.ngram_context.clone();
+        let cache = &mut self.prefix_cache;
+        cache.snaps.push(PrefixSnapshot {
+            boundary,
+            buf,
+            ngram,
+        });
+        cache.snaps.sort_by_key(|s| s.boundary);
+        // Thin evenly (keep first and last) when over budget.
+        let mut i = 1;
+        while cache.snaps.len() > max_snaps && cache.snaps.len() > 2 {
+            if i >= cache.snaps.len() - 1 {
+                i = 1;
+            }
+            let s = cache.snaps.remove(i);
+            cache.free.push(s.buf);
+            i += 1;
+        }
+        Ok(())
+    }
+
     pub fn prefill_chunk_size(&self) -> usize {
         self.prefill_chunk
     }
@@ -1049,6 +1297,9 @@ impl Engine {
 
     /// Zero recurrent GDN, KV, and PLE states for a single sequence slot.
     pub fn reset_slot(&mut self, slot_id: usize) {
+        if slot_id == 0 {
+            self.prefix_cache.invalidate();
+        }
         let slot = &mut self.slots[slot_id];
         for s in slot.gdn_states.iter_mut().flatten() {
             s.reset();
@@ -1302,6 +1553,7 @@ impl Engine {
         let fast_greedy = match out_mode {
             ChainOutMode::LastToken { fast_greedy }
             | ChainOutMode::DFlashVerify { fast_greedy } => fast_greedy,
+            ChainOutMode::SkipLogits => false,
         };
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let t = token_ids.len();
@@ -3114,6 +3366,10 @@ impl Engine {
 
         slot.pos_cursor += t;
 
+        if matches!(out_mode, ChainOutMode::SkipLogits) {
+            return Ok((ForwardOut::Logits(Vec::new()), routed_chunk));
+        }
+
         if fast_greedy
             && graph_t1
             && let Some(ref final_fast_graph) = chain.decode_final_fast
@@ -3712,8 +3968,6 @@ impl Engine {
                 self.opts.max_seq_len
             )));
         }
-        self.reset_state();
-
         let mut token_ids = Vec::with_capacity(gen_opts.max_tokens);
         let mut logprobs = Vec::with_capacity(gen_opts.max_tokens);
         let mut top5 = Vec::with_capacity(gen_opts.max_tokens);
@@ -3746,14 +4000,32 @@ impl Engine {
             && self.moe_ws.is_some()
             && self.hc_ws.is_some();
 
+        // Prefix cache: only on the fully chained GPU prefill paths without hooks/routing capture.
+        let prefix_usable = (use_fast_greedy || use_dflash_spec)
+            && !hooks.is_enabled()
+            && !gen_opts.record_routed_experts;
+        let start = self.prefix_begin(prompt_ids, prefix_usable)?;
+        if start > 0
+            && let Some(p) = &self.prefill_progress
+        {
+            p.fetch_add(start, std::sync::atomic::Ordering::Relaxed);
+        }
+
         if use_dflash_spec {
-            return self.generate_streaming_dflash(prompt_ids, gen_opts, hooks, on_token);
+            return self.generate_streaming_dflash(
+                prompt_ids,
+                start,
+                prefix_usable,
+                gen_opts,
+                hooks,
+                on_token,
+            );
         }
 
         // Chunked prefill sized to GPU workspace capacity (2048 on >=14 GiB VRAM, 1024 on 12 GiB floor).
         let t0 = Instant::now();
         let mut last_out = ForwardOut::Logits(Vec::new());
-        let chunks: Vec<&[u32]> = prompt_ids.chunks(self.prefill_chunk).collect();
+        let chunks: Vec<&[u32]> = prompt_ids[start..].chunks(self.prefill_chunk).collect();
         for (ci, chunk) in chunks.iter().enumerate() {
             if let Some(ref cf) = self.cancel_flag
                 && cf.load(std::sync::atomic::Ordering::Relaxed)
@@ -3770,12 +4042,17 @@ impl Engine {
             }
             let is_last = ci + 1 == chunks.len();
             if use_fast_greedy {
-                let (out, mut rchunk) = self.forward_chunk_chained(
+                let mode = if is_last {
+                    ChainOutMode::LastToken { fast_greedy: true }
+                } else {
+                    ChainOutMode::SkipLogits
+                };
+                let (out, mut rchunk) = self.forward_chunk_chained_ex(
                     0,
                     chunk,
                     hooks,
                     gen_opts.record_routed_experts,
-                    is_last,
+                    mode,
                 )?;
                 last_out = out;
                 if gen_opts.record_routed_experts {
@@ -3791,6 +4068,10 @@ impl Engine {
             }
             if let Some(p) = &self.prefill_progress {
                 p.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            let end = start + ci * self.prefill_chunk + chunk.len();
+            if prefix_usable && end.is_multiple_of(self.prefill_chunk) {
+                self.prefix_snapshot(end)?;
             }
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -3911,13 +4192,13 @@ impl Engine {
         }
         let mut hooks = HookBus::disabled();
         if self.chain_ws.is_some() {
-            let (out, _) = self.forward_chunk_chained(
-                slot_id,
-                token_ids,
-                &mut hooks,
-                false,
-                is_last && fast_greedy,
-            )?;
+            let mode = if is_last {
+                ChainOutMode::LastToken { fast_greedy }
+            } else {
+                ChainOutMode::SkipLogits
+            };
+            let (out, _) =
+                self.forward_chunk_chained_ex(slot_id, token_ids, &mut hooks, false, mode)?;
             if !is_last {
                 return Ok(None);
             }
@@ -4663,6 +4944,8 @@ impl Engine {
     fn generate_streaming_dflash<F>(
         &mut self,
         prompt_ids: &[u32],
+        start: usize,
+        prefix_usable: bool,
         gen_opts: GenerateOpts,
         hooks: &mut HookBus,
         mut on_token: F,
@@ -4679,7 +4962,7 @@ impl Engine {
 
         let t0 = Instant::now();
         let mut last_out = ForwardOut::Logits(Vec::new());
-        let chunks: Vec<&[u32]> = prompt_ids.chunks(self.prefill_chunk).collect();
+        let chunks: Vec<&[u32]> = prompt_ids[start..].chunks(self.prefill_chunk).collect();
         for (ci, chunk) in chunks.iter().enumerate() {
             if let Some(ref cf) = self.cancel_flag
                 && cf.load(std::sync::atomic::Ordering::Relaxed)
@@ -4695,11 +4978,21 @@ impl Engine {
                 });
             }
             let is_last = ci + 1 == chunks.len();
-            let (out, _) =
-                self.forward_chunk_chained(0, chunk, hooks, false, is_last && is_greedy)?;
+            let mode = if is_last {
+                ChainOutMode::LastToken {
+                    fast_greedy: is_greedy,
+                }
+            } else {
+                ChainOutMode::SkipLogits
+            };
+            let (out, _) = self.forward_chunk_chained_ex(0, chunk, hooks, false, mode)?;
             last_out = out;
             if let Some(p) = &self.prefill_progress {
                 p.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            let end = start + ci * self.prefill_chunk + chunk.len();
+            if prefix_usable && end.is_multiple_of(self.prefill_chunk) {
+                self.prefix_snapshot(end)?;
             }
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;

@@ -21,6 +21,8 @@ const INTERLEAVED_PREFILL_CHUNK: usize = 512;
 pub enum TokenEvent {
     /// Emitted for each generated token.
     Token { token_id: u32, logprob: f32 },
+    /// Prompt tokens reused from the prefix cache (sent once, before the first token).
+    Prefilled { cached_tokens: usize },
     /// Normal completion (max_tokens, stop token, or cancelled).
     Done,
     /// Engine error during prefill or decode.
@@ -89,6 +91,7 @@ fn scheduler_loop_solo(
     cmd_rx: std_mpsc::Receiver<SchedulerCmd>,
 ) {
     let mut queue: VecDeque<SubmitRequest> = VecDeque::new();
+    let prefix_hit = engine.prefix_hit_counter();
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -123,6 +126,7 @@ fn scheduler_loop_solo(
         let stop_ids = &req.stop_token_ids;
         let token_tx = &req.token_tx;
         let cancel_flag = &req.cancel_flag;
+        let mut first_token = true;
 
         let res = engine.generate_streaming(
             &req.prompt_ids,
@@ -131,6 +135,12 @@ fn scheduler_loop_solo(
             |tid, lp| {
                 if cancel_flag.load(Ordering::Relaxed) || token_tx.is_closed() {
                     return false;
+                }
+                if first_token {
+                    first_token = false;
+                    let _ = token_tx.send(TokenEvent::Prefilled {
+                        cached_tokens: prefix_hit.load(Ordering::Relaxed),
+                    });
                 }
                 rp.token();
                 if token_tx
