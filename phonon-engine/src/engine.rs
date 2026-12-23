@@ -5167,6 +5167,9 @@ impl Engine {
             if state.is_probe && state.active_steps == 1 {
                 // Fast 1-step abort on post-cooldown probes that clearly lose to T=1.
                 ms_per_tok > self.dflash_t1_ms_ema * 1.12
+            } else if state.active_steps == 1 {
+                // Immediate abort on a catastrophic first step (e.g. 0 accepted tokens at >1.75x T=1).
+                ms_per_tok > self.dflash_t1_ms_ema * 1.75
             } else if state.active_steps == 2 {
                 // Early abort at step 2 only when clearly slower than T=1.
                 state.ema_spec_ms_per_tok > self.dflash_t1_ms_ema * 1.18
