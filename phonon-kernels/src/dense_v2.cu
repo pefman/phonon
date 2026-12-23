@@ -1668,8 +1668,8 @@ __global__ void __launch_bounds__(512) hc_combine_fused_4_fp8_kernel(
 
 // ---- Fused Shared Expert Gate/Up/SiLU + SGate (INT8_ROW) ------------------
 
-template <int M_ROWS>
-__global__ void __launch_bounds__(128) shared_expert_gate_up_silu_sgate_int8_row_multi_kernel(
+template <int M_ROWS, int WARPS = 4>
+__global__ void __launch_bounds__(WARPS * 32) shared_expert_gate_up_silu_sgate_int8_row_multi_kernel(
     const float* __restrict__ x,
     const int8_t* __restrict__ gate_codes,
     const float* __restrict__ gate_scales,
@@ -1685,13 +1685,13 @@ __global__ void __launch_bounds__(128) shared_expert_gate_up_silu_sgate_int8_row
     const int lane = threadIdx.x & 31;
     const int k16 = hidden >> 4;
 
-    if (blockIdx.x < (inter + 3) / 4) {
-        const int col = blockIdx.x * 4 + warp_id;
+    if (blockIdx.x < (inter + WARPS - 1) / WARPS) {
+        const int col = blockIdx.x * WARPS + warp_id;
         if (col >= inter) return;
         const uint4* g16 = reinterpret_cast<const uint4*>(gate_codes + static_cast<size_t>(col) * hidden);
         const uint4* u16 = reinterpret_cast<const uint4*>(up_codes + static_cast<size_t>(col) * hidden);
-        uint4 gv_first = (lane < k16) ? g16[lane] : make_uint4(0, 0, 0, 0);
-        uint4 uv_first = (lane < k16) ? u16[lane] : make_uint4(0, 0, 0, 0);
+        uint4 gv_first = (lane < k16) ? ld_global_cs_u4_v2(g16 + lane) : make_uint4(0, 0, 0, 0);
+        uint4 uv_first = (lane < k16) ? ld_global_cs_u4_v2(u16 + lane) : make_uint4(0, 0, 0, 0);
         pdl_wait();
 
         float acc_g[M_ROWS];
@@ -1699,15 +1699,15 @@ __global__ void __launch_bounds__(128) shared_expert_gate_up_silu_sgate_int8_row
         #pragma unroll
         for (int r = 0; r < M_ROWS; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
 
-        #pragma unroll 4
+        #pragma unroll 2
         for (int i = lane; i < k16; i += 32) {
-            uint4 gv = (i == lane) ? gv_first : g16[i];
+            uint4 gv = (i == lane) ? gv_first : ld_global_cs_u4_v2(g16 + i);
             float4 g0 = unpack_i8x4_f32(gv.x);
             float4 g1 = unpack_i8x4_f32(gv.y);
             float4 g2 = unpack_i8x4_f32(gv.z);
             float4 g3 = unpack_i8x4_f32(gv.w);
 
-            uint4 uv = (i == lane) ? uv_first : u16[i];
+            uint4 uv = (i == lane) ? uv_first : ld_global_cs_u4_v2(u16 + i);
             float4 u0 = unpack_i8x4_f32(uv.x);
             float4 u1 = unpack_i8x4_f32(uv.y);
             float4 u2 = unpack_i8x4_f32(uv.z);
@@ -2286,7 +2286,8 @@ extern "C" int phonon_shared_expert_gate_up_silu_sgate_int8_row_dev(
     const int8_t* s_codes = static_cast<const int8_t*>(sgate_blob_dev);
     const float* s_scales = reinterpret_cast<const float*>(static_cast<const uint8_t*>(sgate_blob_dev) + sgate_scales_off);
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    dim3 grid((inter + 3) / 4 + 1);
+    dim3 grid_w4((inter + 3) / 4 + 1);
+    dim3 grid_w1(inter + 1);
     int row = 0;
     while (row < t) {
         const int rem = t - row;
@@ -2295,19 +2296,19 @@ extern "C" int phonon_shared_expert_gate_up_silu_sgate_int8_row_dev(
         float* sg_row = sgate_out_dev + row;
         cudaError_t err = cudaSuccess;
         if (rem >= 4) {
-            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<4>, grid, dim3(128), 0, st,
+            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<4, 1>, grid_w1, dim3(32), 0, st,
                 x_row, g_codes, g_scales, u_codes, u_scales, s_codes, s_scales, mid_row, sg_row, inter, hidden);
             row += 4;
         } else if (rem == 3) {
-            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<3>, grid, dim3(128), 0, st,
+            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<3, 1>, grid_w1, dim3(32), 0, st,
                 x_row, g_codes, g_scales, u_codes, u_scales, s_codes, s_scales, mid_row, sg_row, inter, hidden);
             row += 3;
         } else if (rem == 2) {
-            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<2>, grid, dim3(128), 0, st,
+            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<2, 1>, grid_w1, dim3(32), 0, st,
                 x_row, g_codes, g_scales, u_codes, u_scales, s_codes, s_scales, mid_row, sg_row, inter, hidden);
             row += 2;
         } else {
-            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<1>, grid, dim3(128), 0, st,
+            err = launch_pdl(shared_expert_gate_up_silu_sgate_int8_row_multi_kernel<1, 4>, grid_w4, dim3(128), 0, st,
                 x_row, g_codes, g_scales, u_codes, u_scales, s_codes, s_scales, mid_row, sg_row, inter, hidden);
             row += 1;
         }
