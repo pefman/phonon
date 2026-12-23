@@ -971,13 +971,13 @@ impl ExpertPool {
 
         if has_slots {
             st.layer_steps[layer] = st.layer_steps[layer].wrapping_add(1);
-            if st.layer_steps[layer].is_multiple_of(512) {
+            if st.layer_steps[layer].is_multiple_of(64) {
                 for f in &mut st.freq[layer] {
                     *f >>= 1;
                 }
             }
             for &e in active_experts {
-                st.freq[layer][e] = st.freq[layer][e].saturating_add(1);
+                st.freq[layer][e] = st.freq[layer][e].saturating_add(1).min(4);
                 if matches!(st.locs[layer][e], ExpertLoc::Vram { .. }) {
                     st.hits += 1;
                     if let Some(slot) = st.slots[layer].iter_mut().find(|s| s.expert == e) {
@@ -990,7 +990,6 @@ impl ExpertPool {
                     ExpertLoc::PinnedRam { slab, byte_off } => (slab, byte_off),
                     _ => continue,
                 };
-                let e_freq = st.freq[layer][e];
                 let victim_idx = st.slots[layer]
                     .iter()
                     .enumerate()
@@ -1000,11 +999,6 @@ impl ExpertPool {
                 if let Some(vidx) = victim_idx {
                     st.misses += 1;
                     let victim = st.slots[layer][vidx];
-                    // Scan-resistant admission: only evict a resident expert if the incoming expert
-                    // is at least as frequent; otherwise stream the cold expert via staging buffer.
-                    if st.freq[layer][victim.expert] > e_freq {
-                        continue;
-                    }
                     if let Some((v_rslab, v_roff)) = st.ram_backing[layer][victim.expert] {
                         st.locs[layer][victim.expert] = ExpertLoc::PinnedRam {
                             slab: v_rslab,
