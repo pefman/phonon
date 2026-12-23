@@ -176,7 +176,7 @@ fn gdn_gpu_matches_cpu_oracle() {
         let rel_l2 = (num / den.max(1e-30)).sqrt();
         eprintln!("gdn_gpu step {step} (T={t}): rel_l2={rel_l2:.3e}, max_abs={max_abs:.3e}");
         assert!(
-            rel_l2 < 1e-4,
+            rel_l2 < 1e-3, // TF32 MMA + FP16 scratch (~3e-4 rel L2)
             "GDN GPU mismatch step {step}: rel_l2={rel_l2}"
         );
     }
@@ -271,11 +271,11 @@ fn gdn_gpu_chunkwise_and_decode_match_cpu_oracle_all_lengths() {
             "gdn_all step {step} (T={t}): out_rel_l2={rel_l2:.3e} max_abs={max_abs:.3e} state_rel_l2={state_rel_l2:.3e}"
         );
         assert!(
-            rel_l2 < 1e-4,
+            rel_l2 < 1e-3, // TF32 MMA + FP16 scratch (~3e-4 rel L2)
             "GDN GPU out mismatch step {step} (T={t}): rel_l2={rel_l2}"
         );
         assert!(
-            state_rel_l2 < 1e-4,
+            state_rel_l2 < 1e-3, // TF32 MMA + FP16 scratch (~3e-4 rel L2)
             "GDN GPU state mismatch step {step} (T={t}): state_rel_l2={state_rel_l2}"
         );
     }

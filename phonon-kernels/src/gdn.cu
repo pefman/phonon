@@ -47,6 +47,26 @@ __device__ __forceinline__ float block128_sum_exact(float v, float* sh_red) {
     return res;
 }
 
+
+__device__ __forceinline__ uint32_t f32_to_tf32(float x) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ void mma_m16n8k8_tf32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
 // Kernel 1: Causal depthwise conv1d (kernel=4, hist=3) + SiLU + state update.
 __global__ void gdn_conv1d_silu_kernel(
     const float* __restrict__ qkv_in,   // [T, qkv_dim]
@@ -85,6 +105,63 @@ __global__ void gdn_conv1d_silu_kernel(
         conv_state[c * 3 + 2] = s2;
     }
     pdl_trigger();
+}
+
+
+// Kernel 1b (prefill, T > 64): 2D tiled causal depthwise conv1d (kernel=4, hist=3) + SiLU.
+// Bit-exact with gdn_conv1d_silu_kernel; saturates all SMs across both channels and time.
+__global__ void gdn_conv1d_silu_2d_kernel(
+    const float* __restrict__ qkv_in,   // [T, qkv_dim]
+    const float* __restrict__ conv_state, // [qkv_dim, 3]
+    const float* __restrict__ conv_w,   // [qkv_dim, 4]
+    float* __restrict__ qkv_act,        // [T, qkv_dim]
+    int T,
+    int qkv_dim
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= qkv_dim) return;
+
+    const int t_start = blockIdx.y * 64;
+    const int t_end = min(T, t_start + 64);
+    if (t_start >= T) return;
+
+    float s0, s1, s2;
+    if (t_start == 0) {
+        s0 = conv_state[(size_t)c * 3 + 0];
+        s1 = conv_state[(size_t)c * 3 + 1];
+        s2 = conv_state[(size_t)c * 3 + 2];
+    } else {
+        s0 = qkv_in[(size_t)(t_start - 3) * qkv_dim + c];
+        s1 = qkv_in[(size_t)(t_start - 2) * qkv_dim + c];
+        s2 = qkv_in[(size_t)(t_start - 1) * qkv_dim + c];
+    }
+
+    const float w0 = conv_w[(size_t)c * 4 + 0];
+    const float w1 = conv_w[(size_t)c * 4 + 1];
+    const float w2 = conv_w[(size_t)c * 4 + 2];
+    const float w3 = conv_w[(size_t)c * 4 + 3];
+
+    for (int t = t_start; t < t_end; ++t) {
+        float x = qkv_in[(size_t)t * qkv_dim + c];
+        float acc = ((s0 * w0 + s1 * w1) + s2 * w2) + x * w3;
+        qkv_act[(size_t)t * qkv_dim + c] = silu_f(acc);
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+    }
+}
+
+__global__ void gdn_conv1d_update_state_kernel(
+    const float* __restrict__ qkv_in, // [T, qkv_dim], T >= 3
+    float* __restrict__ conv_state,   // [qkv_dim, 3]
+    int T,
+    int qkv_dim
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= qkv_dim) return;
+    conv_state[(size_t)c * 3 + 0] = qkv_in[(size_t)(T - 3) * qkv_dim + c];
+    conv_state[(size_t)c * 3 + 1] = qkv_in[(size_t)(T - 2) * qkv_dim + c];
+    conv_state[(size_t)c * 3 + 2] = qkv_in[(size_t)(T - 1) * qkv_dim + c];
 }
 
 // Kernel 2a (small T: 2..15): Per-head L2 norm + serial Delta-rule recurrence + sigmoid-gated RMSNorm.
@@ -575,13 +652,14 @@ __global__ void gdn_chunk_wy_prep_kernel(
     const int qkv_dim = 2 * q_size + num_v_heads * 128;
     const float q_scale = 1.0f / sqrtf(128.0f);
 
-    // 1. Compute per-token g and beta, then prefix-sum G in FP64.
+    // 1. Compute per-token g and beta in FP32, warp-parallel prefix sum G, parallel expf.
     if (tid < 64) {
         if (tid < L) {
-            double neg_exp_alog = -exp((double)a_log[hv]);
-            float g_val = (float)(neg_exp_alog * (double)softplus_f64(a_in[(size_t)(t0 + tid) * num_v_heads + hv] + dt_bias[hv]));
-            sh_row[tid] = g_val;
-            sh_beta[tid] = (float)(1.0 / (1.0 + exp(-(double)b_in[(size_t)(t0 + tid) * num_v_heads + hv])));
+            float neg_exp_alog = -expf(a_log[hv]);
+            float x = a_in[(size_t)(t0 + tid) * num_v_heads + hv] + dt_bias[hv];
+            float sp = (x > 20.0f) ? x : ((x < -20.0f) ? expf(x) : log1pf(expf(x)));
+            sh_row[tid] = neg_exp_alog * sp;
+            sh_beta[tid] = sigmoid_f(b_in[(size_t)(t0 + tid) * num_v_heads + hv]);
         } else {
             sh_row[tid] = 0.0f;
             sh_beta[tid] = 0.0f;
@@ -589,16 +667,26 @@ __global__ void gdn_chunk_wy_prep_kernel(
     }
     __syncthreads();
 
-    if (tid == 0) {
-        double acc = 0.0;
-        for (int r = 0; r < 64; ++r) {
-            if (r < L) acc += (double)sh_row[r];
-            float gf = (float)acc;
-            sh_G[r] = gf;
-            sh_expG[r] = (float)exp(acc);
-            buf_G[(size_t)ch * 64 + r] = gf;
+    // Warp-parallel inclusive scan over 64 elements (2 warps).
+    if (tid < 64) {
+        float val = sh_row[tid];
+        int ln = tid & 31;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            float other = __shfl_up_sync(0xFFFFFFFFu, val, off);
+            if (ln >= off) val += other;
         }
-        buf_glast[ch] = sh_expG[L - 1];
+        sh_G[tid] = val;
+    }
+    __syncthreads();
+    if (tid < 64) {
+        float val = sh_G[tid];
+        if (tid >= 32) val += sh_G[31];
+        sh_G[tid] = val;
+        float eg = expf(val);
+        sh_expG[tid] = eg;
+        buf_G[(size_t)ch * 64 + tid] = val;
+        if (tid == L - 1) buf_glast[ch] = eg;
     }
     __syncthreads();
 
@@ -654,58 +742,53 @@ __global__ void gdn_chunk_wy_prep_kernel(
     }
     __syncthreads();
 
-    // 3. Compute L = I + strict_tril(diag(beta) * K K^T * exp(G_r - G_s)) into sh_M[64][65].
-    const int tr = (tid >> 4) * 4;
-    const int tc = (tid & 15) * 4;
+    // 3. Compute L = I + strict_tril(diag(beta) * K K^T * exp(G_r - G_s)) into sh_M[64][65] using TF32 MMA.
+    // 8 warps -> 4x2 grid of 16x32 tiles (each warp computes 4 m16n8 tiles).
+    {
+        const int wr = (warp >> 1) * 16;
+        const int wc = (warp & 1) * 32;
+        const int gid = lane >> 2;
+        const int tg  = lane & 3;
 
-    if (tr + 3 > tc) {
-        float acc[4][4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                acc[i][j] = 0.0f;
-
-        for (int d = 0; d < 128; ++d) {
-            float ka[4], kb[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) ka[i] = sh_KV[(tr + i) * 129 + d];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) kb[j] = sh_KV[(tc + j) * 129 + d];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i)
+        if (wr + 15 > wc) {
+            float d0[4] = {0,0,0,0}, d1[4] = {0,0,0,0}, d2[4] = {0,0,0,0}, d3[4] = {0,0,0,0};
+            for (int k = 0; k < 128; k += 8) {
+                uint32_t a0 = f32_to_tf32(sh_KV[(wr + gid)     * 129 + k + tg]);
+                uint32_t a1 = f32_to_tf32(sh_KV[(wr + gid + 8) * 129 + k + tg]);
+                uint32_t a2 = f32_to_tf32(sh_KV[(wr + gid)     * 129 + k + tg + 4]);
+                uint32_t a3 = f32_to_tf32(sh_KV[(wr + gid + 8) * 129 + k + tg + 4]);
                 #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    acc[i][j] = fmaf(ka[i], kb[j], acc[i][j]);
-        }
-
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int r = tr + i;
-            float br = sh_beta[r];
-            float Gr = sh_G[r];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                int s = tc + j;
-                float val;
-                if (r > s && r < L) {
-                    val = br * expf(Gr - sh_G[s]) * acc[i][j];
-                } else if (r == s) {
-                    val = 1.0f;
-                } else {
-                    val = 0.0f;
+                for (int n = 0; n < 4; ++n) {
+                    int c_idx = wc + n * 8 + gid;
+                    uint32_t b0 = f32_to_tf32(sh_KV[c_idx * 129 + k + tg]);
+                    uint32_t b1 = f32_to_tf32(sh_KV[c_idx * 129 + k + tg + 4]);
+                    mma_m16n8k8_tf32(d0[n], d1[n], d2[n], d3[n], a0, a1, a2, a3, b0, b1);
                 }
-                sh_M[r * 65 + s] = val;
             }
-        }
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int r = tr + i;
+            int r0 = wr + gid;
+            int r1 = wr + gid + 8;
+            float br0 = sh_beta[r0], Gr0 = sh_G[r0];
+            float br1 = sh_beta[r1], Gr1 = sh_G[r1];
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                int s = tc + j;
-                sh_M[r * 65 + s] = (r == s) ? 1.0f : 0.0f;
+            for (int n = 0; n < 4; ++n) {
+                int s0 = wc + n * 8 + tg * 2;
+                int s1 = s0 + 1;
+                sh_M[r0 * 65 + s0] = (r0 > s0 && r0 < L) ? (br0 * expf(Gr0 - sh_G[s0]) * d0[n]) : ((r0 == s0) ? 1.0f : 0.0f);
+                sh_M[r0 * 65 + s1] = (r0 > s1 && r0 < L) ? (br0 * expf(Gr0 - sh_G[s1]) * d1[n]) : ((r0 == s1) ? 1.0f : 0.0f);
+                sh_M[r1 * 65 + s0] = (r1 > s0 && r1 < L) ? (br1 * expf(Gr1 - sh_G[s0]) * d2[n]) : ((r1 == s0) ? 1.0f : 0.0f);
+                sh_M[r1 * 65 + s1] = (r1 > s1 && r1 < L) ? (br1 * expf(Gr1 - sh_G[s1]) * d3[n]) : ((r1 == s1) ? 1.0f : 0.0f);
+            }
+        } else {
+            int r0 = wr + gid;
+            int r1 = wr + gid + 8;
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                int s0 = wc + n * 8 + tg * 2;
+                int s1 = s0 + 1;
+                sh_M[r0 * 65 + s0] = (r0 == s0) ? 1.0f : 0.0f;
+                sh_M[r0 * 65 + s1] = (r0 == s1) ? 1.0f : 0.0f;
+                sh_M[r1 * 65 + s0] = (r1 == s0) ? 1.0f : 0.0f;
+                sh_M[r1 * 65 + s1] = (r1 == s1) ? 1.0f : 0.0f;
             }
         }
     }
@@ -812,36 +895,43 @@ __global__ void gdn_chunk_wy_prep_kernel(
     __syncthreads();
 
     {
-        const int wr = (tid >> 4) * 4;
-        const int wc = (tid & 15) * 8;
-        float acc[4][8];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i)
+        // 8 warps -> 4x2 grid of 16x64 tiles (each warp computes 8 m16n8 tiles).
+        const int wr = (warp >> 1) * 16;
+        const int wc = (warp & 1) * 64;
+        const int gid = lane >> 2;
+        const int tg  = lane & 3;
+        float d0[8] = {0}, d1[8] = {0}, d2[8] = {0}, d3[8] = {0};
+        const int k_end = wr + 16;
+        for (int k = 0; k < k_end; k += 8) {
+            uint32_t a0 = f32_to_tf32(sh_M[(wr + gid)     * 65 + k + tg]);
+            uint32_t a1 = f32_to_tf32(sh_M[(wr + gid + 8) * 65 + k + tg]);
+            uint32_t a2 = f32_to_tf32(sh_M[(wr + gid)     * 65 + k + tg + 4]);
+            uint32_t a3 = f32_to_tf32(sh_M[(wr + gid + 8) * 65 + k + tg + 4]);
             #pragma unroll
-            for (int j = 0; j < 8; ++j)
-                acc[i][j] = 0.0f;
-
-        const int m_end = wr + 4;
-        for (int m = 0; m < m_end; ++m) {
-            float mv[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) mv[i] = sh_M[(wr + i) * 65 + m];
-            float kv[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) kv[j] = sh_KV[m * 129 + wc + j];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i)
-                #pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    acc[i][j] = fmaf(mv[i], kv[j], acc[i][j]);
-        }
-
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                buf_W[ch_off + (wr + i) * 128 + wc + j] = acc[i][j];
+            for (int n = 0; n < 8; ++n) {
+                int col = wc + n * 8 + gid;
+                uint32_t b0 = f32_to_tf32(sh_KV[(k + tg)     * 129 + col]);
+                uint32_t b1 = f32_to_tf32(sh_KV[(k + tg + 4) * 129 + col]);
+                mma_m16n8k8_tf32(d0[n], d1[n], d2[n], d3[n], a0, a1, a2, a3, b0, b1);
             }
+        }
+        __syncthreads();
+        int r0 = wr + gid;
+        int r1 = wr + gid + 8;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            int c0 = wc + n * 8 + tg * 2;
+            sh_KV[r0 * 129 + c0]     = d0[n];
+            sh_KV[r0 * 129 + c0 + 1] = d1[n];
+            sh_KV[r1 * 129 + c0]     = d2[n];
+            sh_KV[r1 * 129 + c0 + 1] = d3[n];
+        }
+        __syncthreads();
+        for (int idx = tid; idx < 64 * 32; idx += 256) {
+            int r = idx >> 5;
+            int d4 = (idx & 31) * 4;
+            float4 v = make_float4(sh_KV[r * 129 + d4], sh_KV[r * 129 + d4 + 1], sh_KV[r * 129 + d4 + 2], sh_KV[r * 129 + d4 + 3]);
+            reinterpret_cast<float4*>(buf_W + ch_off + r * 128 + d4)[0] = v;
         }
     }
     __syncthreads();
@@ -859,36 +949,43 @@ __global__ void gdn_chunk_wy_prep_kernel(
     __syncthreads();
 
     {
-        const int wr = (tid >> 4) * 4;
-        const int wc = (tid & 15) * 8;
-        float acc[4][8];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i)
+        // 8 warps -> 4x2 grid of 16x64 tiles (each warp computes 8 m16n8 tiles).
+        const int wr = (warp >> 1) * 16;
+        const int wc = (warp & 1) * 64;
+        const int gid = lane >> 2;
+        const int tg  = lane & 3;
+        float d0[8] = {0}, d1[8] = {0}, d2[8] = {0}, d3[8] = {0};
+        const int k_end = wr + 16;
+        for (int k = 0; k < k_end; k += 8) {
+            uint32_t a0 = f32_to_tf32(sh_M[(wr + gid)     * 65 + k + tg]);
+            uint32_t a1 = f32_to_tf32(sh_M[(wr + gid + 8) * 65 + k + tg]);
+            uint32_t a2 = f32_to_tf32(sh_M[(wr + gid)     * 65 + k + tg + 4]);
+            uint32_t a3 = f32_to_tf32(sh_M[(wr + gid + 8) * 65 + k + tg + 4]);
             #pragma unroll
-            for (int j = 0; j < 8; ++j)
-                acc[i][j] = 0.0f;
-
-        const int m_end = wr + 4;
-        for (int m = 0; m < m_end; ++m) {
-            float mv[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) mv[i] = sh_M[(wr + i) * 65 + m];
-            float vv[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) vv[j] = sh_KV[m * 129 + wc + j];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i)
-                #pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    acc[i][j] = fmaf(mv[i], vv[j], acc[i][j]);
-        }
-
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                buf_U[ch_off + (wr + i) * 128 + wc + j] = acc[i][j];
+            for (int n = 0; n < 8; ++n) {
+                int col = wc + n * 8 + gid;
+                uint32_t b0 = f32_to_tf32(sh_KV[(k + tg)     * 129 + col]);
+                uint32_t b1 = f32_to_tf32(sh_KV[(k + tg + 4) * 129 + col]);
+                mma_m16n8k8_tf32(d0[n], d1[n], d2[n], d3[n], a0, a1, a2, a3, b0, b1);
             }
+        }
+        __syncthreads();
+        int r0 = wr + gid;
+        int r1 = wr + gid + 8;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            int c0 = wc + n * 8 + tg * 2;
+            sh_KV[r0 * 129 + c0]     = d0[n];
+            sh_KV[r0 * 129 + c0 + 1] = d1[n];
+            sh_KV[r1 * 129 + c0]     = d2[n];
+            sh_KV[r1 * 129 + c0 + 1] = d3[n];
+        }
+        __syncthreads();
+        for (int idx = tid; idx < 64 * 32; idx += 256) {
+            int r = idx >> 5;
+            int d4 = (idx & 31) * 4;
+            float4 v = make_float4(sh_KV[r * 129 + d4], sh_KV[r * 129 + d4 + 1], sh_KV[r * 129 + d4 + 2], sh_KV[r * 129 + d4 + 3]);
+            reinterpret_cast<float4*>(buf_U + ch_off + r * 128 + d4)[0] = v;
         }
     }
 }
@@ -935,137 +1032,207 @@ __global__ void gdn_chunk_state_kernel(
     }
     __syncthreads();
 
-    // 128 threads -> 16 x 8 grid: r0 in {0,4..60}, c0 in {0,4..28}, i0 in {0,8..120}
-    const int r0 = (tid >> 3) * 4;
-    const int c0 = (tid & 7) * 4;
-    const int i0 = (tid >> 3) * 8;
+    // 4 warps = 128 threads. Each warp handles 16x32 in Matmuls A & B, and 32x32 in Matmul C.
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid  = lane >> 2;
+    const int tg   = lane & 3;
+    const int wr   = warp * 16;
+    const int wi   = warp * 32;
 
     for (int c = 0; c < num_chunks; ++c) {
         const int ch = hv * num_chunks + c;
         const size_t ch_off = (size_t)ch * (64 * 128);
 
-        // --- Matmul A: Delta = U - W @ S (4x4 register tile) ---
-        float acc_d[4][4];
-        #pragma unroll
-        for (int u = 0; u < 4; ++u)
-            #pragma unroll
-            for (int v = 0; v < 4; ++v)
-                acc_d[u][v] = 0.0f;
-
+        // --- Matmul A: Delta = U - W @ S (TF32 MMA: 16x32 per warp) ---
+        float d0[4] = {0}, d1[4] = {0}, d2[4] = {0}, d3[4] = {0};
         for (int k_base = 0; k_base < 128; k_base += 32) {
-            int lk = tid & 31;
-            int lr0 = tid >> 5; // 0..3
-            #pragma unroll 4
-            for (int s = 0; s < 16; ++s) {
-                int r = lr0 + s * 4;
-                sh_tile.A[r][lk] = buf_W[ch_off + r * 128 + k_base + lk];
+            int lk4 = (tid & 7) * 4;
+            int lr4 = tid >> 3; // 0..15
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                int r = lr4 + s * 16;
+                float4 fv = *reinterpret_cast<const float4*>(buf_W + ch_off + r * 128 + k_base + lk4);
+                sh_tile.A[r][lk4]     = fv.x;
+                sh_tile.A[r][lk4 + 1] = fv.y;
+                sh_tile.A[r][lk4 + 2] = fv.z;
+                sh_tile.A[r][lk4 + 3] = fv.w;
             }
             __syncthreads();
 
-            #pragma unroll 8
-            for (int k = 0; k < 32; ++k) {
-                float av[4], sv[4];
+            #pragma unroll
+            for (int k = 0; k < 32; k += 8) {
+                uint32_t a0 = f32_to_tf32(sh_tile.A[wr + gid    ][k + tg]);
+                uint32_t a1 = f32_to_tf32(sh_tile.A[wr + gid + 8][k + tg]);
+                uint32_t a2 = f32_to_tf32(sh_tile.A[wr + gid    ][k + tg + 4]);
+                uint32_t a3 = f32_to_tf32(sh_tile.A[wr + gid + 8][k + tg + 4]);
                 #pragma unroll
-                for (int u = 0; u < 4; ++u) av[u] = sh_tile.A[r0 + u][k];
-                #pragma unroll
-                for (int v = 0; v < 4; ++v) sv[v] = sh_S[k_base + k][c0 + v];
-                #pragma unroll
-                for (int u = 0; u < 4; ++u)
-                    #pragma unroll
-                    for (int v = 0; v < 4; ++v)
-                        acc_d[u][v] = fmaf(av[u], sv[v], acc_d[u][v]);
+                for (int n = 0; n < 4; ++n) {
+                    int col = n * 8 + gid;
+                    uint32_t b0 = f32_to_tf32(sh_S[k_base + k + tg    ][col]);
+                    uint32_t b1 = f32_to_tf32(sh_S[k_base + k + tg + 4][col]);
+                    mma_m16n8k8_tf32(d0[n], d1[n], d2[n], d3[n], a0, a1, a2, a3, b0, b1);
+                }
             }
             __syncthreads();
         }
-        #pragma unroll
-        for (int u = 0; u < 4; ++u) {
+        {
+            int lk4 = (tid & 7) * 4;
+            int lr4 = tid >> 3;
             #pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                float d = buf_U[ch_off + (r0 + u) * 128 + j_base + c0 + v] - acc_d[u][v];
-                sh_Delta[r0 + u][c0 + v] = d;
-                buf_U[ch_off + (r0 + u) * 128 + j_base + c0 + v] = d;
+            for (int s = 0; s < 4; ++s) {
+                int r = lr4 + s * 16;
+                float4 fv = *reinterpret_cast<const float4*>(buf_U + ch_off + r * 128 + j_base + lk4);
+                sh_Delta[r][lk4]     = fv.x;
+                sh_Delta[r][lk4 + 1] = fv.y;
+                sh_Delta[r][lk4 + 2] = fv.z;
+                sh_Delta[r][lk4 + 3] = fv.w;
+            }
+            __syncthreads();
+            int rr0 = wr + gid;
+            int rr1 = wr + gid + 8;
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                int cc0 = n * 8 + tg * 2;
+                sh_Delta[rr0][cc0]     -= d0[n];
+                sh_Delta[rr0][cc0 + 1] -= d1[n];
+                sh_Delta[rr1][cc0]     -= d2[n];
+                sh_Delta[rr1][cc0 + 1] -= d3[n];
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                int r = lr4 + s * 16;
+                float4 fv = make_float4(sh_Delta[r][lk4], sh_Delta[r][lk4 + 1], sh_Delta[r][lk4 + 2], sh_Delta[r][lk4 + 3]);
+                *reinterpret_cast<float4*>(buf_U + ch_off + r * 128 + j_base + lk4) = fv;
             }
         }
 
-        // --- Matmul B: O_inter = Q_s @ S (4x4 register tile) ---
-        float acc_o[4][4];
-        #pragma unroll
-        for (int u = 0; u < 4; ++u)
-            #pragma unroll
-            for (int v = 0; v < 4; ++v)
-                acc_o[u][v] = 0.0f;
-
+        // --- Matmul B: O_inter = Q_s @ S (TF32 MMA: 16x32 per warp) ---
+        float o0[4] = {0}, o1[4] = {0}, o2[4] = {0}, o3[4] = {0};
         for (int k_base = 0; k_base < 128; k_base += 32) {
-            int lk = tid & 31;
-            int lr0 = tid >> 5;
-            #pragma unroll 4
-            for (int s = 0; s < 16; ++s) {
-                int r = lr0 + s * 4;
-                sh_tile.A[r][lk] = buf_Qs[ch_off + r * 128 + k_base + lk];
-            }
-            __syncthreads();
-
-            #pragma unroll 8
-            for (int k = 0; k < 32; ++k) {
-                float qv[4], sv[4];
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) qv[u] = sh_tile.A[r0 + u][k];
-                #pragma unroll
-                for (int v = 0; v < 4; ++v) sv[v] = sh_S[k_base + k][c0 + v];
-                #pragma unroll
-                for (int u = 0; u < 4; ++u)
-                    #pragma unroll
-                    for (int v = 0; v < 4; ++v)
-                        acc_o[u][v] = fmaf(qv[u], sv[v], acc_o[u][v]);
-            }
-            __syncthreads();
-        }
-        #pragma unroll
-        for (int u = 0; u < 4; ++u) {
+            int lk4 = (tid & 7) * 4;
+            int lr4 = tid >> 3; // 0..15
             #pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                buf_Oint[ch_off + (r0 + u) * 128 + j_base + c0 + v] = acc_o[u][v];
+            for (int s = 0; s < 4; ++s) {
+                int r = lr4 + s * 16;
+                float4 fv = *reinterpret_cast<const float4*>(buf_Qs + ch_off + r * 128 + k_base + lk4);
+                sh_tile.A[r][lk4]     = fv.x;
+                sh_tile.A[r][lk4 + 1] = fv.y;
+                sh_tile.A[r][lk4 + 2] = fv.z;
+                sh_tile.A[r][lk4 + 3] = fv.w;
             }
+            __syncthreads();
+
+            #pragma unroll
+            for (int k = 0; k < 32; k += 8) {
+                uint32_t a0 = f32_to_tf32(sh_tile.A[wr + gid    ][k + tg]);
+                uint32_t a1 = f32_to_tf32(sh_tile.A[wr + gid + 8][k + tg]);
+                uint32_t a2 = f32_to_tf32(sh_tile.A[wr + gid    ][k + tg + 4]);
+                uint32_t a3 = f32_to_tf32(sh_tile.A[wr + gid + 8][k + tg + 4]);
+                #pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    int col = n * 8 + gid;
+                    uint32_t b0 = f32_to_tf32(sh_S[k_base + k + tg    ][col]);
+                    uint32_t b1 = f32_to_tf32(sh_S[k_base + k + tg + 4][col]);
+                    mma_m16n8k8_tf32(o0[n], o1[n], o2[n], o3[n], a0, a1, a2, a3, b0, b1);
+                }
+            }
+            __syncthreads();
+        }
+        {
+            int rr0 = wr + gid;
+            int rr1 = wr + gid + 8;
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                int cc0 = n * 8 + tg * 2;
+                sh_tile.A[rr0][cc0]     = o0[n];
+                sh_tile.A[rr0][cc0 + 1] = o1[n];
+                sh_tile.A[rr1][cc0]     = o2[n];
+                sh_tile.A[rr1][cc0 + 1] = o3[n];
+            }
+            __syncthreads();
+            int lk4 = (tid & 7) * 4;
+            int lr4 = tid >> 3;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                int r = lr4 + s * 16;
+                float4 fv = make_float4(sh_tile.A[r][lk4], sh_tile.A[r][lk4 + 1], sh_tile.A[r][lk4 + 2], sh_tile.A[r][lk4 + 3]);
+                *reinterpret_cast<float4*>(buf_Oint + ch_off + r * 128 + j_base + lk4) = fv;
+            }
+            __syncthreads();
         }
 
-        // --- Matmul C: S = g_last * S + K_t^T @ Delta (8x4 register tile) ---
+        // --- Matmul C: S = g_last * S + K_t^T @ Delta (TF32 MMA: 32x32 per warp = 2x4 m16n8) ---
         float gl = buf_glast[ch];
-        float s_acc[8][4];
+        float s0[2][4], s1[2][4], s2[2][4], s3[2][4];
         #pragma unroll
-        for (int u = 0; u < 8; ++u)
+        for (int m = 0; m < 2; ++m) {
+            int ii0 = wi + m * 16 + gid;
+            int ii1 = ii0 + 8;
             #pragma unroll
-            for (int v = 0; v < 4; ++v)
-                s_acc[u][v] = gl * sh_S[i0 + u][c0 + v];
+            for (int n = 0; n < 4; ++n) {
+                int cc0 = n * 8 + tg * 2;
+                s0[m][n] = gl * sh_S[ii0][cc0];
+                s1[m][n] = gl * sh_S[ii0][cc0 + 1];
+                s2[m][n] = gl * sh_S[ii1][cc0];
+                s3[m][n] = gl * sh_S[ii1][cc0 + 1];
+            }
+        }
 
         for (int r_base = 0; r_base < 64; r_base += 32) {
-            // Load K_t[r_base..r_base+31][0..127] (4096 floats = 32/thread, coalesced)
-            #pragma unroll 4
-            for (int r = 0; r < 32; ++r) {
-                sh_tile.K[r][tid] = buf_Kt[ch_off + (r_base + r) * 128 + tid];
+            int kc4 = (tid & 31) * 4;
+            int kr4 = tid >> 5; // 0..3
+            #pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                int r = kr4 + s * 4;
+                float4 fv = *reinterpret_cast<const float4*>(buf_Kt + ch_off + (r_base + r) * 128 + kc4);
+                sh_tile.K[r][kc4]     = fv.x;
+                sh_tile.K[r][kc4 + 1] = fv.y;
+                sh_tile.K[r][kc4 + 2] = fv.z;
+                sh_tile.K[r][kc4 + 3] = fv.w;
             }
             __syncthreads();
 
-            #pragma unroll 8
-            for (int r = 0; r < 32; ++r) {
-                float kv[8], dv[4];
+            #pragma unroll
+            for (int r = 0; r < 32; r += 8) {
+                uint32_t b0[4], b1[4];
                 #pragma unroll
-                for (int u = 0; u < 8; ++u) kv[u] = sh_tile.K[r][i0 + u];
+                for (int n = 0; n < 4; ++n) {
+                    int col = n * 8 + gid;
+                    b0[n] = f32_to_tf32(sh_Delta[r_base + r + tg    ][col]);
+                    b1[n] = f32_to_tf32(sh_Delta[r_base + r + tg + 4][col]);
+                }
                 #pragma unroll
-                for (int v = 0; v < 4; ++v) dv[v] = sh_Delta[r_base + r][c0 + v];
-                #pragma unroll
-                for (int u = 0; u < 8; ++u)
+                for (int m = 0; m < 2; ++m) {
+                    int ii0 = wi + m * 16 + gid;
+                    int ii1 = ii0 + 8;
+                    uint32_t a0 = f32_to_tf32(sh_tile.K[r + tg    ][ii0]);
+                    uint32_t a1 = f32_to_tf32(sh_tile.K[r + tg    ][ii1]);
+                    uint32_t a2 = f32_to_tf32(sh_tile.K[r + tg + 4][ii0]);
+                    uint32_t a3 = f32_to_tf32(sh_tile.K[r + tg + 4][ii1]);
                     #pragma unroll
-                    for (int v = 0; v < 4; ++v)
-                        s_acc[u][v] = fmaf(kv[u], dv[v], s_acc[u][v]);
+                    for (int n = 0; n < 4; ++n) {
+                        mma_m16n8k8_tf32(s0[m][n], s1[m][n], s2[m][n], s3[m][n], a0, a1, a2, a3, b0[n], b1[n]);
+                    }
+                }
             }
             __syncthreads();
         }
 
         #pragma unroll
-        for (int u = 0; u < 8; ++u)
+        for (int m = 0; m < 2; ++m) {
+            int ii0 = wi + m * 16 + gid;
+            int ii1 = ii0 + 8;
             #pragma unroll
-            for (int v = 0; v < 4; ++v)
-                sh_S[i0 + u][c0 + v] = s_acc[u][v];
+            for (int n = 0; n < 4; ++n) {
+                int cc0 = n * 8 + tg * 2;
+                sh_S[ii0][cc0]     = s0[m][n];
+                sh_S[ii0][cc0 + 1] = s1[m][n];
+                sh_S[ii1][cc0]     = s2[m][n];
+                sh_S[ii1][cc0 + 1] = s3[m][n];
+            }
+        }
         __syncthreads();
     }
 
@@ -1172,106 +1339,108 @@ __global__ void gdn_chunk_output_kernel(
     }
     __syncthreads();
 
-    // 2. Compute causal P = tril(Q K^T * exp(G_r - G_s)) in two 64-dim halves.
-    const int tr = (tid >> 4) * 4;
-    const int tc = (tid & 15) * 4;
-    float acc_p[4][4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            acc_p[i][j] = 0.0f;
+    // 2. Compute causal P = tril(Q K^T * exp(G_r - G_s)) in two 64-dim halves using TF32 MMA.
+    {
+        const int wr = (warp >> 1) * 16;
+        const int wc = (warp & 1) * 32;
+        const int gid = lane >> 2;
+        const int tg  = lane & 3;
+        float d0[4] = {0}, d1[4] = {0}, d2[4] = {0}, d3[4] = {0};
 
-    for (int d_half = 0; d_half < 128; d_half += 64) {
-        // Load Q[64][d_half..+63] and K[64][d_half..+63] (4096 floats = 16/thread).
-        int ld = tid & 63;
-        int lr0 = tid >> 6; // 0..3
-        #pragma unroll
-        for (int s = 0; s < 16; ++s) {
-            int r = lr0 + s * 4;
-            if (r < L) {
-                const float* row = qkv_act + (size_t)(t0 + r) * qkv_dim;
-                sh_Q[r * 65 + ld] = row[hk * 128 + d_half + ld] * sh_qinv[r];
-                sh_K[r * 65 + ld] = row[q_size + hk * 128 + d_half + ld] * sh_kinv[r];
-            } else {
-                sh_Q[r * 65 + ld] = 0.0f;
-                sh_K[r * 65 + ld] = 0.0f;
+        for (int d_half = 0; d_half < 128; d_half += 64) {
+            int ld = tid & 63;
+            int lr0 = tid >> 6;
+            #pragma unroll
+            for (int s = 0; s < 16; ++s) {
+                int r = lr0 + s * 4;
+                if (r < L) {
+                    const float* row = qkv_act + (size_t)(t0 + r) * qkv_dim;
+                    sh_Q[r * 65 + ld] = row[hk * 128 + d_half + ld] * sh_qinv[r];
+                    sh_K[r * 65 + ld] = row[q_size + hk * 128 + d_half + ld] * sh_kinv[r];
+                } else {
+                    sh_Q[r * 65 + ld] = 0.0f;
+                    sh_K[r * 65 + ld] = 0.0f;
+                }
             }
-        }
-        __syncthreads();
+            __syncthreads();
 
-        if (tr + 3 >= tc) {
-            for (int d = 0; d < 64; ++d) {
-                float qa[4], kb[4];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) qa[i] = sh_Q[(tr + i) * 65 + d];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) kb[j] = sh_K[(tc + j) * 65 + d];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i)
+            if (wr + 15 >= wc) {
+                for (int k = 0; k < 64; k += 8) {
+                    uint32_t a0 = f32_to_tf32(sh_Q[(wr + gid)     * 65 + k + tg]);
+                    uint32_t a1 = f32_to_tf32(sh_Q[(wr + gid + 8) * 65 + k + tg]);
+                    uint32_t a2 = f32_to_tf32(sh_Q[(wr + gid)     * 65 + k + tg + 4]);
+                    uint32_t a3 = f32_to_tf32(sh_Q[(wr + gid + 8) * 65 + k + tg + 4]);
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        acc_p[i][j] = fmaf(qa[i], kb[j], acc_p[i][j]);
+                    for (int n = 0; n < 4; ++n) {
+                        int c_idx = wc + n * 8 + gid;
+                        uint32_t b0 = f32_to_tf32(sh_K[c_idx * 65 + k + tg]);
+                        uint32_t b1 = f32_to_tf32(sh_K[c_idx * 65 + k + tg + 4]);
+                        mma_m16n8k8_tf32(d0[n], d1[n], d2[n], d3[n], a0, a1, a2, a3, b0, b1);
+                    }
+                }
             }
+            __syncthreads();
         }
-        __syncthreads();
-    }
 
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int r = tr + i;
-        float Gr = sh_G[r];
+        int r0 = wr + gid;
+        int r1 = wr + gid + 8;
+        float Gr0 = sh_G[r0];
+        float Gr1 = sh_G[r1];
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            int s = tc + j;
-            float val = (r >= s && r < L) ? (expf(Gr - sh_G[s]) * acc_p[i][j]) : 0.0f;
-            sh_P[r * 65 + s] = val;
+        for (int n = 0; n < 4; ++n) {
+            int s0 = wc + n * 8 + tg * 2;
+            int s1 = s0 + 1;
+            sh_P[r0 * 65 + s0] = (r0 >= s0 && r0 < L) ? (expf(Gr0 - sh_G[s0]) * d0[n]) : 0.0f;
+            sh_P[r0 * 65 + s1] = (r0 >= s1 && r0 < L) ? (expf(Gr0 - sh_G[s1]) * d1[n]) : 0.0f;
+            sh_P[r1 * 65 + s0] = (r1 >= s0 && r1 < L) ? (expf(Gr1 - sh_G[s0]) * d2[n]) : 0.0f;
+            sh_P[r1 * 65 + s1] = (r1 >= s1 && r1 < L) ? (expf(Gr1 - sh_G[s1]) * d3[n]) : 0.0f;
         }
     }
     __syncthreads();
 
     // 3. Load Delta into sh_DO[64][129], compute O = O_inter + P @ Delta.
-    for (int idx = tid; idx < 64 * 128; idx += 256) {
-        int r = idx >> 7;
-        int d = idx & 127;
-        sh_DO[r * 129 + d] = buf_Del[ch_off + idx];
+    for (int idx = tid; idx < 64 * 32; idx += 256) {
+        int r = idx >> 5;
+        int d4 = (idx & 31) * 4;
+        float4 fv = *reinterpret_cast<const float4*>(buf_Del + ch_off + r * 128 + d4);
+        sh_DO[r * 129 + d4]     = fv.x;
+        sh_DO[r * 129 + d4 + 1] = fv.y;
+        sh_DO[r * 129 + d4 + 2] = fv.z;
+        sh_DO[r * 129 + d4 + 3] = fv.w;
     }
     __syncthreads();
 
     {
-        const int wr = (tid >> 4) * 4;
-        const int wc = (tid & 15) * 8;
-        float acc[4][8];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        // 8 warps -> 4x2 grid of 16x64 tiles (each warp computes 8 m16n8 tiles).
+        const int wr = (warp >> 1) * 16;
+        const int wc = (warp & 1) * 64;
+        const int gid = lane >> 2;
+        const int tg  = lane & 3;
+        int r0 = wr + gid;
+        int r1 = wr + gid + 8;
+        float d0[8] = {0}, d1[8] = {0}, d2[8] = {0}, d3[8] = {0};
+        const int k_end = wr + 16;
+        for (int k = 0; k < k_end; k += 8) {
+            uint32_t a0 = f32_to_tf32(sh_P[(wr + gid)     * 65 + k + tg]);
+            uint32_t a1 = f32_to_tf32(sh_P[(wr + gid + 8) * 65 + k + tg]);
+            uint32_t a2 = f32_to_tf32(sh_P[(wr + gid)     * 65 + k + tg + 4]);
+            uint32_t a3 = f32_to_tf32(sh_P[(wr + gid + 8) * 65 + k + tg + 4]);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                acc[i][j] = buf_Oint[ch_off + (wr + i) * 128 + wc + j];
+            for (int n = 0; n < 8; ++n) {
+                int col = wc + n * 8 + gid;
+                uint32_t b0 = f32_to_tf32(sh_DO[(k + tg)     * 129 + col]);
+                uint32_t b1 = f32_to_tf32(sh_DO[(k + tg + 4) * 129 + col]);
+                mma_m16n8k8_tf32(d0[n], d1[n], d2[n], d3[n], a0, a1, a2, a3, b0, b1);
             }
-        }
-
-        const int s_end = wr + 4;
-        for (int s = 0; s < s_end; ++s) {
-            float pv[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) pv[i] = sh_P[(wr + i) * 65 + s];
-            float dv[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) dv[j] = sh_DO[s * 129 + wc + j];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i)
-                #pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    acc[i][j] = fmaf(pv[i], dv[j], acc[i][j]);
         }
         __syncthreads();
-
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                sh_DO[(wr + i) * 129 + wc + j] = acc[i][j];
-            }
+        for (int n = 0; n < 8; ++n) {
+            int c0 = wc + n * 8 + tg * 2;
+            sh_DO[r0 * 129 + c0]     = d0[n];
+            sh_DO[r0 * 129 + c0 + 1] = d1[n];
+            sh_DO[r1 * 129 + c0]     = d2[n];
+            sh_DO[r1 * 129 + c0 + 1] = d3[n];
         }
     }
     __syncthreads();
@@ -1285,7 +1454,7 @@ __global__ void gdn_chunk_output_kernel(
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 int d = lane + u * 32;
-                ov[u] = sh_DO[r * 129 + d];
+                ov[u] = sh_DO[r * 129 + d] + buf_Oint[ch_off + r * 128 + d];
                 o_ss += ov[u] * ov[u];
             }
             #pragma unroll
@@ -1366,12 +1535,23 @@ extern "C" int phonon_gdn_conv1d_silu_dev(
     void* stream
 ) {
     if (T <= 0 || qkv_dim <= 0) return 0;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
     int threads = 256;
-    int blocks = (qkv_dim + threads - 1) / threads;
-    launch_pdl(
-        gdn_conv1d_silu_kernel, dim3(blocks), dim3(threads), 0, static_cast<cudaStream_t>(stream),
-        qkv_in, conv_state, conv_w, qkv_act, T, qkv_dim, 1
-    );
+    int blocks_x = (qkv_dim + threads - 1) / threads;
+    if (T > 64) {
+        int blocks_y = (T + 63) / 64;
+        gdn_conv1d_silu_2d_kernel<<<dim3(blocks_x, blocks_y), threads, 0, st>>>(
+            qkv_in, conv_state, conv_w, qkv_act, T, qkv_dim
+        );
+        gdn_conv1d_update_state_kernel<<<blocks_x, threads, 0, st>>>(
+            qkv_in, conv_state, T, qkv_dim
+        );
+    } else {
+        launch_pdl(
+            gdn_conv1d_silu_kernel, dim3(blocks_x), dim3(threads), 0, st,
+            qkv_in, conv_state, conv_w, qkv_act, T, qkv_dim, 1
+        );
+    }
     return static_cast<int>(cudaGetLastError());
 }
 
