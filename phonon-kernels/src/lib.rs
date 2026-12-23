@@ -1201,13 +1201,13 @@ mod cuda {
             phonon_moe_plan_decode_dev(
                 routed_ids_dev.as_ptr() as *const u32,
                 expert_ptrs_dev.as_ptr().add(expert_ptrs_byte_off) as *const u64,
-                expert_meta_dev.as_ptr().add(expert_meta_byte_off) as *const c_void,
+                expert_meta_dev.as_ptr().add(expert_meta_byte_off),
                 offs as *const Nvfp4SlotOffsets,
                 hit_ptr,
                 num_groups_out.as_mut_ptr() as *mut u32,
                 num_pairs_out.as_mut_ptr() as *mut u32,
-                gate_up_descs.as_mut_ptr() as *mut c_void,
-                down_descs.as_mut_ptr() as *mut c_void,
+                gate_up_descs.as_mut_ptr(),
+                down_descs.as_mut_ptr(),
                 pair_tok_idx.as_mut_ptr() as *mut u32,
                 pair_gate_in_scale.as_mut_ptr() as *mut f32,
                 pair_up_in_scale.as_mut_ptr() as *mut f32,
@@ -1277,7 +1277,7 @@ mod cuda {
                 act_gate_scales.as_ptr() as *const u8,
                 act_up_codes.as_ptr() as *const u8,
                 act_up_scales.as_ptr() as *const u8,
-                groups.as_ptr() as *const c_void,
+                groups.as_ptr(),
                 num_groups_dev.as_ptr() as *const u32,
                 pair_down_scale.as_ptr() as *const f32,
                 mid_codes.as_mut_ptr() as *mut u8,
@@ -1308,7 +1308,7 @@ mod cuda {
             phonon_nvfp4_grouped_gemm_decode_direct_indirect_dev(
                 act_codes.as_ptr() as *const u8,
                 act_scales.as_ptr() as *const u8,
-                groups.as_ptr() as *const c_void,
+                groups.as_ptr(),
                 num_groups_dev.as_ptr() as *const u32,
                 out.as_mut_ptr() as *mut f32,
                 max_groups as i32,
@@ -1321,6 +1321,7 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn moe_weighted_reduce_indirect_dev(
         down_out: &DeviceBuf,
         tok_pair_slots: &DeviceBuf,
@@ -2392,8 +2393,8 @@ mod cuda {
         let k16_i = i32::try_from(k16).map_err(|_| CudaError(1))?;
         check(unsafe {
             phonon_w4a4_expert_host(
-                act_codes.as_ptr() as *const u8,
-                act_scales.as_ptr() as *const u8,
+                act_codes.as_ptr(),
+                act_scales.as_ptr(),
                 w_codes.as_ptr(),
                 w_codes.len(),
                 w_scales_tiled.as_ptr(),
