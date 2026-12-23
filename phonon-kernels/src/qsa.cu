@@ -1141,7 +1141,10 @@ __global__ __launch_bounds__(256, 1) void qsa_gqa_flash_prefill_kernel(
     int T,
     int nh,
     int nkv,
-    int is_bf16
+    int is_bf16,
+    const int* __restrict__ sel_blocks,
+    const int* __restrict__ sel_counts,
+    int max_sel
 ) {
     const int kvh = blockIdx.x;
     const int q_blk = blockIdx.y;
@@ -1238,13 +1241,29 @@ __global__ __launch_bounds__(256, 1) void qsa_gqa_flash_prefill_kernel(
 
     __syncthreads();
 
-    // 2. Main loop over KV tiles of BK = 32 tokens.
-    for (int p0 = 0; p0 < kv_end; p0 += 32) {
-        // 2a. Load K tile [p0 .. p0+32) into sh_k[32][128] using all 256 threads (8 threads/tok, 2 groups/thread).
+    __shared__ int sh_blk[8];
+    const bool is_sparse = (sel_blocks != nullptr);
+    const int n_sel_blks = is_sparse ? sel_counts[q_blk] : ((kv_end + 3) >> 2);
+    const int n_tiles = is_sparse ? ((n_sel_blks + 7) >> 3) : ((kv_end + 31) >> 5);
+    const int* q_sel_ptr = is_sparse ? (sel_blocks + (size_t)q_blk * max_sel) : nullptr;
+
+    // 2. Main loop over KV tiles of BK = 32 tokens (8 compressed blocks of 4 tokens).
+    for (int tile_i = 0; tile_i < n_tiles; ++tile_i) {
+        const int p0 = tile_i * 32;
+        if (is_sparse) {
+            if (tid_all < 8) {
+                const int bi = tile_i * 8 + tid_all;
+                sh_blk[tid_all] = (bi < n_sel_blks) ? q_sel_ptr[bi] : -1;
+            }
+            __syncthreads();
+        }
+        // 2a. Load K tile into sh_k[32][128] using all 256 threads (8 threads/tok, 2 groups/thread).
         {
             const int j = tid_all >> 3;     // 0..31
             const int blk32 = tid_all & 7;  // 0..7 (2 groups of 16 elems = 32 elems = 16 u32)
-            const int p = p0 + j;
+            const int p = is_sparse
+                ? ((sh_blk[j >> 2] >= 0) ? (sh_blk[j >> 2] * 4 + (j & 3)) : kv_end)
+                : (p0 + j);
             const int swiz = (j & 7) << 2;
             const int col_start = blk32 * 16;
             if (p < kv_end) {
@@ -1366,8 +1385,11 @@ __global__ __launch_bounds__(256, 1) void qsa_gqa_flash_prefill_kernel(
         {
             const int j_pair = tid_all >> 4; // 0..15
             const int g = tid_all & 15;      // 0..15 (dims g*16 .. g*16+15)
-            const int p_even = p0 + j_pair * 2;
-            const int p_odd = p_even + 1;
+            const int blk_v = is_sparse ? sh_blk[j_pair >> 1] : -2;
+            const int p_even = is_sparse
+                ? ((blk_v >= 0) ? (blk_v * 4 + ((j_pair & 1) << 1)) : kv_end)
+                : (p0 + j_pair * 2);
+            const int p_odd = (p_even < kv_end) ? (p_even + 1) : kv_end;
             const int d_base = g * 16;
 
             uint32_t v0_u32[8];
@@ -1425,8 +1447,19 @@ __global__ __launch_bounds__(256, 1) void qsa_gqa_flash_prefill_kernel(
             }
         }
 
-        // 2d. Causal mask (only on diagonal/boundary tiles) + online softmax.
-        if (p0 + 32 > kv_unmasked_end) {
+        // 2d. Causal mask (only on diagonal/boundary tiles or sparse tail tiles) + online softmax.
+        if (is_sparse) {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int b = sh_blk[nt * 2 + (tid >> 1)];
+                const int kc0 = (b >= 0) ? (b * 4 + ((tid & 1) << 1)) : 0x7fffffff;
+                const int kc1 = (b >= 0) ? (kc0 + 1) : 0x7fffffff;
+                if (kc0 > q_pos0) s_acc[nt][0] = -INFINITY;
+                if (kc1 > q_pos0) s_acc[nt][1] = -INFINITY;
+                if (kc0 > q_pos1) s_acc[nt][2] = -INFINITY;
+                if (kc1 > q_pos1) s_acc[nt][3] = -INFINITY;
+            }
+        } else if (p0 + 32 > kv_unmasked_end) {
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int kc0 = p0 + nt * 8 + tid * 2;
@@ -1760,7 +1793,7 @@ extern "C" int phonon_qsa_gqa_dev(
         dim3 grid(nkv, (T + bq_tok - 1) / bq_tok, 1);
         qsa_gqa_flash_prefill_kernel<<<grid, 256, FLASH_SMEM_BYTES, s>>>(
             q_in, gate_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
-            out, start_pos, T, nh, nkv, is_bf16
+            out, start_pos, T, nh, nkv, is_bf16, nullptr, nullptr, 0
         );
     } else if (use_warp_gqa) {
         dim3 grid(nkv, T, 1);
@@ -1845,4 +1878,470 @@ extern "C" int phonon_qsa_gqa_pos_dev(
     err = launch_pdl(qsa_gqa_split_stage2_multi_q_kernel, dim3(nh, T, 1), dim3(256), 0, s,
         partial_acc, partial_m, partial_l, gate_in, out, nh, fixed_splits, T, start_pos_dev);
     return static_cast<int>(err);
+}
+
+// ============================================================================
+// Native QSA Sparse Indexer (Qwen4: 4 Q heads, 1 K head, dim=128, ratio=4, budget=2048)
+// ============================================================================
+
+__device__ __forceinline__ float block128_sum(float val, float* sh_red) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(0xFFFFFFFFu, val, off);
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) sh_red[warp] = val;
+    __syncthreads();
+    float total = 0.0f;
+    if (warp == 0) {
+        float wv = (lane < 4) ? sh_red[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 2; off > 0; off >>= 1) {
+            wv += __shfl_down_sync(0x0000000Fu, wv, off);
+        }
+        if (lane == 0) sh_red[0] = wv;
+    }
+    __syncthreads();
+    total = sh_red[0];
+    return total;
+}
+
+__global__ void qsa_indexer_prep_q_kernel(
+    const float* __restrict__ idx_qk,      // [T, 640] (0..512 = 4*128 Q, 512..640 = 128 K)
+    const float* __restrict__ q_norm_w,    // [128]
+    __nv_bfloat16* __restrict__ idx_q_bf16,// [T, 4, 128]
+    int start_pos,
+    int T,
+    int rotary_dim,
+    double rope_theta,
+    float eps
+) {
+    const int h = blockIdx.x;   // 0..3
+    const int tok = blockIdx.y; // 0..T-1
+    const int d = threadIdx.x;  // 0..127
+    if (tok >= T || h >= 4 || d >= 128) return;
+
+    __shared__ float sh_vec[128];
+    __shared__ float sh_red[4];
+
+    const float qv = idx_qk[(size_t)tok * 640 + h * 128 + d];
+    const float ss = block128_sum(qv * qv, sh_red);
+    const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+    sh_vec[d] = qv * inv_rms * (1.0f + q_norm_w[d]);
+    __syncthreads();
+
+    float q_rot = sh_vec[d];
+    const int half = rotary_dim >> 1;
+    if (d < rotary_dim) {
+        const int i = (d < half) ? d : (d - half);
+        const float inv_freq = 1.0f / powf((float)rope_theta, (float)(2 * i) / (float)rotary_dim);
+        float s, c;
+        sincosf((float)(start_pos + tok) * inv_freq, &s, &c);
+        const float x1 = sh_vec[i];
+        const float x2 = sh_vec[i + half];
+        q_rot = (d < half) ? (x1 * c - x2 * s) : (x2 * c + x1 * s);
+    }
+    idx_q_bf16[((size_t)tok * 4 + h) * 128 + d] = __float2bfloat16_rn(q_rot);
+}
+
+__global__ void qsa_indexer_compress_k_kernel(
+    const float* __restrict__ idx_qk,         // [T, 640]
+    const float* __restrict__ idx_k_raw_tail, // [4, 128]
+    const float* __restrict__ k_norm_w,       // [128]
+    uint8_t* __restrict__ idx_k_fp8,          // [max_blocks, 128]
+    int start_pos,
+    int T,
+    int b0,
+    int num_new_blocks,
+    int rotary_dim,
+    double rope_theta,
+    float eps
+) {
+    const int bi = blockIdx.x;
+    const int d = threadIdx.x; // 0..127
+    if (bi >= num_new_blocks || d >= 128) return;
+    const int b = b0 + bi;
+
+    __shared__ float sh_vec[128];
+    __shared__ float sh_red[4];
+
+    float sum = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int p = b * 4 + r;
+        if (p < start_pos) {
+            sum += idx_k_raw_tail[r * 128 + d];
+        } else {
+            sum += idx_qk[(size_t)(p - start_pos) * 640 + 512 + d];
+        }
+    }
+    const float kv = sum * 0.25f;
+    const float ss = block128_sum(kv * kv, sh_red);
+    const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+    sh_vec[d] = kv * inv_rms * (1.0f + k_norm_w[d]);
+    __syncthreads();
+
+    float k_rot = sh_vec[d];
+    const int half = rotary_dim >> 1;
+    if (d < rotary_dim) {
+        const int i = (d < half) ? d : (d - half);
+        const float inv_freq = 1.0f / powf((float)rope_theta, (float)(2 * i) / (float)rotary_dim);
+        float s, c;
+        sincosf((float)(b * 4) * inv_freq, &s, &c);
+        const float x1 = sh_vec[i];
+        const float x2 = sh_vec[i + half];
+        k_rot = (d < half) ? (x1 * c - x2 * s) : (x2 * c + x1 * s);
+    }
+    idx_k_fp8[(size_t)b * 128 + d] = f32_to_e4m3_dev(k_rot);
+}
+
+__global__ void qsa_indexer_save_tail_k_kernel(
+    const float* __restrict__ idx_qk,
+    float* __restrict__ idx_k_raw_tail,
+    int start_pos,
+    int T
+) {
+    const int r = blockIdx.x;
+    const int d = threadIdx.x;
+    const int end_pos = start_pos + T;
+    const int tail_base = end_pos & ~3;
+    const int p = tail_base + r;
+    if (p >= start_pos && p < end_pos && d < 128) {
+        idx_k_raw_tail[r * 128 + d] = idx_qk[(size_t)(p - start_pos) * 640 + 512 + d];
+    }
+}
+
+__global__ __launch_bounds__(128) void qsa_indexer_score_groups_tc_kernel(
+    const __nv_bfloat16* __restrict__ idx_q_bf16, // [T, 4, 128]
+    const uint8_t* __restrict__ idx_k_fp8,        // [max_blocks, 128]
+    float* __restrict__ group_scores,             // [strip_groups, score_stride]
+    int start_pos,
+    int T,
+    int g0,
+    int strip_groups,
+    int score_stride
+) {
+    const int g_local = blockIdx.y;
+    if (g_local >= strip_groups) return;
+    const int g = g0 + g_local;
+    const int q_tok0 = g * 8;
+    const int past_blocks = (start_pos + q_tok0) >> 2;
+    const int b_start = blockIdx.x * 128;
+    if (b_start >= past_blocks) return;
+
+    const int tid_all = threadIdx.x; // 0..127
+    const int warp = tid_all >> 5;   // 0..3
+    const int lane = tid_all & 31;
+    const int groupID = lane >> 2;   // 0..7
+    const int tid = lane & 3;        // 0..3
+    const int w_m = warp >> 1;       // 0..1 (16 query rows each)
+    const int w_n = warp & 1;        // 0..1 (16 K-block cols each)
+
+    __shared__ uint32_t sh_q[32][64]; // 8 KiB: 32 query rows x 128 bf16
+    __shared__ uint32_t sh_k[32][64]; // 8 KiB: 32 K blocks x 128 bf16
+    __shared__ float sh_red[2][32];   // 256 B
+
+    // Load 32 query rows (8 tokens x 4 heads) into sh_q[32][64]
+    {
+        const int r = tid_all >> 2; // 0..31
+        const int c4 = tid_all & 3; // 0..3 (16 u32 = 32 bf16 per thread)
+        const int tok = q_tok0 + (r >> 2);
+        const int h = r & 3;
+        if (tok < T) {
+            const uint4* src = reinterpret_cast<const uint4*>(
+                idx_q_bf16 + ((size_t)tok * 4 + h) * 128 + c4 * 32
+            );
+            uint4* dst = reinterpret_cast<uint4*>(&sh_q[r][c4 * 16]);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) dst[i] = src[i];
+        } else {
+            uint4* dst = reinterpret_cast<uint4*>(&sh_q[r][c4 * 16]);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) dst[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    __syncthreads();
+
+    float* out_row = group_scores + (size_t)g_local * score_stride;
+
+    for (int bt = 0; bt < 128; bt += 32) {
+        const int b_base = b_start + bt;
+        if (b_base >= past_blocks) break;
+
+        // Dequant 32 K blocks [b_base..b_base+32) x 128 E4M3 -> BF16x2 in sh_k[32][64]
+        {
+            const int kb = tid_all >> 2; // 0..31
+            const int c4 = tid_all & 3;  // 0..3 (32 e4m3 = 16 u32)
+            const int b = b_base + kb;
+            if (b < past_blocks) {
+                const uint8_t* kp = idx_k_fp8 + (size_t)b * 128 + c4 * 32;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    float f0 = e4m3_to_f32_dev(kp[2 * i + 0]);
+                    float f1 = e4m3_to_f32_dev(kp[2 * i + 1]);
+                    __nv_bfloat162 bf2 = __floats2bfloat162_rn(f0, f1);
+                    sh_k[kb][c4 * 16 + i] = *reinterpret_cast<uint32_t*>(&bf2);
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) sh_k[kb][c4 * 16 + i] = 0u;
+            }
+        }
+        __syncthreads();
+
+        float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+        const int r0 = w_m * 16 + groupID;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int c0 = ks * 8 + tid;
+            const int c1 = c0 + 4;
+            const uint32_t a0 = sh_q[r0][c0];
+            const uint32_t a1 = sh_q[r1][c0];
+            const uint32_t a2 = sh_q[r0][c1];
+            const uint32_t a3 = sh_q[r1][c1];
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int kr = w_n * 16 + nt * 8 + groupID;
+                const uint32_t b0 = sh_k[kr][c0];
+                const uint32_t b1 = sh_k[kr][c1];
+                mma_m16n8k16_bf16(
+                    acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                    a0, a1, a2, a3, b0, b1
+                );
+            }
+        }
+
+        // ReLU and sum across the 16 query rows in this warp (row0 + row1, then across groupID 0..7)
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            float s0 = fmaxf(0.0f, acc[nt][0]) + fmaxf(0.0f, acc[nt][2]);
+            float s1 = fmaxf(0.0f, acc[nt][1]) + fmaxf(0.0f, acc[nt][3]);
+            s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 4);
+            s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 8);
+            s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 16);
+            s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 4);
+            s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 8);
+            s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 16);
+            if (groupID == 0) {
+                const int col0 = w_n * 16 + nt * 8 + tid * 2;
+                sh_red[w_m][col0] = s0;
+                sh_red[w_m][col0 + 1] = s1;
+            }
+        }
+        __syncthreads();
+
+        if (tid_all < 32 && (b_base + tid_all) < past_blocks) {
+            out_row[b_base + tid_all] = sh_red[0][tid_all] + sh_red[1][tid_all];
+        }
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(256) void qsa_indexer_topk512_kernel(
+    const float* __restrict__ group_scores, // [strip_groups, score_stride]
+    int* __restrict__ sel_blocks,          // [total_groups, max_sel]
+    int* __restrict__ sel_counts,          // [total_groups]
+    int start_pos,
+    int T,
+    int g0,
+    int strip_groups,
+    int score_stride,
+    int block_topk,
+    int max_sel
+) {
+    const int g_local = blockIdx.x;
+    if (g_local >= strip_groups) return;
+    const int g = g0 + g_local;
+    const int tid = threadIdx.x;
+    const int q_tok0 = g * 8;
+    const int tok_end = min(T, q_tok0 + 8);
+    const int kv_end = start_pos + tok_end;
+    const int past_blocks = (start_pos + q_tok0) >> 2;
+    const int total_blocks = (kv_end + 3) >> 2;
+    int* out_blk = sel_blocks + (size_t)g * max_sel;
+
+    if (past_blocks <= block_topk) {
+        for (int b = tid; b < total_blocks; b += 256) {
+            out_blk[b] = b;
+        }
+        if (tid == 0) sel_counts[g] = total_blocks;
+        return;
+    }
+
+    const float* scores = group_scores + (size_t)g_local * score_stride;
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t sh_thresh;
+    __shared__ uint32_t sh_out_cnt;
+
+    for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
+    __syncthreads();
+
+    for (int b = tid; b < past_blocks; b += 256) {
+        uint32_t u = __float_as_uint(fmaxf(0.0f, scores[b]));
+        uint32_t bin = u >> 20;
+        if (bin > 2047u) bin = 2047u;
+        atomicAdd(&hist[bin], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t cnt = 0u;
+        uint32_t th = 0u;
+        for (int bin = 2047; bin >= 0; --bin) {
+            cnt += hist[bin];
+            if (cnt >= (uint32_t)block_topk) {
+                th = (uint32_t)bin;
+                break;
+            }
+        }
+        sh_thresh = th;
+        sh_out_cnt = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t th = sh_thresh;
+    for (int b = tid; b < past_blocks; b += 256) {
+        uint32_t u = __float_as_uint(fmaxf(0.0f, scores[b]));
+        uint32_t bin = u >> 20;
+        if (bin > 2047u) bin = 2047u;
+        if (bin > th) {
+            uint32_t pos = atomicAdd(&sh_out_cnt, 1u);
+            if (pos < (uint32_t)block_topk) out_blk[pos] = b;
+        }
+    }
+    __syncthreads();
+
+    if (sh_out_cnt < (uint32_t)block_topk) {
+        for (int b = tid; b < past_blocks; b += 256) {
+            uint32_t u = __float_as_uint(fmaxf(0.0f, scores[b]));
+            uint32_t bin = u >> 20;
+            if (bin > 2047u) bin = 2047u;
+            if (bin == th) {
+                uint32_t pos = atomicAdd(&sh_out_cnt, 1u);
+                if (pos < (uint32_t)block_topk) out_blk[pos] = b;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int local_blocks = total_blocks - past_blocks;
+    for (int i = tid; i < local_blocks; i += 256) {
+        out_blk[block_topk + i] = past_blocks + i;
+    }
+    if (tid == 0) {
+        sel_counts[g] = block_topk + local_blocks;
+    }
+}
+
+extern "C" int phonon_qsa_indexer_prep_and_append_dev(
+    const float* idx_qk_dev,
+    const float* idx_q_norm_w_dev,
+    const float* idx_k_norm_w_dev,
+    void* idx_q_bf16_dev,
+    uint8_t* idx_k_fp8_dev,
+    float* idx_k_raw_tail_dev,
+    int start_pos,
+    int T,
+    int rotary_dim,
+    double rope_theta,
+    float eps,
+    void* stream
+) {
+    if (!idx_qk_dev || !idx_q_norm_w_dev || !idx_k_norm_w_dev || !idx_k_fp8_dev || !idx_k_raw_tail_dev || T <= 0) {
+        return 1;
+    }
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (idx_q_bf16_dev) {
+        dim3 gq(4, T, 1);
+        qsa_indexer_prep_q_kernel<<<gq, 128, 0, s>>>(
+            idx_qk_dev, idx_q_norm_w_dev, static_cast<__nv_bfloat16*>(idx_q_bf16_dev),
+            start_pos, T, rotary_dim, rope_theta, eps
+        );
+    }
+    const int b0 = start_pos >> 2;
+    const int b1 = (start_pos + T) >> 2;
+    const int num_new = b1 - b0;
+    if (num_new > 0) {
+        qsa_indexer_compress_k_kernel<<<num_new, 128, 0, s>>>(
+            idx_qk_dev, idx_k_raw_tail_dev, idx_k_norm_w_dev, idx_k_fp8_dev,
+            start_pos, T, b0, num_new, rotary_dim, rope_theta, eps
+        );
+    }
+    const int new_rem = (start_pos + T) & 3;
+    if (new_rem > 0) {
+        qsa_indexer_save_tail_k_kernel<<<new_rem, 128, 0, s>>>(
+            idx_qk_dev, idx_k_raw_tail_dev, start_pos, T
+        );
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_qsa_gqa_sparse_prefill_dev(
+    const float* q_in,
+    const float* gate_in,
+    const uint8_t* kv_k_codes,
+    const uint8_t* kv_k_scales,
+    const uint8_t* kv_v_codes,
+    const uint8_t* kv_v_scales,
+    const uint16_t* kv_k_bf16,
+    const uint16_t* kv_v_bf16,
+    const void* idx_q_bf16_dev,
+    const uint8_t* idx_k_fp8_dev,
+    float* idx_scores_dev,
+    int* idx_sel_blocks_dev,
+    int* idx_sel_counts_dev,
+    float* out,
+    int start_pos,
+    int T,
+    int nh,
+    int nkv,
+    int head_dim,
+    int block_topk,
+    int max_sel,
+    int score_stride,
+    int strip_cap,
+    int is_bf16,
+    void* stream
+) {
+    if (head_dim != 256 || T < 16 || nh != 16 || nkv != 2) return 1;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int n_groups = (T + 7) >> 3;
+    const int max_past_blocks = (start_pos + T) >> 2;
+
+    for (int g0 = 0; g0 < n_groups; g0 += strip_cap) {
+        const int sg = min(strip_cap, n_groups - g0);
+        const int gx = (max_past_blocks + 127) >> 7;
+        if (gx > 0) {
+            dim3 grid_s(gx, sg, 1);
+            qsa_indexer_score_groups_tc_kernel<<<grid_s, 128, 0, s>>>(
+                static_cast<const __nv_bfloat16*>(idx_q_bf16_dev),
+                idx_k_fp8_dev,
+                idx_scores_dev,
+                start_pos, T, g0, sg, score_stride
+            );
+        }
+        qsa_indexer_topk512_kernel<<<sg, 256, 0, s>>>(
+            idx_scores_dev, idx_sel_blocks_dev, idx_sel_counts_dev,
+            start_pos, T, g0, sg, score_stride, block_topk, max_sel
+        );
+    }
+
+    constexpr size_t FLASH_SMEM_BYTES = 80 * 1024;
+    static bool flash_smem_configured = false;
+    if (!flash_smem_configured) {
+        cudaFuncSetAttribute(
+            qsa_gqa_flash_prefill_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(FLASH_SMEM_BYTES)
+        );
+        flash_smem_configured = true;
+    }
+    dim3 grid(nkv, n_groups, 1);
+    qsa_gqa_flash_prefill_kernel<<<grid, 256, FLASH_SMEM_BYTES, s>>>(
+        q_in, gate_in, kv_k_codes, kv_k_scales, kv_v_codes, kv_v_scales, kv_k_bf16, kv_v_bf16,
+        out, start_pos, T, nh, nkv, is_bf16, idx_sel_blocks_dev, idx_sel_counts_dev, max_sel
+    );
+    return static_cast<int>(cudaGetLastError());
 }

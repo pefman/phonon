@@ -441,6 +441,47 @@ mod cuda {
             is_bf16: i32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_qsa_indexer_prep_and_append_dev(
+            idx_qk_dev: *const f32,
+            idx_q_norm_w_dev: *const f32,
+            idx_k_norm_w_dev: *const f32,
+            idx_q_bf16_dev: *mut c_void,
+            idx_k_fp8_dev: *mut u8,
+            idx_k_raw_tail_dev: *mut f32,
+            start_pos: i32,
+            t: i32,
+            rotary_dim: i32,
+            rope_theta: f64,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_qsa_gqa_sparse_prefill_dev(
+            q_in: *const f32,
+            gate_in: *const f32,
+            kv_k_codes: *const u8,
+            kv_k_scales: *const u8,
+            kv_v_codes: *const u8,
+            kv_v_scales: *const u8,
+            kv_k_bf16: *const u16,
+            kv_v_bf16: *const u16,
+            idx_q_bf16_dev: *const c_void,
+            idx_k_fp8_dev: *const u8,
+            idx_scores_dev: *mut f32,
+            idx_sel_blocks_dev: *mut i32,
+            idx_sel_counts_dev: *mut i32,
+            out: *mut f32,
+            start_pos: i32,
+            t: i32,
+            nh: i32,
+            nkv: i32,
+            head_dim: i32,
+            block_topk: i32,
+            max_sel: i32,
+            score_stride: i32,
+            strip_cap: i32,
+            is_bf16: i32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_qsa_gqa_dev(
             q_in: *const f32,
             gate_in: *const f32,
@@ -2209,6 +2250,98 @@ mod cuda {
                 rotary_dim as i32,
                 rope_theta,
                 eps,
+                if is_bf16 { 1 } else { 0 },
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexer_prep_and_append_dev(
+        idx_qk_dev: &DeviceBuf,
+        idx_q_norm_w_dev: &DeviceBuf,
+        idx_k_norm_w_dev: &DeviceBuf,
+        idx_q_bf16_dev: Option<&mut DeviceBuf>,
+        idx_k_fp8_dev: &mut DeviceBuf,
+        idx_k_raw_tail_dev: &mut DeviceBuf,
+        start_pos: usize,
+        t: usize,
+        rotary_dim: usize,
+        rope_theta: f64,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_qsa_indexer_prep_and_append_dev(
+                idx_qk_dev.as_ptr() as *const f32,
+                idx_q_norm_w_dev.as_ptr() as *const f32,
+                idx_k_norm_w_dev.as_ptr() as *const f32,
+                idx_q_bf16_dev.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
+                idx_k_fp8_dev.as_mut_ptr() as *mut u8,
+                idx_k_raw_tail_dev.as_mut_ptr() as *mut f32,
+                start_pos as i32,
+                t as i32,
+                rotary_dim as i32,
+                rope_theta,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_sparse_prefill_dev(
+        q_in: &DeviceBuf,
+        gate_in: &DeviceBuf,
+        kv_k_codes: Option<&DeviceBuf>,
+        kv_k_scales: Option<&DeviceBuf>,
+        kv_v_codes: Option<&DeviceBuf>,
+        kv_v_scales: Option<&DeviceBuf>,
+        kv_k_bf16: Option<&DeviceBuf>,
+        kv_v_bf16: Option<&DeviceBuf>,
+        idx_q_bf16_dev: &DeviceBuf,
+        idx_k_fp8_dev: &DeviceBuf,
+        idx_scores_dev: &mut DeviceBuf,
+        idx_sel_blocks_dev: &mut DeviceBuf,
+        idx_sel_counts_dev: &mut DeviceBuf,
+        out: &mut DeviceBuf,
+        start_pos: usize,
+        t: usize,
+        nh: usize,
+        nkv: usize,
+        head_dim: usize,
+        block_topk: usize,
+        max_sel: usize,
+        score_stride: usize,
+        strip_cap: usize,
+        is_bf16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_qsa_gqa_sparse_prefill_dev(
+                q_in.as_ptr() as *const f32,
+                gate_in.as_ptr() as *const f32,
+                kv_k_codes.map_or(std::ptr::null(), |b| b.as_ptr() as *const u8),
+                kv_k_scales.map_or(std::ptr::null(), |b| b.as_ptr() as *const u8),
+                kv_v_codes.map_or(std::ptr::null(), |b| b.as_ptr() as *const u8),
+                kv_v_scales.map_or(std::ptr::null(), |b| b.as_ptr() as *const u8),
+                kv_k_bf16.map_or(std::ptr::null(), |b| b.as_ptr() as *const u16),
+                kv_v_bf16.map_or(std::ptr::null(), |b| b.as_ptr() as *const u16),
+                idx_q_bf16_dev.as_ptr(),
+                idx_k_fp8_dev.as_ptr() as *const u8,
+                idx_scores_dev.as_mut_ptr() as *mut f32,
+                idx_sel_blocks_dev.as_mut_ptr() as *mut i32,
+                idx_sel_counts_dev.as_mut_ptr() as *mut i32,
+                out.as_mut_ptr() as *mut f32,
+                start_pos as i32,
+                t as i32,
+                nh as i32,
+                nkv as i32,
+                head_dim as i32,
+                block_topk as i32,
+                max_sel as i32,
+                score_stride as i32,
+                strip_cap as i32,
                 if is_bf16 { 1 } else { 0 },
                 stream.raw(),
             )
@@ -4258,6 +4391,53 @@ mod cuda {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexer_prep_and_append_dev(
+        _a: &DeviceBuf,
+        _b: &DeviceBuf,
+        _c: &DeviceBuf,
+        _d: Option<&mut DeviceBuf>,
+        _e: &mut DeviceBuf,
+        _f: &mut DeviceBuf,
+        _sp: usize,
+        _t: usize,
+        _rd: usize,
+        _rt: f64,
+        _eps: f32,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gqa_sparse_prefill_dev(
+        _q: &DeviceBuf,
+        _g: &DeviceBuf,
+        _kc: Option<&DeviceBuf>,
+        _ks: Option<&DeviceBuf>,
+        _vc: Option<&DeviceBuf>,
+        _vs: Option<&DeviceBuf>,
+        _kb: Option<&DeviceBuf>,
+        _vb: Option<&DeviceBuf>,
+        _iq: &DeviceBuf,
+        _ik: &DeviceBuf,
+        _is: &mut DeviceBuf,
+        _sb: &mut DeviceBuf,
+        _sc: &mut DeviceBuf,
+        _o: &mut DeviceBuf,
+        _sp: usize,
+        _t: usize,
+        _nh: usize,
+        _nkv: usize,
+        _hd: usize,
+        _bt: usize,
+        _ms: usize,
+        _ss: usize,
+        _stc: usize,
+        _ib: bool,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
     pub fn qsa_gqa_dev(
         _q: &DeviceBuf,
         _g: &DeviceBuf,
@@ -5300,13 +5480,13 @@ pub use cuda::{
     nvfp4_quant_grouped_act_pair_indirect_dev, nvfp4_silu_mul_quant_dev,
     nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr, pinned_host_device_ptr,
     ple_dilated_conv_dev, ple_dilated_conv_row_dev, ple_dilated_conv_step_dev, ple_gate_dev,
-    qsa_gqa_dev, qsa_gqa_pos_dev, qsa_gqa_row_dev, qsa_prep_and_kv_append_dev,
-    qsa_prep_and_kv_append_pos_dev, qsa_prep_and_kv_append_row_dev, router_topk_softmax_dev,
-    router_topk_softmax_mapped_dev, shared_add_hc_combine_bf16_dev,
-    shared_add_hc_combine_fp8_row_dev, shared_expert_add_dev, shared_expert_gate_up_silu_sgate_dev,
-    shared_expert_gate_up_silu_sgate_int8_row_dev, silu_mul_dev, silu_mul_host,
-    stream_begin_capture, stream_end_capture_instantiate, stream_sync, stream_sync_poll,
-    stream_wait_event, sync, upload_bytes, upload_f32, w4a4_expert_host,
+    qsa_gqa_dev, qsa_gqa_pos_dev, qsa_gqa_row_dev, qsa_gqa_sparse_prefill_dev,
+    qsa_indexer_prep_and_append_dev, qsa_prep_and_kv_append_dev, qsa_prep_and_kv_append_pos_dev,
+    qsa_prep_and_kv_append_row_dev, router_topk_softmax_dev, router_topk_softmax_mapped_dev,
+    shared_add_hc_combine_bf16_dev, shared_add_hc_combine_fp8_row_dev, shared_expert_add_dev,
+    shared_expert_gate_up_silu_sgate_dev, shared_expert_gate_up_silu_sgate_int8_row_dev,
+    silu_mul_dev, silu_mul_host, stream_begin_capture, stream_end_capture_instantiate, stream_sync,
+    stream_sync_poll, stream_wait_event, sync, upload_bytes, upload_f32, w4a4_expert_host,
 };
 
 #[cfg(test)]

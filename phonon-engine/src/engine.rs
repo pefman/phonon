@@ -634,10 +634,21 @@ impl Engine {
                 LayerKind::Qsa => {
                     if use_gpu_attn {
                         let q = l.qsa.as_ref().unwrap();
-                        let qw = QsaWeightsGpu::upload(
-                            f32_weights.get(&q.q_norm).unwrap(),
-                            f32_weights.get(&q.k_norm).unwrap(),
-                        )?;
+                        let qw = match (
+                            f32_weights.get(&q.indexer_q_layernorm),
+                            f32_weights.get(&q.indexer_k_layernorm),
+                        ) {
+                            (Some(iq), Some(ik)) => QsaWeightsGpu::upload_with_indexer(
+                                f32_weights.get(&q.q_norm).unwrap(),
+                                f32_weights.get(&q.k_norm).unwrap(),
+                                iq,
+                                ik,
+                            )?,
+                            _ => QsaWeightsGpu::upload(
+                                f32_weights.get(&q.q_norm).unwrap(),
+                                f32_weights.get(&q.k_norm).unwrap(),
+                            )?,
+                        };
                         gdn_weights_gpu.push(None);
                         qsa_weights_gpu.push(Some(qw));
                     } else {
@@ -2186,20 +2197,51 @@ impl Engine {
                             h,
                             &chain.stream,
                         )?;
+                        let idx_mat = if qsa_ws.indexer_enabled() {
+                            get_mat(&q.indexer_qk_proj).ok()
+                        } else {
+                            None
+                        };
+                        if let Some(im) = idx_mat {
+                            let idx_buf = qsa_ws.ensure_indexer_qk_buf(&qsa_cfg)?;
+                            im.linear_dev_async(
+                                &chain.block_in_dev,
+                                idx_buf,
+                                t,
+                                (qsa_cfg.indexer_n_heads + 1) * qsa_cfg.indexer_head_dim,
+                                h,
+                                &chain.stream,
+                            )?;
+                        }
                         prof_tick!(t_qsa_proj_ms, pt_q);
                         let pt_qc = std::time::Instant::now();
-                        qsa_ws.forward_chunk_dev(
-                            &qsa_cfg,
-                            slot.kv_caches_gpu[li].as_mut().unwrap(),
-                            self.qsa_weights_gpu[li].as_ref().unwrap(),
-                            &chain.attn_qkv_dev,
-                            &chain.attn_a_dev,
-                            &chain.attn_b_dev,
-                            &mut chain.attn_core_dev,
-                            pos_c,
-                            t,
-                            &chain.stream,
-                        )?;
+                        if idx_mat.is_some() {
+                            qsa_ws.forward_chunk_indexed_dev(
+                                &qsa_cfg,
+                                slot.kv_caches_gpu[li].as_mut().unwrap(),
+                                self.qsa_weights_gpu[li].as_ref().unwrap(),
+                                &chain.attn_qkv_dev,
+                                &chain.attn_a_dev,
+                                &chain.attn_b_dev,
+                                &mut chain.attn_core_dev,
+                                pos_c,
+                                t,
+                                &chain.stream,
+                            )?;
+                        } else {
+                            qsa_ws.forward_chunk_dev(
+                                &qsa_cfg,
+                                slot.kv_caches_gpu[li].as_mut().unwrap(),
+                                self.qsa_weights_gpu[li].as_ref().unwrap(),
+                                &chain.attn_qkv_dev,
+                                &chain.attn_a_dev,
+                                &chain.attn_b_dev,
+                                &mut chain.attn_core_dev,
+                                pos_c,
+                                t,
+                                &chain.stream,
+                            )?;
+                        }
                         prof_tick!(t_qsa_core_ms, pt_qc);
                         let pt_qo = std::time::Instant::now();
                         get_mat(&q.o_proj)?.linear_dev_async(
@@ -4146,6 +4188,30 @@ impl Engine {
                                 &chain.attn_b_dev,
                                 &mut chain.attn_core_dev,
                                 &chain.pos_dev,
+                                slot.pos_cursor,
+                                t,
+                                &chain.stream,
+                            )?;
+                        } else if qsa_ws.indexer_enabled()
+                            && let Ok(im) = get_mat(&q.indexer_qk_proj)
+                        {
+                            let idx_buf = qsa_ws.ensure_indexer_qk_buf(&qsa_cfg)?;
+                            im.linear_dev_async(
+                                &chain.block_in_dev,
+                                idx_buf,
+                                t,
+                                (qsa_cfg.indexer_n_heads + 1) * qsa_cfg.indexer_head_dim,
+                                h,
+                                &chain.stream,
+                            )?;
+                            qsa_ws.forward_chunk_indexed_dev(
+                                &qsa_cfg,
+                                slot.kv_caches_gpu[li].as_mut().unwrap(),
+                                self.qsa_weights_gpu[li].as_ref().unwrap(),
+                                &chain.attn_qkv_dev,
+                                &chain.attn_a_dev,
+                                &chain.attn_b_dev,
+                                &mut chain.attn_core_dev,
                                 slot.pos_cursor,
                                 t,
                                 &chain.stream,

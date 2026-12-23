@@ -246,6 +246,8 @@ use crate::{EngineError, EngineResult};
 pub struct QsaWeightsGpu {
     pub q_norm_w: DeviceBuf,
     pub k_norm_w: DeviceBuf,
+    pub idx_q_norm_w: Option<DeviceBuf>,
+    pub idx_k_norm_w: Option<DeviceBuf>,
 }
 
 impl QsaWeightsGpu {
@@ -254,6 +256,23 @@ impl QsaWeightsGpu {
         Ok(Self {
             q_norm_w: upload_f32(q_norm_w).map_err(map_err)?,
             k_norm_w: upload_f32(k_norm_w).map_err(map_err)?,
+            idx_q_norm_w: None,
+            idx_k_norm_w: None,
+        })
+    }
+
+    pub fn upload_with_indexer(
+        q_norm_w: &[f32],
+        k_norm_w: &[f32],
+        idx_q_norm_w: &[f32],
+        idx_k_norm_w: &[f32],
+    ) -> EngineResult<Self> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        Ok(Self {
+            q_norm_w: upload_f32(q_norm_w).map_err(map_err)?,
+            k_norm_w: upload_f32(k_norm_w).map_err(map_err)?,
+            idx_q_norm_w: Some(upload_f32(idx_q_norm_w).map_err(map_err)?),
+            idx_k_norm_w: Some(upload_f32(idx_k_norm_w).map_err(map_err)?),
         })
     }
 }
@@ -272,6 +291,14 @@ pub struct QsaGpuWorkspace {
     partial_m_dev: DeviceBuf,
     partial_l_dev: DeviceBuf,
     pinned_out: PinnedBuf,
+    /// Indexer workspace (allocated lazily when sparse indexer is used).
+    pub idx_qk_dev: Option<DeviceBuf>,
+    idx_q_bf16_dev: Option<DeviceBuf>,
+    idx_scores_dev: Option<DeviceBuf>,
+    idx_scores_stride: usize,
+    idx_sel_blocks_dev: Option<DeviceBuf>,
+    idx_sel_counts_dev: Option<DeviceBuf>,
+    idx_enabled: bool,
 }
 
 impl QsaGpuWorkspace {
@@ -296,6 +323,13 @@ impl QsaGpuWorkspace {
             partial_m_dev: alloc_bytes(8 * cfg.num_heads * max_splits * 4).map_err(map_err)?,
             partial_l_dev: alloc_bytes(8 * cfg.num_heads * max_splits * 4).map_err(map_err)?,
             pinned_out: alloc_pinned_bytes(q_elems * 4).map_err(map_err)?,
+            idx_qk_dev: None,
+            idx_q_bf16_dev: None,
+            idx_scores_dev: None,
+            idx_scores_stride: 0,
+            idx_sel_blocks_dev: None,
+            idx_sel_counts_dev: None,
+            idx_enabled: std::env::var("PHONON_NO_QSA_INDEXER").ok().as_deref() != Some("1"),
         })
     }
 
@@ -563,6 +597,192 @@ impl QsaGpuWorkspace {
             stream,
         )
         .map_err(map_err)
+    }
+
+    pub fn indexer_enabled(&self) -> bool {
+        self.idx_enabled
+    }
+
+    pub fn ensure_indexer_qk_buf(&mut self, cfg: &QsaConfig) -> EngineResult<&mut DeviceBuf> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        if self.idx_qk_dev.is_none() {
+            let dim = (cfg.indexer_n_heads + 1) * cfg.indexer_head_dim; // 640
+            self.idx_qk_dev = Some(alloc_bytes(self.max_chunk_tokens * dim * 4).map_err(map_err)?);
+        }
+        Ok(self.idx_qk_dev.as_mut().unwrap())
+    }
+
+    /// QSA forward with native GPU sparse indexer (budget = 2048, Top-512 blocks of 4 tokens).
+    /// Expects idx_qk_dev to already contain index_qk_proj(block_in) [t, 640].
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_chunk_indexed_dev(
+        &mut self,
+        cfg: &QsaConfig,
+        kv: &mut KvCacheGpu,
+        w: &QsaWeightsGpu,
+        q_gate_dev: &DeviceBuf,
+        k_raw_dev: &DeviceBuf,
+        v_raw_dev: &DeviceBuf,
+        out_dev: &mut DeviceBuf,
+        start_pos: usize,
+        t: usize,
+        stream: &CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        assert!(
+            t <= self.max_chunk_tokens,
+            "QSA chunk {t} > max {}",
+            self.max_chunk_tokens
+        );
+        if start_pos + t > kv.max_seq_len {
+            return Err(EngineError::Invalid(format!(
+                "QSA KV cache overflow: pos {} + {} > max_seq_len {}",
+                start_pos, t, kv.max_seq_len
+            )));
+        }
+        let rotary_dim = ((cfg.head_dim as f32) * cfg.partial_rotary_factor).round() as usize;
+        let is_bf16 = kv.mode == KvMode::Bf16;
+
+        let use_sparse = self.idx_enabled
+            && t >= 16
+            && cfg.num_heads == 16
+            && cfg.num_kv_heads == 2
+            && cfg.head_dim == 256
+            && (start_pos + t) > cfg.indexer_budget
+            && w.idx_q_norm_w.is_some()
+            && w.idx_k_norm_w.is_some();
+
+        if let (Some(iq_nw), Some(ik_nw), Some(idx_qk)) = (
+            w.idx_q_norm_w.as_ref(),
+            w.idx_k_norm_w.as_ref(),
+            self.idx_qk_dev.as_ref(),
+        ) {
+            if use_sparse && self.idx_q_bf16_dev.is_none() {
+                self.idx_q_bf16_dev = Some(
+                    alloc_bytes(
+                        self.max_chunk_tokens * cfg.indexer_n_heads * cfg.indexer_head_dim * 2,
+                    )
+                    .map_err(map_err)?,
+                );
+            }
+            phonon_kernels::qsa_indexer_prep_and_append_dev(
+                idx_qk,
+                iq_nw,
+                ik_nw,
+                if use_sparse {
+                    self.idx_q_bf16_dev.as_mut()
+                } else {
+                    None
+                },
+                &mut kv.idx_k_fp8,
+                &mut kv.idx_k_raw_tail,
+                start_pos,
+                t,
+                rotary_dim,
+                cfg.rope_theta,
+                cfg.rms_norm_eps,
+                stream,
+            )
+            .map_err(map_err)?;
+        }
+
+        qsa_prep_and_kv_append_dev(
+            q_gate_dev,
+            k_raw_dev,
+            v_raw_dev,
+            &w.q_norm_w,
+            &w.k_norm_w,
+            &mut self.q_rot_dev,
+            &mut self.gate_dev,
+            kv.k_codes.as_mut(),
+            kv.k_scales.as_mut(),
+            kv.v_codes.as_mut(),
+            kv.v_scales.as_mut(),
+            kv.k_bf16.as_mut(),
+            kv.v_bf16.as_mut(),
+            start_pos,
+            t,
+            cfg.num_heads,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            rotary_dim,
+            cfg.rope_theta,
+            cfg.rms_norm_eps,
+            is_bf16,
+            stream,
+        )
+        .map_err(map_err)?;
+
+        kv.seq_len = start_pos + t;
+
+        if use_sparse {
+            const STRIP_CAP: usize = 64;
+            const MAX_SEL: usize = 520;
+            let max_groups = self.max_chunk_tokens.div_ceil(8);
+            let need_stride = kv.max_seq_len.div_ceil(4).max(1);
+            if self.idx_scores_dev.is_none() || self.idx_scores_stride < need_stride {
+                self.idx_scores_dev =
+                    Some(alloc_bytes(STRIP_CAP * need_stride * 4).map_err(map_err)?);
+                self.idx_scores_stride = need_stride;
+            }
+            if self.idx_sel_blocks_dev.is_none() {
+                self.idx_sel_blocks_dev =
+                    Some(alloc_bytes(max_groups * MAX_SEL * 4).map_err(map_err)?);
+                self.idx_sel_counts_dev = Some(alloc_bytes(max_groups * 4).map_err(map_err)?);
+            }
+            phonon_kernels::qsa_gqa_sparse_prefill_dev(
+                &self.q_rot_dev,
+                &self.gate_dev,
+                kv.k_codes.as_ref(),
+                kv.k_scales.as_ref(),
+                kv.v_codes.as_ref(),
+                kv.v_scales.as_ref(),
+                kv.k_bf16.as_ref(),
+                kv.v_bf16.as_ref(),
+                self.idx_q_bf16_dev.as_ref().unwrap(),
+                &kv.idx_k_fp8,
+                self.idx_scores_dev.as_mut().unwrap(),
+                self.idx_sel_blocks_dev.as_mut().unwrap(),
+                self.idx_sel_counts_dev.as_mut().unwrap(),
+                out_dev,
+                start_pos,
+                t,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                cfg.block_topk(),
+                MAX_SEL,
+                self.idx_scores_stride,
+                STRIP_CAP,
+                is_bf16,
+                stream,
+            )
+            .map_err(map_err)
+        } else {
+            qsa_gqa_dev(
+                &self.q_rot_dev,
+                &self.gate_dev,
+                kv.k_codes.as_ref(),
+                kv.k_scales.as_ref(),
+                kv.v_codes.as_ref(),
+                kv.v_scales.as_ref(),
+                kv.k_bf16.as_ref(),
+                kv.v_bf16.as_ref(),
+                &mut self.partial_acc_dev,
+                &mut self.partial_m_dev,
+                &mut self.partial_l_dev,
+                out_dev,
+                start_pos,
+                t,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                self.max_splits,
+                is_bf16,
+                stream,
+            )
+            .map_err(map_err)
+        }
     }
 
     /// Graph-safe QSA forward for T in 1..=4 reading start_pos from a 4-byte device scalar.
