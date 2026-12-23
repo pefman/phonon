@@ -395,10 +395,11 @@ __global__ void linear_int8_row_warp_kernel(
     const uint4* b16 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(col) * k);
     const int k16 = k >> 4;
 
+    uint4 bv_first = (lane < k16) ? b16[lane] : make_uint4(0, 0, 0, 0);
     pdl_wait();
     float acc = 0.0f;
     for (int i = lane; i < k16; i += 32) {
-        uint4 bv = b16[i];
+        uint4 bv = (i == lane) ? bv_first : b16[i];
         float4 av0 = a4[4 * i + 0];
         float4 av1 = a4[4 * i + 1];
         float4 av2 = a4[4 * i + 2];
@@ -453,13 +454,14 @@ __global__ void linear_int8_row_warp_multi_kernel(
     const uint4* b16 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(col) * k);
     const int k16 = k >> 4;
 
+    uint4 bv_first = (lane < k16) ? b16[lane] : make_uint4(0, 0, 0, 0);
     pdl_wait();
     float acc[M_ROWS];
     #pragma unroll
     for (int r = 0; r < M_ROWS; ++r) acc[r] = 0.0f;
 
     for (int i = lane; i < k16; i += 32) {
-        uint4 bv = b16[i];
+        uint4 bv = (i == lane) ? bv_first : b16[i];
         float4 w0 = unpack_i8x4_f32(bv.x);
         float4 w1 = unpack_i8x4_f32(bv.y);
         float4 w2 = unpack_i8x4_f32(bv.z);
@@ -541,13 +543,14 @@ __global__ void __launch_bounds__(256) linear_int8_row_fused4_warp_kernel(
     const uint4* b16 = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(col) * k);
     const int k16 = k >> 4;
 
+    uint4 bv_first = (lane < k16) ? b16[lane] : make_uint4(0, 0, 0, 0);
     pdl_wait();
     float acc[M_ROWS];
     #pragma unroll
     for (int r = 0; r < M_ROWS; ++r) acc[r] = 0.0f;
 
     for (int i = lane; i < k16; i += 32) {
-        uint4 bv = b16[i];
+        uint4 bv = (i == lane) ? bv_first : b16[i];
         float4 w0 = unpack_i8x4_f32(bv.x);
         float4 w1 = unpack_i8x4_f32(bv.y);
         float4 w2 = unpack_i8x4_f32(bv.z);
@@ -1190,7 +1193,6 @@ __global__ void __launch_bounds__(128) hc_mix_down_fp8_multi_kernel(
         float v = total * scale;
         gate_down[static_cast<size_t>(lane) * lowrank + col] = v / (1.0f + expf(-v));
     }
-    __syncthreads();
     pdl_trigger();
 }
 
@@ -1469,12 +1471,14 @@ __global__ void __launch_bounds__(128) shared_expert_gate_up_silu_sgate_int8_row
     const int lane = threadIdx.x & 31;
     const int k16 = hidden >> 4;
 
-    pdl_wait();
     if (blockIdx.x < (inter + 3) / 4) {
         const int col = blockIdx.x * 4 + warp_id;
         if (col >= inter) return;
         const uint4* g16 = reinterpret_cast<const uint4*>(gate_codes + static_cast<size_t>(col) * hidden);
         const uint4* u16 = reinterpret_cast<const uint4*>(up_codes + static_cast<size_t>(col) * hidden);
+        uint4 gv_first = (lane < k16) ? g16[lane] : make_uint4(0, 0, 0, 0);
+        uint4 uv_first = (lane < k16) ? u16[lane] : make_uint4(0, 0, 0, 0);
+        pdl_wait();
 
         float acc_g[M_ROWS];
         float acc_u[M_ROWS];
@@ -1483,13 +1487,13 @@ __global__ void __launch_bounds__(128) shared_expert_gate_up_silu_sgate_int8_row
 
         #pragma unroll 4
         for (int i = lane; i < k16; i += 32) {
-            uint4 gv = g16[i];
+            uint4 gv = (i == lane) ? gv_first : g16[i];
             float4 g0 = unpack_i8x4_f32(gv.x);
             float4 g1 = unpack_i8x4_f32(gv.y);
             float4 g2 = unpack_i8x4_f32(gv.z);
             float4 g3 = unpack_i8x4_f32(gv.w);
 
-            uint4 uv = u16[i];
+            uint4 uv = (i == lane) ? uv_first : u16[i];
             float4 u0 = unpack_i8x4_f32(uv.x);
             float4 u1 = unpack_i8x4_f32(uv.y);
             float4 u2 = unpack_i8x4_f32(uv.z);
@@ -1540,13 +1544,15 @@ __global__ void __launch_bounds__(128) shared_expert_gate_up_silu_sgate_int8_row
         }
     } else if (warp_id == 0) {
         const uint4* s16 = reinterpret_cast<const uint4*>(sgate_codes);
+        uint4 sv_first = (lane < k16) ? s16[lane] : make_uint4(0, 0, 0, 0);
+        pdl_wait();
         float acc[M_ROWS];
         #pragma unroll
         for (int r = 0; r < M_ROWS; ++r) acc[r] = 0.0f;
 
         #pragma unroll 4
         for (int i = lane; i < k16; i += 32) {
-            uint4 sv = s16[i];
+            uint4 sv = (i == lane) ? sv_first : s16[i];
             float4 s0 = unpack_i8x4_f32(sv.x);
             float4 s1 = unpack_i8x4_f32(sv.y);
             float4 s2 = unpack_i8x4_f32(sv.z);
