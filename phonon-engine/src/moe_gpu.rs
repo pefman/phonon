@@ -1765,7 +1765,8 @@ impl MoeWorkspace {
         let total_pairs = t * self.top_k;
         let k16_in = self.hidden / 16;
 
-        // Fast grouping: flat linear scan for decode/verify (t <= 16), BTreeMap for larger chunks.
+        // Fast grouping: flat linear scan for decode/verify (t <= 16), counting-sort buckets
+        // indexed by expert id (ascending, same order as a sorted map) for larger chunks.
         let mut entries_flat: Vec<(u32, Vec<(usize, usize)>)> =
             Vec::with_capacity(total_pairs.min(64));
         if t <= 16 {
@@ -1780,14 +1781,35 @@ impl MoeWorkspace {
                 }
             }
         } else {
-            let mut by_exp: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
+            let ids = &routed_ids[..total_pairs];
+            let n_exp = ids.iter().copied().max().map_or(0, |m| m as usize + 1);
+            let mut counts = vec![0usize; n_exp];
+            for &eid in ids {
+                counts[eid as usize] += 1;
+            }
+            let mut by_exp: Vec<Vec<(usize, usize)>> = counts
+                .iter()
+                .map(|&c| {
+                    if c > 0 {
+                        Vec::with_capacity(c)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
             for tok in 0..t {
                 for slot in 0..self.top_k {
-                    let eid = routed_ids[tok * self.top_k + slot];
-                    by_exp.entry(eid).or_default().push((tok, slot));
+                    let eid = ids[tok * self.top_k + slot];
+                    by_exp[eid as usize].push((tok, slot));
                 }
             }
-            entries_flat.extend(by_exp);
+            entries_flat.extend(
+                by_exp
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, v)| !v.is_empty())
+                    .map(|(e, v)| (e as u32, v)),
+            );
         }
 
         let mut lru_waited = false;
