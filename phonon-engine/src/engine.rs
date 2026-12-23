@@ -15,7 +15,7 @@ use crate::dense::{
 use crate::dflash2::{
     DFLASH2_COOLDOWN_INIT, DFLASH2_COOLDOWN_MAX, DFLASH2_COOLDOWN_WARM_TAPS, DFLASH2_DEFAULT_BLOCK,
     DFLASH2_MAX_BLOCK, DFLASH2_MIN_BLOCK, DFlash2Runtime, DFlash2Stats, DFlash2WeightsGpu,
-    SoloDFlashState, choose_verify_window, speculative_accept_deterministic,
+    SoloDFlashState, choose_verify_window, sample_draft_candidates, speculative_accept_stochastic,
 };
 use crate::expert_pool::ExpertPool;
 use crate::gdn::{
@@ -5006,7 +5006,26 @@ impl Engine {
             choose_verify_window(&draft_out.conf, q_len, df.draft_ms_ema, &costs)
         };
         let k = verify_t - 1;
-        let drafts = &draft_out.greedy_ids[..k];
+        let (stochastic_ids, stochastic_qs) = if let Some(samp) = sampling {
+            if k > 0 {
+                let (ids, qs) = sample_draft_candidates(
+                    &draft_out.cand_ids[..k * draft_out.top_k],
+                    &draft_out.cand_scores[..k * draft_out.top_k],
+                    draft_out.top_k,
+                    samp.temperature,
+                    rng_state,
+                );
+                (Some(ids), Some(qs))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let drafts: &[u32] = match stochastic_ids.as_deref() {
+            Some(ids) => ids,
+            None => &draft_out.greedy_ids[..k],
+        };
 
         let mut accepted = 0usize;
         let mut emitted: Vec<(u32, f32, Vec<(u32, f32)>)> = Vec::with_capacity(verify_t);
@@ -5080,8 +5099,13 @@ impl Engine {
                     for j in 0..k {
                         let p = logits_to_top_p_probs(&rows[j], samp.temperature, samp.top_p);
                         let (_, _, gt5) = sample_greedy_top5(&rows[j]);
+                        let q_sparse = stochastic_qs
+                            .as_ref()
+                            .and_then(|qs| qs.get(j))
+                            .map(|v| v.as_slice())
+                            .unwrap_or(&[]);
                         let (acc, tok, lp) =
-                            speculative_accept_deterministic(&p, drafts[j], rng_state);
+                            speculative_accept_stochastic(&p, drafts[j], q_sparse, rng_state);
                         emitted.push((tok, lp, gt5));
                         if acc {
                             accepted += 1;

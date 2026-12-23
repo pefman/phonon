@@ -889,6 +889,119 @@ pub fn speculative_accept_deterministic(
     (false, chosen as u32, p_chosen.max(1e-30).ln())
 }
 
+/// Sample draft tokens from the selector top-K candidate distribution at temperature T > 0.
+/// Returns (sampled_token_ids[0..m], sparse_q_per_pos[0..m]) where each sparse_q sums to 1.0.
+pub fn sample_draft_candidates(
+    cand_ids: &[u32],
+    cand_scores: &[f32],
+    top_k: usize,
+    temperature: f32,
+    rng_state: &mut u64,
+) -> (Vec<u32>, Vec<Vec<(u32, f32)>>) {
+    let m = if top_k > 0 { cand_ids.len() / top_k } else { 0 };
+    let inv_t = 1.0f32 / temperature.max(1e-4);
+    let mut ids_out = Vec::with_capacity(m);
+    let mut qs_out = Vec::with_capacity(m);
+    for pos in 0..m {
+        let id_row = &cand_ids[pos * top_k..(pos + 1) * top_k];
+        let sc_row = &cand_scores[pos * top_k..(pos + 1) * top_k];
+        let max_s = sc_row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut dist: Vec<(u32, f32)> = Vec::with_capacity(top_k);
+        let mut sum = 0.0f32;
+        for (&cid, &sc) in id_row.iter().zip(sc_row.iter()) {
+            let w = ((sc - max_s) * inv_t).exp();
+            if w > 0.0 && w.is_finite() {
+                if let Some(entry) = dist.iter_mut().find(|(id, _)| *id == cid) {
+                    entry.1 += w;
+                } else {
+                    dist.push((cid, w));
+                }
+                sum += w;
+            }
+        }
+        if sum > 0.0 {
+            let inv_sum = 1.0 / sum;
+            for (_, pr) in &mut dist {
+                *pr *= inv_sum;
+            }
+        } else if let Some(&first_id) = id_row.first() {
+            dist.push((first_id, 1.0));
+        }
+        let u = next_f32(rng_state);
+        let mut acc = 0.0f32;
+        let mut chosen = dist.first().map(|&(id, _)| id).unwrap_or(0);
+        for &(cid, pr) in &dist {
+            acc += pr;
+            chosen = cid;
+            if acc >= u {
+                break;
+            }
+        }
+        ids_out.push(chosen);
+        qs_out.push(dist);
+    }
+    (ids_out, qs_out)
+}
+
+/// Lossless Leviathan rejection sampling for a stochastic drafter with sparse proposal q:
+/// - Accept draft_tok with probability min(1, p[draft_tok] / q[draft_tok]).
+/// - On reject, sample from residual r(x) = max(0, p(x) - q(x)) / Z.
+/// Preserves the exact target distribution p for every token x in the vocabulary.
+pub fn speculative_accept_stochastic(
+    p: &[f32],
+    draft_tok: u32,
+    q_sparse: &[(u32, f32)],
+    rng_state: &mut u64,
+) -> (bool, u32, f32) {
+    let d = draft_tok as usize;
+    let pd = p.get(d).copied().unwrap_or(0.0);
+    let qd: f32 = q_sparse
+        .iter()
+        .filter(|&&(id, _)| id == draft_tok)
+        .map(|&(_, pr)| pr)
+        .sum();
+    if qd <= 1e-12 {
+        return speculative_accept_deterministic(p, draft_tok, rng_state);
+    }
+    if pd >= qd || next_f32(rng_state) * qd < pd {
+        return (true, draft_tok, pd.max(1e-30).ln());
+    }
+    // Residual mass Z = sum_x max(0, p(x) - q(x)) = 1 - sum_{x in supp(q)} min(p(x), q(x)).
+    let mut overlap = 0.0f32;
+    for &(id, qi) in q_sparse {
+        let pi = p.get(id as usize).copied().unwrap_or(0.0);
+        overlap += pi.min(qi);
+    }
+    let z = (1.0 - overlap).max(0.0);
+    if z <= 1e-9 {
+        return (true, draft_tok, pd.max(1e-30).ln());
+    }
+    let target_u = next_f32(rng_state) * z;
+    let mut acc = 0.0f32;
+    let mut chosen = d;
+    for (i, &pi) in p.iter().enumerate() {
+        if pi <= 0.0 {
+            continue;
+        }
+        let qi = q_sparse
+            .iter()
+            .find(|&&(id, _)| id as usize == i)
+            .map(|&(_, pr)| pr)
+            .unwrap_or(0.0);
+        let r = pi - qi;
+        if r <= 0.0 {
+            continue;
+        }
+        acc += r;
+        chosen = i;
+        if acc >= target_u {
+            break;
+        }
+    }
+    let p_chosen = p.get(chosen).copied().unwrap_or(1e-30);
+    (false, chosen as u32, p_chosen.max(1e-30).ln())
+}
+
 fn next_f32(state: &mut u64) -> f32 {
     let mut x = *state;
     if x == 0 {
@@ -919,5 +1032,43 @@ mod host_dflash_window_tests {
             choose_verify_window(&[0.99, 0.98, 0.98, 0.97, 0.96, 0.96, 0.95], 8, 4.0, &v),
             8
         );
+    }
+
+    #[test]
+    fn host_speculative_accept_stochastic_preserves_target_dist() {
+        let p = [0.40f32, 0.25, 0.15, 0.10, 0.06, 0.04];
+        // Sparse proposal supported on top-4 tokens
+        let q_sparse = [(0u32, 0.45f32), (1, 0.30), (2, 0.15), (3, 0.10)];
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let n = 200_000usize;
+        let mut counts = [0usize; 6];
+        let mut acc_count = 0usize;
+        for _ in 0..n {
+            let u = next_f32(&mut rng);
+            let mut acc = 0.0f32;
+            let mut d = 0u32;
+            for &(id, pr) in &q_sparse {
+                acc += pr;
+                d = id;
+                if acc >= u {
+                    break;
+                }
+            }
+            let (accepted, tok, _) = speculative_accept_stochastic(&p, d, &q_sparse, &mut rng);
+            if accepted {
+                acc_count += 1;
+            }
+            counts[tok as usize] += 1;
+        }
+        for (i, &pi) in p.iter().enumerate() {
+            let emp = (counts[i] as f32) / (n as f32);
+            assert!(
+                (emp - pi).abs() < 0.005,
+                "token {i}: empirical {emp:.4} vs target {pi:.4}"
+            );
+        }
+        // Expected acceptance rate = sum min(p, q) = 0.40 + 0.25 + 0.15 + 0.10 = 0.90 (vs 0.40 deterministic)
+        let acc_rate = (acc_count as f32) / (n as f32);
+        assert!(acc_rate > 0.88 && acc_rate < 0.92, "acc_rate={acc_rate:.4}");
     }
 }
