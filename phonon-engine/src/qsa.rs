@@ -235,8 +235,8 @@ pub fn qsa_core_forward(
 
 use phonon_kernels::{
     CudaStream, DeviceBuf, PinnedBuf, alloc_bytes, alloc_pinned_bytes, copy_d2h_async,
-    copy_h2d_async, create_stream, qsa_gqa_dev, qsa_gqa_pos_dev, qsa_prep_and_kv_append_dev, qsa_prep_and_kv_append_pos_dev, stream_sync,
-    upload_f32,
+    copy_h2d_async, create_stream, qsa_gqa_dev, qsa_gqa_pos_dev, qsa_prep_and_kv_append_dev,
+    qsa_prep_and_kv_append_pos_dev, stream_sync, upload_f32,
 };
 
 use crate::kv::KvCacheGpu;
@@ -582,7 +582,10 @@ impl QsaGpuWorkspace {
         stream: &CudaStream,
     ) -> EngineResult<()> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        assert!(t >= 1 && t <= 8, "forward_chunk_pos_dev supports T in 1..=8, got {t}");
+        assert!(
+            (1..=8).contains(&t),
+            "forward_chunk_pos_dev supports T in 1..=8, got {t}"
+        );
         if start_pos_host + t > kv.max_seq_len {
             return Err(EngineError::Invalid(format!(
                 "QSA KV cache overflow: pos {} + {} > max_seq_len {}",

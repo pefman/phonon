@@ -880,7 +880,7 @@ pub fn sample_draft_candidates(
     temperature: f32,
     rng_state: &mut u64,
 ) -> (Vec<u32>, Vec<Vec<(u32, f32)>>) {
-    let m = if top_k > 0 { cand_ids.len() / top_k } else { 0 };
+    let m = cand_ids.len().checked_div(top_k).unwrap_or(0);
     let inv_t = 1.0f32 / temperature.max(1e-4);
     let mut ids_out = Vec::with_capacity(m);
     let mut qs_out = Vec::with_capacity(m);
@@ -928,6 +928,7 @@ pub fn sample_draft_candidates(
 /// Lossless Leviathan rejection sampling for a stochastic drafter with sparse proposal q:
 /// - Accept draft_tok with probability min(1, p[draft_tok] / q[draft_tok]).
 /// - On reject, sample from residual r(x) = max(0, p(x) - q(x)) / Z.
+///
 /// Preserves the exact target distribution p for every token x in the vocabulary.
 pub fn speculative_accept_stochastic(
     p: &[f32],

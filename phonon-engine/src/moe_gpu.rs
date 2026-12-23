@@ -1478,10 +1478,6 @@ impl MoeWorkspace {
         Ok(())
     }
 
-    /// Device-to-device MoE layer forward on caller's compute_stream (zero activation H2D/D2H/sync).
-    /// Orders VRAM buckets contiguously first (launched in 1 single grouped GEMM batch),
-    /// then streams RAM/SSD experts via double-buffered copy_stream with exact-range silu_mul_quant.
-    #[allow(clippy::too_many_arguments)]
     /// Zero-host-sync device-planned NVFP4 MoE forward for T <= 8 (decode & DFlash verify).
     /// Entirely graph-capture-safe: fixed launch grids read active group/pair counts from device memory.
     #[allow(clippy::too_many_arguments)]
@@ -1499,9 +1495,9 @@ impl MoeWorkspace {
     ) -> EngineResult<()> {
         debug_assert!(t <= 8 && t * self.top_k <= 64);
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        let (ptrs_dev, meta_dev, _hit_counts_dev) = pool
-            .device_plan_tables()
-            .ok_or_else(|| EngineError::Invalid("ExpertPool device plan tables unavailable".into()))?;
+        let (ptrs_dev, meta_dev, _hit_counts_dev) = pool.device_plan_tables().ok_or_else(|| {
+            EngineError::Invalid("ExpertPool device plan tables unavailable".into())
+        })?;
 
         let num_experts = pool.experts_per_layer();
         let max_pairs = t * self.top_k;
@@ -1665,9 +1661,7 @@ impl MoeWorkspace {
                     ExpertLoc::Vram { ptr, .. } => {
                         if split_overlap && !transfers.iter().any(|tr| tr.expert == eid as usize) {
                             ready_vram_entries.push((eid, ptr, pairs));
-                        } else if split_overlap {
-                            promoted_lru_entries.push((eid, ptr, pairs));
-                        } else if lru_waited {
+                        } else if split_overlap || lru_waited {
                             promoted_lru_entries.push((eid, ptr, pairs));
                         } else {
                             ready_vram_entries.push((eid, ptr, pairs));
@@ -1692,9 +1686,11 @@ impl MoeWorkspace {
             }
         }
 
-        let mut ready_vram_buckets: Vec<ExpertBucket> = Vec::with_capacity(ready_vram_entries.len());
+        let mut ready_vram_buckets: Vec<ExpertBucket> =
+            Vec::with_capacity(ready_vram_entries.len());
         let mut ready_vram_ptrs: Vec<*const u8> = Vec::with_capacity(ready_vram_entries.len());
-        let mut promoted_lru_buckets: Vec<ExpertBucket> = Vec::with_capacity(promoted_lru_entries.len());
+        let mut promoted_lru_buckets: Vec<ExpertBucket> =
+            Vec::with_capacity(promoted_lru_entries.len());
         let mut promoted_lru_ptrs: Vec<*const u8> = Vec::with_capacity(promoted_lru_entries.len());
         let mut stream_buckets: Vec<(ExpertBucket, ExpertLoc)> =
             Vec::with_capacity(stream_entries.len());

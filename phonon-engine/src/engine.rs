@@ -3100,8 +3100,11 @@ impl Engine {
 
         slot.pos_cursor += t;
 
-        if fast_greedy && graph_t1 && chain.decode_final_fast.is_some() {
-            phonon_kernels::graph_launch(chain.decode_final_fast.as_ref().unwrap(), &chain.stream)
+        if fast_greedy
+            && graph_t1
+            && let Some(ref final_fast_graph) = chain.decode_final_fast
+        {
+            phonon_kernels::graph_launch(final_fast_graph, &chain.stream)
                 .map_err(map_err)?;
             phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
                 .map_err(map_err)?;

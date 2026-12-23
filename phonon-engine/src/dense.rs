@@ -1028,7 +1028,8 @@ pub struct ChainWorkspace {
     pub decode_post_moe: Vec<Option<phonon_kernels::CudaGraphExec>>,
     pub decode_final_fast: Option<phonon_kernels::CudaGraphExec>,
     pub verify_shared: std::collections::HashMap<usize, Vec<Option<phonon_kernels::CudaGraphExec>>>,
-    pub verify_post_moe: std::collections::HashMap<usize, Vec<Option<phonon_kernels::CudaGraphExec>>>,
+    pub verify_post_moe:
+        std::collections::HashMap<usize, Vec<Option<phonon_kernels::CudaGraphExec>>>,
     pub verify_final_fast: std::collections::HashMap<usize, phonon_kernels::CudaGraphExec>,
 }
 
@@ -1207,27 +1208,39 @@ pub fn linear_fused4_dev_async(
     k: usize,
     stream: &phonon_kernels::CudaStream,
 ) -> EngineResult<()> {
-    if m <= 16 && (k & 15) == 0 {
-        if let (
-            DenseMat::VramInt8Row { buf: b0, scales_off: s0 },
-            DenseMat::VramInt8Row { buf: b1, scales_off: s1 },
-            DenseMat::VramInt8Row { buf: b2, scales_off: s2 },
-            DenseMat::VramInt8Row { buf: b3, scales_off: s3 },
+    if m <= 16
+        && (k & 15) == 0
+        && let (
+            DenseMat::VramInt8Row {
+                buf: b0,
+                scales_off: s0,
+            },
+            DenseMat::VramInt8Row {
+                buf: b1,
+                scales_off: s1,
+            },
+            DenseMat::VramInt8Row {
+                buf: b2,
+                scales_off: s2,
+            },
+            DenseMat::VramInt8Row {
+                buf: b3,
+                scales_off: s3,
+            },
         ) = (p0.0, p1.0, p2.0, p3.0)
-        {
+    {
             let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-            return phonon_kernels::linear_int8_row_fused4_dev_async(
-                a_dev,
-                (b0, *s0, p0.1, p0.2),
-                (b1, *s1, p1.1, p1.2),
-                (b2, *s2, p2.1, p2.2),
-                Some((b3, *s3, p3.1, p3.2)),
-                m,
-                k,
-                stream,
-            )
-            .map_err(map_err);
-        }
+        return phonon_kernels::linear_int8_row_fused4_dev_async(
+            a_dev,
+            (b0, *s0, p0.1, p0.2),
+            (b1, *s1, p1.1, p1.2),
+            (b2, *s2, p2.1, p2.2),
+            Some((b3, *s3, p3.1, p3.2)),
+            m,
+            k,
+            stream,
+        )
+        .map_err(map_err);
     }
     p0.0.linear_dev_async(a_dev, p0.1, m, p0.2, k, stream)?;
     p1.0.linear_dev_async(a_dev, p1.1, m, p1.2, k, stream)?;
@@ -1248,26 +1261,35 @@ pub fn linear_fused3_dev_async(
     k: usize,
     stream: &phonon_kernels::CudaStream,
 ) -> EngineResult<()> {
-    if m <= 16 && (k & 15) == 0 {
-        if let (
-            DenseMat::VramInt8Row { buf: b0, scales_off: s0 },
-            DenseMat::VramInt8Row { buf: b1, scales_off: s1 },
-            DenseMat::VramInt8Row { buf: b2, scales_off: s2 },
+    if m <= 16
+        && (k & 15) == 0
+        && let (
+            DenseMat::VramInt8Row {
+                buf: b0,
+                scales_off: s0,
+            },
+            DenseMat::VramInt8Row {
+                buf: b1,
+                scales_off: s1,
+            },
+            DenseMat::VramInt8Row {
+                buf: b2,
+                scales_off: s2,
+            },
         ) = (p0.0, p1.0, p2.0)
-        {
+    {
             let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-            return phonon_kernels::linear_int8_row_fused4_dev_async(
-                a_dev,
-                (b0, *s0, p0.1, p0.2),
-                (b1, *s1, p1.1, p1.2),
-                (b2, *s2, p2.1, p2.2),
-                None,
-                m,
-                k,
-                stream,
-            )
-            .map_err(map_err);
-        }
+        return phonon_kernels::linear_int8_row_fused4_dev_async(
+            a_dev,
+            (b0, *s0, p0.1, p0.2),
+            (b1, *s1, p1.1, p1.2),
+            (b2, *s2, p2.1, p2.2),
+            None,
+            m,
+            k,
+            stream,
+        )
+        .map_err(map_err);
     }
     p0.0.linear_dev_async(a_dev, p0.1, m, p0.2, k, stream)?;
     p1.0.linear_dev_async(a_dev, p1.1, m, p1.2, k, stream)?;

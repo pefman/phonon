@@ -1543,7 +1543,6 @@ pub fn dflash2_forward_block_bounded_dev<L: DFlash2Linear>(
     Ok(())
 }
 
-
 #[allow(clippy::too_many_arguments)]
 pub fn dflash2_rope_kv_ring_write_devparams(
     q: &mut DeviceBuf,
@@ -1585,8 +1584,21 @@ pub fn dflash2_rope_kv_ring_write_devparams(
     #[cfg(not(phonon_has_cuda))]
     {
         let _ = (
-            q, k_ctx, v_ctx, k_noise, k_ring, v_ring, ctx_len, q_len, num_q_heads, num_kv_heads,
-            head_dim, params_dev, ring_cap, rope_theta, stream,
+            q,
+            k_ctx,
+            v_ctx,
+            k_noise,
+            k_ring,
+            v_ring,
+            ctx_len,
+            q_len,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            params_dev,
+            ring_cap,
+            rope_theta,
+            stream,
         );
         Err(CudaError(-1))
     }
@@ -1631,8 +1643,20 @@ pub fn dflash2_sliding_gqa_attn_bounded_devparams(
     #[cfg(not(phonon_has_cuda))]
     {
         let _ = (
-            q, k_ring, v_ring, k_noise, v_noise, out, q_len, num_q_heads, num_kv_heads, head_dim,
-            params_dev, ring_cap, sliding_window, stream,
+            q,
+            k_ring,
+            v_ring,
+            k_noise,
+            v_noise,
+            out,
+            q_len,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            params_dev,
+            ring_cap,
+            sliding_window,
+            stream,
         );
         Err(CudaError(-1))
     }
@@ -1676,8 +1700,18 @@ pub fn dflash2_selector_greedy_devparams(
     #[cfg(not(phonon_has_cuda))]
     {
         let _ = (
-            h_proj, cand_ids, unary_logits, pred_codebook_host, succ_codebook_host, selected_ids,
-            out_scores, m_slots, top_k, rank, params_dev, stream,
+            h_proj,
+            cand_ids,
+            unary_logits,
+            pred_codebook_host,
+            succ_codebook_host,
+            selected_ids,
+            out_scores,
+            m_slots,
+            top_k,
+            rank,
+            params_dev,
+            stream,
         );
         Err(CudaError(-1))
     }
