@@ -222,10 +222,16 @@ struct LruState {
     ram_backing: Vec<Vec<Option<(usize, usize)>>>,
     /// Per-layer list of LRU-eligible VRAM slots (only slots whose resident expert has ram_backing).
     slots: Vec<Vec<LruSlot>>,
+    /// O(1) reverse map: slot_of_expert[layer][expert] = index in slots[layer], or u16::MAX if not in LRU.
+    slot_of_expert: Vec<Vec<u16>>,
     /// Decaying per-(layer, expert) route frequency for scan-resistant LFU-LRU eviction/admission.
     freq: Vec<Vec<u16>>,
     /// Per-layer step counter to periodically halve frequency counters.
     layer_steps: Vec<u32>,
+    layer_misses: Vec<u64>,
+    min_slots_per_layer: usize,
+    rebalance_clock: u64,
+    rebalance_steals: u64,
     clock: u64,
     hits: u64,
     misses: u64,
@@ -290,8 +296,13 @@ impl ExpertPool {
                 locs,
                 ram_backing: vec![vec![None; experts_per_layer]; num_layers],
                 slots: vec![Vec::new(); num_layers],
+                slot_of_expert: vec![vec![u16::MAX; experts_per_layer]; num_layers],
                 freq: vec![vec![0; experts_per_layer]; num_layers],
                 layer_steps: vec![0; num_layers],
+                layer_misses: vec![0; num_layers],
+                min_slots_per_layer: 0,
+                rebalance_clock: 0,
+                rebalance_steals: 0,
                 clock: 0,
                 hits: 0,
                 misses: 0,
@@ -356,21 +367,37 @@ impl ExpertPool {
                     demoted_from_vram.extend_from_slice(chunk);
                     continue;
                 }
-                let slab_bytes = chunk.len() * stride;
+                let mut take_n = chunk.len();
                 if let Ok((free_now, _)) = mem_get_info()
-                    && free_now.saturating_sub(slab_bytes) < plan.vram_reserve_bytes
+                    && free_now.saturating_sub(take_n * stride) < plan.vram_reserve_bytes
                 {
-                    warnings.push(format!(
-                        "VRAM reserve hit during slab load (free {} MiB, slab {} MiB, reserve {} MiB); demoting {} experts to RAM/SSD",
-                        free_now / MIB,
-                        slab_bytes / MIB,
-                        plan.vram_reserve_bytes / MIB,
-                        plan.vram_order.len().saturating_sub(stats.n_vram),
-                    ));
+                    let headroom = free_now.saturating_sub(plan.vram_reserve_bytes);
+                    take_n = (headroom / stride).min(chunk.len());
                     vram_oom = true;
-                    demoted_from_vram.extend_from_slice(chunk);
-                    continue;
+                    if take_n == 0 {
+                        warnings.push(format!(
+                            "VRAM reserve hit during slab load (free {} MiB, slab {} MiB, reserve {} MiB); demoting {} experts to RAM/SSD",
+                            free_now / MIB,
+                            (chunk.len() * stride) / MIB,
+                            plan.vram_reserve_bytes / MIB,
+                            plan.vram_order.len().saturating_sub(stats.n_vram),
+                        ));
+                        demoted_from_vram.extend_from_slice(chunk);
+                        continue;
+                    }
+                    let rem = plan.vram_order.len().saturating_sub(stats.n_vram + take_n);
+                    warnings.push(format!(
+                        "VRAM reserve hit during slab load (free {} MiB, reserve {} MiB); using partial {} MiB slab ({} experts), demoting {} experts to RAM/SSD",
+                        free_now / MIB,
+                        plan.vram_reserve_bytes / MIB,
+                        (take_n * stride) / MIB,
+                        take_n,
+                        rem,
+                    ));
+                    demoted_from_vram.extend_from_slice(&chunk[take_n..]);
                 }
+                let chunk = &chunk[..take_n];
+                let slab_bytes = chunk.len() * stride;
                 let slab = match alloc_bytes(slab_bytes) {
                     Ok(buf) => buf,
                     Err(e) if e.is_oom() => {
@@ -751,6 +778,8 @@ impl ExpertPool {
 
         // Build per-layer LRU slot tables from VRAM-resident experts that have a PinnedRam backing.
         let mut lru_slots: Vec<Vec<LruSlot>> = vec![Vec::new(); plan.num_layers];
+        let mut slot_of_expert: Vec<Vec<u16>> =
+            vec![vec![u16::MAX; plan.experts_per_layer]; plan.num_layers];
         let mut total_lru_slots = 0usize;
         for l in 0..plan.num_layers {
             for e in 0..plan.experts_per_layer {
@@ -761,6 +790,7 @@ impl ExpertPool {
                 } = locs[l][e]
                     && ram_backing[l][e].is_some()
                 {
+                    slot_of_expert[l][e] = lru_slots[l].len() as u16;
                     lru_slots[l].push(LruSlot {
                         slab,
                         byte_off,
@@ -849,8 +879,13 @@ impl ExpertPool {
                 locs,
                 ram_backing,
                 slots: lru_slots,
+                slot_of_expert,
                 freq: vec![vec![0; plan.experts_per_layer]; plan.num_layers],
                 layer_steps: vec![0; plan.num_layers],
+                layer_misses: vec![0; plan.num_layers],
+                min_slots_per_layer: ((stats.n_vram / plan.num_layers.max(1)) / 2).clamp(16, 48),
+                rebalance_clock: 0,
+                rebalance_steals: 0,
                 clock: 0,
                 hits: 0,
                 misses: 0,
@@ -962,14 +997,32 @@ impl ExpertPool {
         layer: usize,
         active_experts: &[usize],
     ) -> (Vec<LruTransfer>, Vec<ExpertLoc>) {
+        let mut transfers = Vec::new();
+        let mut locs = Vec::with_capacity(active_experts.len());
+        self.promote_decode_experts_into(layer, active_experts, &mut transfers, &mut locs);
+        (transfers, locs)
+    }
+
+    /// Zero-allocation version of promote_decode_experts writing into caller-owned buffers.
+    pub fn promote_decode_experts_into(
+        &self,
+        layer: usize,
+        active_experts: &[usize],
+        transfers: &mut Vec<LruTransfer>,
+        locs_out: &mut Vec<ExpertLoc>,
+    ) {
+        transfers.clear();
+        locs_out.clear();
         let mut st = self.lru.lock().unwrap();
         st.clock = st.clock.wrapping_add(1);
         let now = st.clock;
 
-        let mut transfers = Vec::new();
         let has_slots = !st.slots[layer].is_empty();
-
         if has_slots {
+            let n_exp = self.experts_per_layer;
+            // Stack-allocated active bitmask for up to 512 experts (zero heap alloc).
+            let mut active_mask = [0u64; 8];
+            let use_mask = n_exp <= 512;
             st.layer_steps[layer] = st.layer_steps[layer].wrapping_add(1);
             if st.layer_steps[layer].is_multiple_of(64) {
                 for f in &mut st.freq[layer] {
@@ -977,11 +1030,15 @@ impl ExpertPool {
                 }
             }
             for &e in active_experts {
+                if use_mask {
+                    active_mask[e >> 6] |= 1u64 << (e & 63);
+                }
                 st.freq[layer][e] = st.freq[layer][e].saturating_add(1).min(4);
                 if matches!(st.locs[layer][e], ExpertLoc::Vram { .. }) {
                     st.hits += 1;
-                    if let Some(slot) = st.slots[layer].iter_mut().find(|s| s.expert == e) {
-                        slot.last_used = now;
+                    let sidx = st.slot_of_expert[layer][e] as usize;
+                    if sidx < st.slots[layer].len() {
+                        st.slots[layer][sidx].last_used = now;
                     }
                 }
             }
@@ -990,15 +1047,126 @@ impl ExpertPool {
                     ExpertLoc::PinnedRam { slab, byte_off } => (slab, byte_off),
                     _ => continue,
                 };
-                let victim_idx = st.slots[layer]
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| !active_experts.contains(&s.expert))
-                    .min_by_key(|(_, s)| (st.freq[layer][s.expert], s.last_used))
-                    .map(|(idx, _)| idx);
-                if let Some(vidx) = victim_idx {
+                st.layer_misses[layer] += 1;
+                st.rebalance_clock += 1;
+                if st.rebalance_clock.is_multiple_of(2048) {
+                    for m in &mut st.layer_misses {
+                        *m >>= 1;
+                    }
+                }
+
+                // Cross-layer dynamic VRAM slot rebalancing (hardware-adaptive for all offloaded GPUs):
+                // When this layer has substantially more misses than another layer that still holds
+                // excess cold (freq == 0) VRAM slots above min_slots_per_layer, steal that cold slot
+                // instead of evicting a warmer expert from this layer.
+                let mut stolen_slot: Option<LruSlot> = None;
+                if st.slots[layer].len() < self.experts_per_layer
+                    && st.min_slots_per_layer > 0
+                    && st.rebalance_clock.is_multiple_of(2)
+                {
+                    let my_misses = st.layer_misses[layer];
+                    let mut best_donor: Option<(usize, u64, usize)> = None;
+                    for d in 0..self.num_layers {
+                        if d == layer {
+                            continue;
+                        }
+                        let d_len = st.slots[d].len();
+                        if d_len <= st.min_slots_per_layer {
+                            continue;
+                        }
+                        let d_misses = st.layer_misses[d];
+                        if my_misses >= d_misses + 6 && my_misses * 2 >= d_misses * 3 {
+                            let better = match best_donor {
+                                None => true,
+                                Some((_, bm, bl)) => {
+                                    d_misses < bm || (d_misses == bm && d_len > bl)
+                                }
+                            };
+                            if better {
+                                best_donor = Some((d, d_misses, d_len));
+                            }
+                        }
+                    }
+                    if let Some((donor, _, _)) = best_donor {
+                        let mut d_best_idx: Option<usize> = None;
+                        let mut d_best_ts = u64::MAX;
+                        let d_freq = &st.freq[donor];
+                        for (idx, s) in st.slots[donor].iter().enumerate() {
+                            if d_freq[s.expert] == 0 && s.last_used < d_best_ts {
+                                d_best_ts = s.last_used;
+                                d_best_idx = Some(idx);
+                                if d_best_ts == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(didx) = d_best_idx {
+                            let victim = st.slots[donor].swap_remove(didx);
+                            if didx < st.slots[donor].len() {
+                                let moved_exp = st.slots[donor][didx].expert;
+                                st.slot_of_expert[donor][moved_exp] = didx as u16;
+                            }
+                            st.slot_of_expert[donor][victim.expert] = u16::MAX;
+                            if let Some((v_rslab, v_roff)) = st.ram_backing[donor][victim.expert] {
+                                st.locs[donor][victim.expert] = ExpertLoc::PinnedRam {
+                                    slab: v_rslab,
+                                    byte_off: v_roff,
+                                };
+                            }
+                            st.rebalance_steals += 1;
+                            stolen_slot = Some(victim);
+                        }
+                    }
+                }
+
+                if let Some(mut slot_obj) = stolen_slot {
+                    st.misses += 1;
+                    slot_obj.expert = e;
+                    slot_obj.last_used = now;
+                    let new_idx = st.slots[layer].len();
+                    st.slots[layer].push(slot_obj);
+                    st.slot_of_expert[layer][e] = new_idx as u16;
+                    st.locs[layer][e] = ExpertLoc::Vram {
+                        slab: slot_obj.slab,
+                        byte_off: slot_obj.byte_off,
+                        ptr: slot_obj.ptr as *const u8,
+                    };
+                    transfers.push(LruTransfer {
+                        expert: e,
+                        ram_slab,
+                        ram_off,
+                        vram_slab: slot_obj.slab,
+                        vram_off: slot_obj.byte_off,
+                    });
+                    continue;
+                }
+
+                let mut best_idx: Option<usize> = None;
+                let mut best_key = (u16::MAX, u64::MAX);
+                let freq_row = &st.freq[layer];
+                for (idx, s) in st.slots[layer].iter().enumerate() {
+                    let is_act = if use_mask {
+                        (active_mask[s.expert >> 6] & (1u64 << (s.expert & 63))) != 0
+                    } else {
+                        active_experts.contains(&s.expert)
+                    };
+                    if is_act {
+                        continue;
+                    }
+                    let key = (freq_row[s.expert], s.last_used);
+                    if key < best_key {
+                        best_key = key;
+                        best_idx = Some(idx);
+                        if best_key.0 == 0 && best_key.1 == 0 {
+                            break;
+                        }
+                    }
+                }
+                if let Some(vidx) = best_idx {
                     st.misses += 1;
                     let victim = st.slots[layer][vidx];
+                    st.slot_of_expert[layer][victim.expert] = u16::MAX;
+                    st.slot_of_expert[layer][e] = vidx as u16;
                     if let Some((v_rslab, v_roff)) = st.ram_backing[layer][victim.expert] {
                         st.locs[layer][victim.expert] = ExpertLoc::PinnedRam {
                             slab: v_rslab,
@@ -1023,8 +1191,9 @@ impl ExpertPool {
             }
         }
 
-        let locs = active_experts.iter().map(|&e| st.locs[layer][e]).collect();
-        (transfers, locs)
+        for &e in active_experts {
+            locs_out.push(st.locs[layer][e]);
+        }
     }
 
     /// Enqueue async H2D transfers directly from pinned RAM slabs into VRAM slabs on stream.

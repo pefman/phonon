@@ -21,7 +21,7 @@ use phonon_kernels::{
     nvfp4_silu_mul_quant_range_meta_ptr, stream_sync, stream_wait_event,
 };
 
-use crate::expert_pool::{ExpertLoc, ExpertPool};
+use crate::expert_pool::{ExpertLoc, ExpertPool, LruTransfer};
 use crate::loader::EngineWeights;
 use crate::{EngineError, EngineResult};
 
@@ -349,6 +349,95 @@ pub struct MoeWorkspace {
     plan_gate_up_descs_dev: DeviceBuf,
     /// Cross-layer prefill prefetch state: (target_layer, vram_slot_idx, vec of (expert_id, sub_idx)).
     prefetched: Option<(usize, usize, Vec<(u32, usize)>)>,
+    /// Reusable decode/verify scratch buffers (zero per-layer heap allocs on hot path).
+    decode_transfers: Vec<LruTransfer>,
+    decode_locs: Vec<ExpertLoc>,
+    decode_active_ids: Vec<usize>,
+    // Pre-allocated scratch buffers for zero-allocation decode/verify hot path (t <= 16).
+    scratch_pair_tok_idx: Vec<u32>,
+    scratch_tok_pair_slots: Vec<u32>,
+    scratch_gate_in_scales: Vec<f32>,
+    scratch_up_in_scales: Vec<f32>,
+    scratch_down_in_scales: Vec<f32>,
+    scratch_gu_descs: Vec<Nvfp4GateUpDesc>,
+    scratch_tiles_gu: Vec<Nvfp4TileWork>,
+    scratch_tiles_down: Vec<Nvfp4TileWork>,
+    split_t1_overlap: bool,
+    stats_enabled: bool,
+    stats: MoeResidencyStats,
+}
+
+struct MoeResidencyStats {
+    t1_layers: u64,
+    t1_hits: u64,
+    t1_promotes: u64,
+    tv_layers: u64,
+    tv_hits: u64,
+    tv_promotes: u64,
+    t1_cpu_ns: u64,
+    tv_cpu_ns: u64,
+    per_layer_promotes: [u64; 64],
+}
+impl Default for MoeResidencyStats {
+    fn default() -> Self {
+        Self {
+            t1_layers: 0,
+            t1_hits: 0,
+            t1_promotes: 0,
+            tv_layers: 0,
+            tv_hits: 0,
+            tv_promotes: 0,
+            t1_cpu_ns: 0,
+            tv_cpu_ns: 0,
+            per_layer_promotes: [0; 64],
+        }
+    }
+}
+
+impl Drop for MoeWorkspace {
+    fn drop(&mut self) {
+        if !self.stats_enabled || (self.stats.t1_layers == 0 && self.stats.tv_layers == 0) {
+            return;
+        }
+        let s = &self.stats;
+        let t1_tot = s.t1_hits + s.t1_promotes;
+        let tv_tot = s.tv_hits + s.tv_promotes;
+        let t1_hr = if t1_tot > 0 {
+            100.0 * s.t1_hits as f64 / t1_tot as f64
+        } else {
+            0.0
+        };
+        let tv_hr = if tv_tot > 0 {
+            100.0 * s.tv_hits as f64 / tv_tot as f64
+        } else {
+            0.0
+        };
+        let t1_us = if s.t1_layers > 0 {
+            s.t1_cpu_ns as f64 / (s.t1_layers as f64 * 1000.0)
+        } else {
+            0.0
+        };
+        let tv_us = if s.tv_layers > 0 {
+            s.tv_cpu_ns as f64 / (s.tv_layers as f64 * 1000.0)
+        } else {
+            0.0
+        };
+        eprintln!(
+            "moe_stats: T=1 L={} hit={:.1}% ({}/{}, prom={}, cpu={:.1}us/L) | T>1 L={} hit={:.1}% ({}/{}, prom={}, cpu={:.1}us/L)",
+            s.t1_layers,
+            t1_hr,
+            s.t1_hits,
+            t1_tot,
+            s.t1_promotes,
+            t1_us,
+            s.tv_layers,
+            tv_hr,
+            s.tv_hits,
+            tv_tot,
+            s.tv_promotes,
+            tv_us
+        );
+    }
 }
 
 impl MoeWorkspace {
@@ -478,6 +567,20 @@ impl MoeWorkspace {
             plan_gate_up_descs_dev: alloc_bytes(64 * std::mem::size_of::<Nvfp4GateUpDesc>())
                 .map_err(map_err)?,
             prefetched: None,
+            decode_transfers: Vec::with_capacity(64),
+            decode_locs: Vec::with_capacity(64),
+            decode_active_ids: Vec::with_capacity(64),
+            scratch_pair_tok_idx: Vec::with_capacity(128),
+            scratch_tok_pair_slots: Vec::with_capacity(128),
+            scratch_gate_in_scales: Vec::with_capacity(128),
+            scratch_up_in_scales: Vec::with_capacity(128),
+            scratch_down_in_scales: Vec::with_capacity(128),
+            scratch_gu_descs: Vec::with_capacity(64),
+            scratch_tiles_gu: Vec::with_capacity(2048),
+            scratch_tiles_down: Vec::with_capacity(4096),
+            split_t1_overlap: std::env::var("PHONON_SPLIT_T1").ok().as_deref() == Some("1"),
+            stats_enabled: std::env::var("PHONON_MOE_STATS").ok().as_deref() == Some("1"),
+            stats: MoeResidencyStats::default(),
         })
     }
 
@@ -1238,10 +1341,9 @@ impl MoeWorkspace {
         {
             // Decode fast path (P4): fused gate+up+SiLU+NVFP4-quant (BM_N=16, BN_M=8, 2 warps/CTA,
             // zero-smem K-loop) + direct-register down GEMM (BM_N=32, BN_M=8, 2 warps/CTA).
-            let gu_descs: Vec<Nvfp4GateUpDesc> = gate_descs
-                .iter()
-                .zip(up_descs.iter())
-                .map(|(g, u)| Nvfp4GateUpDesc {
+            self.scratch_gu_descs.clear();
+            for (g, u) in gate_descs.iter().zip(up_descs.iter()) {
+                self.scratch_gu_descs.push(Nvfp4GateUpDesc {
                     gate_codes: g.w_codes,
                     gate_scales: g.w_scales,
                     up_codes: u.w_codes,
@@ -1250,27 +1352,58 @@ impl MoeWorkspace {
                     m_e: g.m_e,
                     alpha_gate: g.alpha,
                     alpha_up: u.alpha,
-                })
-                .collect();
-            let tiles_gu = build_tile_work_stride(buckets, self.inter, 16, 8);
-            let tiles_down = build_tile_work_stride(buckets, self.hidden, 32, 8);
+                });
+            }
+            self.scratch_tiles_gu.clear();
+            for (gi, b) in buckets.iter().enumerate() {
+                let m_tiles = (b.m_e as usize).div_ceil(8);
+                let n_tiles = self.inter.div_ceil(16);
+                for mt in 0..m_tiles {
+                    for nt in 0..n_tiles {
+                        self.scratch_tiles_gu.push(Nvfp4TileWork {
+                            group_idx: gi as u16,
+                            m_tile: mt as u16,
+                            n_tile: nt as u16,
+                            _pad: 0,
+                        });
+                    }
+                }
+            }
+            self.scratch_tiles_down.clear();
+            for (gi, b) in buckets.iter().enumerate() {
+                let m_tiles = (b.m_e as usize).div_ceil(8);
+                let n_tiles = self.hidden.div_ceil(32);
+                for mt in 0..m_tiles {
+                    for nt in 0..n_tiles {
+                        self.scratch_tiles_down.push(Nvfp4TileWork {
+                            group_idx: gi as u16,
+                            m_tile: mt as u16,
+                            n_tile: nt as u16,
+                            _pad: 0,
+                        });
+                    }
+                }
+            }
 
             let groups_gu_ptr = Self::stage_mapped_meta(
                 &mut self.pinned_meta,
                 meta_off,
-                as_bytes_gu_desc(&gu_descs),
+                as_bytes_gu_desc(&self.scratch_gu_descs),
             )?;
             let groups_down_ptr = Self::stage_mapped_meta(
                 &mut self.pinned_meta,
                 meta_off,
                 as_bytes_desc(down_descs),
             )?;
-            let tiles_gu_ptr =
-                Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_tile(&tiles_gu))?;
+            let tiles_gu_ptr = Self::stage_mapped_meta(
+                &mut self.pinned_meta,
+                meta_off,
+                as_bytes_tile(&self.scratch_tiles_gu),
+            )?;
             let tiles_down_ptr = Self::stage_mapped_meta(
                 &mut self.pinned_meta,
                 meta_off,
-                as_bytes_tile(&tiles_down),
+                as_bytes_tile(&self.scratch_tiles_down),
             )?;
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
@@ -1288,7 +1421,7 @@ impl MoeWorkspace {
                     up_s,
                     groups_gu_ptr,
                     tiles_gu_ptr,
-                    tiles_gu.len(),
+                    self.scratch_tiles_gu.len(),
                     down_scale_ptr,
                     &mut self.mid_codes_dev,
                     &mut self.mid_scales_dev,
@@ -1304,7 +1437,7 @@ impl MoeWorkspace {
                     &self.mid_scales_dev,
                     groups_down_ptr,
                     tiles_down_ptr,
-                    tiles_down.len(),
+                    self.scratch_tiles_down.len(),
                     &mut self.down_out_dev,
                     self.hidden,
                     k16_mid,
@@ -1623,18 +1756,38 @@ impl MoeWorkspace {
             "MoE chunk {t} > max {}",
             self.max_chunk_tokens
         );
+        let _prof_t0 = if self.stats_enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         let total_pairs = t * self.top_k;
         let k16_in = self.hidden / 16;
 
-        // Group token-expert pairs with VRAM experts first (contiguous) and streamed experts second (contiguous).
-        let mut by_exp: std::collections::BTreeMap<u32, Vec<(usize, usize)>> =
-            std::collections::BTreeMap::new();
-        for tok in 0..t {
-            for slot in 0..self.top_k {
-                let eid = routed_ids[tok * self.top_k + slot];
-                by_exp.entry(eid).or_default().push((tok, slot));
+        // Fast grouping: flat linear scan for decode/verify (t <= 16), BTreeMap for larger chunks.
+        let mut entries_flat: Vec<(u32, Vec<(usize, usize)>)> =
+            Vec::with_capacity(total_pairs.min(64));
+        if t <= 16 {
+            for tok in 0..t {
+                for slot in 0..self.top_k {
+                    let eid = routed_ids[tok * self.top_k + slot];
+                    if let Some((_, ps)) = entries_flat.iter_mut().find(|(e, _)| *e == eid) {
+                        ps.push((tok, slot));
+                    } else {
+                        entries_flat.push((eid, vec![(tok, slot)]));
+                    }
+                }
             }
+        } else {
+            let mut by_exp: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
+            for tok in 0..t {
+                for slot in 0..self.top_k {
+                    let eid = routed_ids[tok * self.top_k + slot];
+                    by_exp.entry(eid).or_default().push((tok, slot));
+                }
+            }
+            entries_flat.extend(by_exp);
         }
 
         let mut lru_waited = false;
@@ -1642,24 +1795,39 @@ impl MoeWorkspace {
         let mut promoted_lru_entries: Vec<(u32, *const u8, Vec<(usize, usize)>)> = Vec::new();
         let mut stream_entries: Vec<(u32, ExpertLoc, Vec<(usize, usize)>)> = Vec::new();
         if t <= 16 && pool.lru_active() {
-            let entries: Vec<(u32, Vec<(usize, usize)>)> = by_exp.into_iter().collect();
-            let active_ids: Vec<usize> = entries.iter().map(|(eid, _)| *eid as usize).collect();
-            let (transfers, locs) = pool.promote_decode_experts(layer_idx, &active_ids);
-            if !transfers.is_empty() {
-                // compute_stream already synced at this layer's router D2H, so no prior MoE
-                // kernel can still read this layer's LRU slots; only shared_expert is in flight
-                // on compute_stream, which never touches routed expert slots. Start H2D immediately.
-                pool.copy_lru_transfers_async(&transfers, &self.copy_stream)?;
+            self.decode_active_ids.clear();
+            for &(eid, _) in &entries_flat {
+                self.decode_active_ids.push(eid as usize);
+            }
+            pool.promote_decode_experts_into(
+                layer_idx,
+                &self.decode_active_ids,
+                &mut self.decode_transfers,
+                &mut self.decode_locs,
+            );
+            if !self.decode_transfers.is_empty() {
+                pool.copy_lru_transfers_async(&self.decode_transfers, &self.copy_stream)?;
                 event_record(&self.lru_h2d_done, &self.copy_stream).map_err(map_err)?;
                 lru_waited = true;
             }
-            // Only split into two batches (ready vs promoted) when t > 1 and >= 2 experts are
-            // being copied over PCIe; at t == 1 a single unified batch avoids extra launch overhead.
-            let split_overlap = t > 1 && transfers.len() >= 2;
-            for ((eid, pairs), loc) in entries.into_iter().zip(locs) {
+            // Overlap ready VRAM experts with in-flight copy_stream H2D whenever >= 1 expert is transferring.
+            let split_overlap =
+                !self.decode_transfers.is_empty() && (t > 1 || self.split_t1_overlap);
+            let mut n_hits = 0u64;
+            let mut n_prom = 0u64;
+            for ((eid, pairs), &loc) in entries_flat.into_iter().zip(self.decode_locs.iter()) {
                 match loc {
                     ExpertLoc::Vram { ptr, .. } => {
-                        if split_overlap && !transfers.iter().any(|tr| tr.expert == eid as usize) {
+                        let is_prom = self
+                            .decode_transfers
+                            .iter()
+                            .any(|tr| tr.expert == eid as usize);
+                        if is_prom {
+                            n_prom += 1;
+                        } else {
+                            n_hits += 1;
+                        }
+                        if split_overlap && !is_prom {
                             ready_vram_entries.push((eid, ptr, pairs));
                         } else if split_overlap || lru_waited {
                             promoted_lru_entries.push((eid, ptr, pairs));
@@ -1672,11 +1840,25 @@ impl MoeWorkspace {
                     }
                 }
             }
+            if self.stats_enabled {
+                if layer_idx < 64 {
+                    self.stats.per_layer_promotes[layer_idx] += n_prom;
+                }
+                if t == 1 {
+                    self.stats.t1_layers += 1;
+                    self.stats.t1_hits += n_hits;
+                    self.stats.t1_promotes += n_prom;
+                } else {
+                    self.stats.tv_layers += 1;
+                    self.stats.tv_hits += n_hits;
+                    self.stats.tv_promotes += n_prom;
+                }
+            }
         } else {
-            let entries: Vec<(u32, Vec<(usize, usize)>)> = by_exp.into_iter().collect();
-            let active_ids: Vec<usize> = entries.iter().map(|(eid, _)| *eid as usize).collect();
+            let active_ids: Vec<usize> =
+                entries_flat.iter().map(|(eid, _)| *eid as usize).collect();
             let locs = pool.locs_for_experts(layer_idx, &active_ids);
-            for ((eid, pairs), loc) in entries.into_iter().zip(locs) {
+            for ((eid, pairs), loc) in entries_flat.into_iter().zip(locs) {
                 match loc {
                     ExpertLoc::Vram { ptr, .. } => ready_vram_entries.push((eid, ptr, pairs)),
                     ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => {
@@ -1695,11 +1877,20 @@ impl MoeWorkspace {
         let mut stream_buckets: Vec<(ExpertBucket, ExpertLoc)> =
             Vec::with_capacity(stream_entries.len());
 
-        let mut pair_tok_idx = Vec::with_capacity(total_pairs);
-        let mut tok_pair_slots = vec![0u32; total_pairs];
-        let mut gate_in_scales = vec![0.0f32; total_pairs];
-        let mut up_in_scales = vec![0.0f32; total_pairs];
-        let mut down_in_scales = vec![0.0f32; total_pairs];
+        let mut pair_tok_idx = std::mem::take(&mut self.scratch_pair_tok_idx);
+        pair_tok_idx.clear();
+        let mut tok_pair_slots = std::mem::take(&mut self.scratch_tok_pair_slots);
+        tok_pair_slots.clear();
+        tok_pair_slots.resize(total_pairs, 0u32);
+        let mut gate_in_scales = std::mem::take(&mut self.scratch_gate_in_scales);
+        gate_in_scales.clear();
+        gate_in_scales.resize(total_pairs, 0.0f32);
+        let mut up_in_scales = std::mem::take(&mut self.scratch_up_in_scales);
+        up_in_scales.clear();
+        up_in_scales.resize(total_pairs, 0.0f32);
+        let mut down_in_scales = std::mem::take(&mut self.scratch_down_in_scales);
+        down_in_scales.clear();
+        down_in_scales.resize(total_pairs, 0.0f32);
         let mut all_gate_up_same = true;
         let mut x_offset = 0u32;
 
@@ -1883,6 +2074,11 @@ impl MoeWorkspace {
             as_bytes_f32(routed_weights),
         )? as *const f32;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        self.scratch_pair_tok_idx = pair_tok_idx;
+        self.scratch_tok_pair_slots = tok_pair_slots;
+        self.scratch_gate_in_scales = gate_in_scales;
+        self.scratch_up_in_scales = up_in_scales;
+        self.scratch_down_in_scales = down_in_scales;
 
         // Quantize input activations directly from mlp_in_dev (zero activation H2D, zero Copy-Engine wait!)
         unsafe {
@@ -2075,6 +2271,14 @@ impl MoeWorkspace {
             .map_err(map_err)?;
         }
 
+        if let Some(t0) = _prof_t0 {
+            let dt = t0.elapsed().as_nanos() as u64;
+            if t == 1 {
+                self.stats.t1_cpu_ns += dt;
+            } else if t <= 16 {
+                self.stats.tv_cpu_ns += dt;
+            }
+        }
         Ok(())
     }
 }
