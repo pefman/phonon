@@ -369,6 +369,10 @@ pub struct MoeWorkspace {
     stats: MoeResidencyStats,
     pub last_stream_experts: u64,
     pub last_vram_experts: u64,
+    profile_enabled: bool,
+    pub prof_h2d_wait_ms: f64,
+    prof_layers: u64,
+    pub prof_tokens: u64,
 }
 
 struct MoeResidencyStats {
@@ -400,6 +404,18 @@ impl Default for MoeResidencyStats {
 
 impl Drop for MoeWorkspace {
     fn drop(&mut self) {
+        if self.profile_enabled && self.prof_layers > 0 {
+            let chunks_2k = self.prof_tokens as f64 / 2048.0;
+            let per_2k = if chunks_2k > 0.0 {
+                self.prof_h2d_wait_ms / chunks_2k
+            } else {
+                0.0
+            };
+            eprintln!(
+                "moe-profile: layers={} tokens={} moe_h2d_wait_total={:.2}ms ({:.2}ms per 2K tok)",
+                self.prof_layers, self.prof_tokens, self.prof_h2d_wait_ms, per_2k
+            );
+        }
         if !self.stats_enabled || (self.stats.t1_layers == 0 && self.stats.tv_layers == 0) {
             return;
         }
@@ -587,6 +603,10 @@ impl MoeWorkspace {
             stats: MoeResidencyStats::default(),
             last_stream_experts: 0,
             last_vram_experts: 0,
+            profile_enabled: std::env::var("PHONON_MOE_PROFILE").ok().as_deref() == Some("1"),
+            prof_h2d_wait_ms: 0.0,
+            prof_layers: 0,
+            prof_tokens: 0,
         })
     }
 
@@ -2269,8 +2289,20 @@ impl MoeWorkspace {
         let mut last_used_slot: usize = 0;
 
         // Run cross-layer prefetched chunk (already resident in vram_slots[pf_slot]!).
+        if self.profile_enabled && t >= 512 {
+            self.prof_layers += 1;
+            self.prof_tokens += t as u64;
+        }
         if let Some(pf_slot) = pf_slot_opt {
-            stream_wait_event(compute_stream, &self.h2d_done[pf_slot]).map_err(map_err)?;
+            if self.profile_enabled && t >= 512 {
+                stream_sync(compute_stream).map_err(map_err)?;
+                let tw = std::time::Instant::now();
+                stream_wait_event(compute_stream, &self.h2d_done[pf_slot]).map_err(map_err)?;
+                stream_sync(compute_stream).map_err(map_err)?;
+                self.prof_h2d_wait_ms += tw.elapsed().as_secs_f64() * 1000.0;
+            } else {
+                stream_wait_event(compute_stream, &self.h2d_done[pf_slot]).map_err(map_err)?;
+            }
             let pf_pair_off = pf_buckets[0].x_offset as usize;
             let (gd, ud, dd) =
                 self.build_descs_for_ptrs(weights, layer_idx, &pf_buckets, &pf_ptrs)?;
@@ -2310,7 +2342,15 @@ impl MoeWorkspace {
                 )?;
             }
 
-            stream_wait_event(compute_stream, &self.h2d_done[s]).map_err(map_err)?;
+            if self.profile_enabled && t >= 512 {
+                stream_sync(compute_stream).map_err(map_err)?;
+                let tw = std::time::Instant::now();
+                stream_wait_event(compute_stream, &self.h2d_done[s]).map_err(map_err)?;
+                stream_sync(compute_stream).map_err(map_err)?;
+                self.prof_h2d_wait_ms += tw.elapsed().as_secs_f64() * 1000.0;
+            } else {
+                stream_wait_event(compute_stream, &self.h2d_done[s]).map_err(map_err)?;
+            }
 
             let vram_base = self.vram_slots[s].as_ptr() as *const u8;
             let b_only: Vec<ExpertBucket> = chunk.iter().map(|(b, _)| b.clone()).collect();
@@ -2388,6 +2428,509 @@ impl MoeWorkspace {
                 self.stats.t1_cpu_ns += dt;
             } else if t <= 16 {
                 self.stats.tv_cpu_ns += dt;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_macro_subbatch(
+        &mut self,
+        weights: &EngineWeights,
+        layer_idx: usize,
+        entries: &[(u32, *const u8, &[(usize, usize)])],
+        mlp_in_dev: &DeviceBuf,
+        routed_weights: &[f32],
+        mlp_out_dev: &mut DeviceBuf,
+        meta_off: &mut usize,
+        compute_stream: &CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let k16_in = self.hidden / 16;
+        let sub_pairs: usize = entries.iter().map(|(_, _, p)| p.len()).sum();
+        if sub_pairs == 0 {
+            return Ok(());
+        }
+
+        let mut buckets: Vec<ExpertBucket> = Vec::with_capacity(entries.len());
+        let mut ptrs: Vec<*const u8> = Vec::with_capacity(entries.len());
+        let mut pair_tok_idx: Vec<u32> = Vec::with_capacity(sub_pairs);
+        let mut pair_weights: Vec<f32> = Vec::with_capacity(sub_pairs);
+        let mut gate_in_scales: Vec<f32> = Vec::with_capacity(sub_pairs);
+        let mut up_in_scales: Vec<f32> = Vec::with_capacity(sub_pairs);
+        let mut down_in_scales: Vec<f32> = Vec::with_capacity(sub_pairs);
+        let mut all_gate_up_same = true;
+        let mut x_offset = 0u32;
+
+        for &(eid, ptr, pairs) in entries {
+            let m_e = pairs.len() as u32;
+            let erec = weights
+                .expert_record(layer_idx, eid as usize)
+                .ok_or_else(|| {
+                    EngineError::Invalid(format!("missing expert ({layer_idx}, {eid})"))
+                })?;
+            if (erec.gate.input_scale - erec.up.input_scale).abs() != 0.0 {
+                all_gate_up_same = false;
+            }
+            for &(tok, slot) in pairs {
+                pair_tok_idx.push(tok as u32);
+                pair_weights.push(routed_weights[tok * self.top_k + slot]);
+                gate_in_scales.push(erec.gate.input_scale);
+                up_in_scales.push(erec.up.input_scale);
+                down_in_scales.push(erec.down.input_scale);
+            }
+            buckets.push(ExpertBucket {
+                expert_id: eid,
+                x_offset,
+                m_e,
+            });
+            ptrs.push(ptr);
+            x_offset += m_e;
+        }
+
+        let as_bytes_u32 = |s: &[u32]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
+        };
+        let as_bytes_f32 = |s: &[f32]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
+        };
+
+        let pair_tok_idx_ptr =
+            Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_u32(&pair_tok_idx))?
+                as *const u32;
+        let pair_weights_ptr =
+            Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_f32(&pair_weights))?
+                as *const f32;
+        let pair_gate_scale_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            meta_off,
+            as_bytes_f32(&gate_in_scales),
+        )? as *const f32;
+        let pair_up_scale_ptr = if !all_gate_up_same {
+            Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_f32(&up_in_scales))?
+                as *const f32
+        } else {
+            pair_gate_scale_ptr
+        };
+        let pair_down_scale_ptr = Self::stage_mapped_meta(
+            &mut self.pinned_meta,
+            meta_off,
+            as_bytes_f32(&down_in_scales),
+        )? as *const f32;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        unsafe {
+            nvfp4_quant_grouped_act_meta_ptr(
+                mlp_in_dev,
+                pair_tok_idx_ptr,
+                pair_gate_scale_ptr,
+                &mut self.act_gate_codes_dev,
+                &mut self.act_gate_scales_dev,
+                sub_pairs,
+                k16_in,
+                compute_stream,
+            )
+            .map_err(map_err)?;
+            if !all_gate_up_same {
+                nvfp4_quant_grouped_act_meta_ptr(
+                    mlp_in_dev,
+                    pair_tok_idx_ptr,
+                    pair_up_scale_ptr,
+                    &mut self.act_up_codes_dev,
+                    &mut self.act_up_scales_dev,
+                    sub_pairs,
+                    k16_in,
+                    compute_stream,
+                )
+                .map_err(map_err)?;
+            }
+        }
+
+        let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, &buckets, &ptrs)?;
+        self.launch_grouped_gemm_batch_on(
+            &buckets,
+            &gd,
+            &ud,
+            &dd,
+            pair_down_scale_ptr,
+            0,
+            sub_pairs,
+            all_gate_up_same,
+            meta_off,
+            compute_stream,
+        )?;
+
+        // Build deterministic per-token CSR over this sub-batch's pairs (zero atomics, float4).
+        let max_tok = pair_tok_idx.iter().copied().max().unwrap_or(0) as usize;
+        let mut tok_counts = vec![0u32; max_tok + 1];
+        for &tok in &pair_tok_idx {
+            tok_counts[tok as usize] += 1;
+        }
+        let mut active_toks: Vec<u32> = Vec::new();
+        let mut tok_to_ai = vec![u32::MAX; max_tok + 1];
+        let mut tok_offsets: Vec<u32> = Vec::new();
+        let mut running = 0u32;
+        for (tok, &c) in tok_counts.iter().enumerate() {
+            if c > 0 {
+                tok_to_ai[tok] = active_toks.len() as u32;
+                active_toks.push(tok as u32);
+                tok_offsets.push(running);
+                running += c;
+            }
+        }
+        tok_offsets.push(running);
+        let mut tok_pairs = vec![0u32; sub_pairs];
+        let mut tok_weights = vec![0.0f32; sub_pairs];
+        let mut cursor = tok_offsets[..active_toks.len()].to_vec();
+        for (p, (&tok, &w)) in pair_tok_idx.iter().zip(pair_weights.iter()).enumerate() {
+            let ai = tok_to_ai[tok as usize] as usize;
+            let dst = cursor[ai] as usize;
+            tok_pairs[dst] = p as u32;
+            tok_weights[dst] = w;
+            cursor[ai] += 1;
+        }
+
+        let active_toks_ptr =
+            Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_u32(&active_toks))?
+                as *const u32;
+        let tok_offsets_ptr =
+            Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_u32(&tok_offsets))?
+                as *const u32;
+        let tok_pairs_ptr =
+            Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_u32(&tok_pairs))?
+                as *const u32;
+        let tok_weights_ptr =
+            Self::stage_mapped_meta(&mut self.pinned_meta, meta_off, as_bytes_f32(&tok_weights))?
+                as *const f32;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        let _ = pair_weights_ptr;
+        unsafe {
+            phonon_kernels::moe_csr_add_pairs_meta_ptr(
+                &self.down_out_dev,
+                active_toks_ptr,
+                tok_offsets_ptr,
+                tok_pairs_ptr,
+                tok_weights_ptr,
+                mlp_out_dev,
+                active_toks.len(),
+                self.hidden,
+                compute_stream,
+            )
+            .map_err(map_err)?;
+        }
+        Ok(())
+    }
+
+    /// Prefetch the first slot_experts PinnedRam experts of layer_idx into vram_slots[0]
+    /// on copy_stream so H2D overlaps with all micro-chunks of attention/GDN/QSA and HC.
+    pub fn prefetch_layer_ram_experts_macro(
+        &mut self,
+        pool: &ExpertPool,
+        layer_idx: usize,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        self.prefetched = None;
+        let ram_exps = pool.ram_experts_for_layer(layer_idx, self.slot_experts);
+        if ram_exps.is_empty() {
+            return Ok(());
+        }
+        let pf_slot = 0usize;
+        let stride = self.layout.stride_bytes;
+        let mut pf_eids = Vec::with_capacity(ram_exps.len());
+        for (sub_idx, (eid, slab, byte_off)) in ram_exps.into_iter().enumerate() {
+            let src = pool.pinned_slice(slab, byte_off);
+            copy_h2d_async(
+                &mut self.vram_slots[pf_slot],
+                sub_idx * stride,
+                src,
+                &self.copy_stream,
+            )
+            .map_err(map_err)?;
+            pf_eids.push((eid, sub_idx));
+        }
+        event_record(&self.h2d_done[pf_slot], &self.copy_stream).map_err(map_err)?;
+        self.prefetched = Some((layer_idx, pf_slot, pf_eids));
+        Ok(())
+    }
+
+    /// Expert-amortized macro-batch MoE forward across up to 8K–16K tokens.
+    /// Streams each RAM-resident expert over PCIe at most ONCE per macro-batch and
+    /// accumulates weighted expert outputs directly into mlp_out_dev.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer_macro_dev(
+        &mut self,
+        weights: &EngineWeights,
+        pool: &ExpertPool,
+        layer_idx: usize,
+        mlp_in_dev: &DeviceBuf,
+        routed_ids: &[u32],
+        routed_weights: &[f32],
+        mlp_out_dev: &mut DeviceBuf,
+        m: usize,
+        compute_stream: &CudaStream,
+    ) -> EngineResult<()> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        if self.profile_enabled {
+            self.prof_layers += 1;
+            self.prof_tokens += m as u64;
+        }
+        let prefetched = self.prefetched.take();
+        let total_pairs = m * self.top_k;
+        let max_pairs = self.max_chunk_tokens * self.top_k;
+        let stride = self.layout.stride_bytes;
+
+        let ids = &routed_ids[..total_pairs];
+        let n_exp = ids.iter().copied().max().map_or(0, |v| v as usize + 1);
+        let mut counts = vec![0usize; n_exp];
+        for &eid in ids {
+            counts[eid as usize] += 1;
+        }
+        let mut by_exp: Vec<Vec<(usize, usize)>> = counts
+            .iter()
+            .map(|&c| {
+                if c > 0 {
+                    Vec::with_capacity(c)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        for tok in 0..m {
+            for slot in 0..self.top_k {
+                let eid = ids[tok * self.top_k + slot];
+                by_exp[eid as usize].push((tok, slot));
+            }
+        }
+        let entries_flat: Vec<(u32, Vec<(usize, usize)>)> = by_exp
+            .into_iter()
+            .enumerate()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(e, v)| (e as u32, v))
+            .collect();
+
+        let active_ids: Vec<usize> = entries_flat.iter().map(|(e, _)| *e as usize).collect();
+        let locs = pool.locs_for_experts(layer_idx, &active_ids);
+
+        let (pf_slot_opt, pf_map): (Option<usize>, Vec<Option<usize>>) = match prefetched {
+            Some((pf_l, pf_s, pf_eids)) if pf_l == layer_idx => {
+                let mut map = vec![None; n_exp.max(256)];
+                for (eid, sub_idx) in pf_eids {
+                    if (eid as usize) < map.len() {
+                        map[eid as usize] = Some(sub_idx);
+                    }
+                }
+                (Some(pf_s), map)
+            }
+            _ => (None, Vec::new()),
+        };
+
+        let mut vram_entries: Vec<(u32, *const u8, Vec<(usize, usize)>)> = Vec::new();
+        let mut pf_entries: Vec<(u32, *const u8, Vec<(usize, usize)>)> = Vec::new();
+        let mut ram_entries: Vec<(u32, ExpertLoc, Vec<(usize, usize)>)> = Vec::new();
+        let pf_base = pf_slot_opt.map(|s| self.vram_slots[s].as_ptr() as *const u8);
+        for ((eid, pairs), loc) in entries_flat.into_iter().zip(locs) {
+            match loc {
+                ExpertLoc::Vram { ptr, .. } => vram_entries.push((eid, ptr, pairs)),
+                ExpertLoc::PinnedRam { .. } | ExpertLoc::Ssd { .. } => {
+                    if let (Some(base), Some(&Some(sub_idx))) = (pf_base, pf_map.get(eid as usize))
+                    {
+                        let ptr = unsafe { base.add(sub_idx * stride) };
+                        pf_entries.push((eid, ptr, pairs));
+                    } else {
+                        ram_entries.push((eid, loc, pairs));
+                    }
+                }
+            }
+        }
+
+        self.last_vram_experts += vram_entries.len() as u64;
+        self.last_stream_experts += (pf_entries.len() + ram_entries.len()) as u64;
+
+        let mut ram_chunks: Vec<Vec<(u32, ExpertLoc, Vec<(usize, usize)>)>> = Vec::new();
+        let mut cur_chunk: Vec<(u32, ExpertLoc, Vec<(usize, usize)>)> = Vec::new();
+        let mut cur_pairs = 0usize;
+        for entry in ram_entries {
+            let plen = entry.2.len();
+            if !cur_chunk.is_empty()
+                && (cur_chunk.len() >= self.slot_experts || cur_pairs + plen > max_pairs)
+            {
+                ram_chunks.push(std::mem::take(&mut cur_chunk));
+                cur_pairs = 0;
+            }
+            cur_pairs += plen;
+            cur_chunk.push(entry);
+        }
+        if !cur_chunk.is_empty() {
+            ram_chunks.push(cur_chunk);
+        }
+
+        let first_stream_slot = match pf_slot_opt {
+            Some(pf_s) if !pf_entries.is_empty() => pf_s ^ 1,
+            _ => 0,
+        };
+
+        if !ram_chunks.is_empty() {
+            let dummy0: Vec<(ExpertBucket, ExpertLoc)> = ram_chunks[0]
+                .iter()
+                .map(|(eid, loc, _)| {
+                    (
+                        ExpertBucket {
+                            expert_id: *eid,
+                            x_offset: 0,
+                            m_e: 0,
+                        },
+                        *loc,
+                    )
+                })
+                .collect();
+            self.enqueue_stream_chunk(weights, pool, &dummy0, first_stream_slot, false)?;
+        }
+
+        let mut meta_off = 0usize;
+        let mut slot_used = [false, false];
+
+        {
+            let mut batch: Vec<(u32, *const u8, &[(usize, usize)])> = Vec::new();
+            let mut bpairs = 0usize;
+            for (eid, ptr, pairs) in &vram_entries {
+                if !batch.is_empty() && bpairs + pairs.len() > max_pairs {
+                    self.run_macro_subbatch(
+                        weights,
+                        layer_idx,
+                        &batch,
+                        mlp_in_dev,
+                        routed_weights,
+                        mlp_out_dev,
+                        &mut meta_off,
+                        compute_stream,
+                    )?;
+                    batch.clear();
+                    bpairs = 0;
+                }
+                bpairs += pairs.len();
+                batch.push((*eid, *ptr, pairs.as_slice()));
+            }
+            if !batch.is_empty() {
+                self.run_macro_subbatch(
+                    weights,
+                    layer_idx,
+                    &batch,
+                    mlp_in_dev,
+                    routed_weights,
+                    mlp_out_dev,
+                    &mut meta_off,
+                    compute_stream,
+                )?;
+            }
+        }
+
+        if let Some(pf_s) = pf_slot_opt
+            && !pf_entries.is_empty()
+        {
+            if self.profile_enabled {
+                stream_sync(compute_stream).map_err(map_err)?;
+                let tw = std::time::Instant::now();
+                stream_wait_event(compute_stream, &self.h2d_done[pf_s]).map_err(map_err)?;
+                stream_sync(compute_stream).map_err(map_err)?;
+                self.prof_h2d_wait_ms += tw.elapsed().as_secs_f64() * 1000.0;
+            } else {
+                stream_wait_event(compute_stream, &self.h2d_done[pf_s]).map_err(map_err)?;
+            }
+            let mut batch: Vec<(u32, *const u8, &[(usize, usize)])> = Vec::new();
+            let mut bpairs = 0usize;
+            for (eid, ptr, pairs) in &pf_entries {
+                if !batch.is_empty() && bpairs + pairs.len() > max_pairs {
+                    self.run_macro_subbatch(
+                        weights,
+                        layer_idx,
+                        &batch,
+                        mlp_in_dev,
+                        routed_weights,
+                        mlp_out_dev,
+                        &mut meta_off,
+                        compute_stream,
+                    )?;
+                    batch.clear();
+                    bpairs = 0;
+                }
+                bpairs += pairs.len();
+                batch.push((*eid, *ptr, pairs.as_slice()));
+            }
+            if !batch.is_empty() {
+                self.run_macro_subbatch(
+                    weights,
+                    layer_idx,
+                    &batch,
+                    mlp_in_dev,
+                    routed_weights,
+                    mlp_out_dev,
+                    &mut meta_off,
+                    compute_stream,
+                )?;
+            }
+            event_record(&self.compute_done[pf_s], compute_stream).map_err(map_err)?;
+            slot_used[pf_s] = true;
+        }
+
+        for (ci, chunk) in ram_chunks.iter().enumerate() {
+            let s = if (ci & 1) == 0 {
+                first_stream_slot
+            } else {
+                first_stream_slot ^ 1
+            };
+            if ci + 1 < ram_chunks.len() {
+                let next_s = s ^ 1;
+                let dummyn: Vec<(ExpertBucket, ExpertLoc)> = ram_chunks[ci + 1]
+                    .iter()
+                    .map(|(eid, loc, _)| {
+                        (
+                            ExpertBucket {
+                                expert_id: *eid,
+                                x_offset: 0,
+                                m_e: 0,
+                            },
+                            *loc,
+                        )
+                    })
+                    .collect();
+                self.enqueue_stream_chunk(weights, pool, &dummyn, next_s, slot_used[next_s])?;
+            }
+            if self.profile_enabled {
+                stream_sync(compute_stream).map_err(map_err)?;
+                let tw = std::time::Instant::now();
+                stream_wait_event(compute_stream, &self.h2d_done[s]).map_err(map_err)?;
+                stream_sync(compute_stream).map_err(map_err)?;
+                self.prof_h2d_wait_ms += tw.elapsed().as_secs_f64() * 1000.0;
+            } else {
+                stream_wait_event(compute_stream, &self.h2d_done[s]).map_err(map_err)?;
+            }
+            let vram_base = self.vram_slots[s].as_ptr() as *const u8;
+            let batch: Vec<(u32, *const u8, &[(usize, usize)])> = chunk
+                .iter()
+                .enumerate()
+                .map(|(ei, (eid, _, pairs))| {
+                    let ptr = unsafe { vram_base.add(ei * stride) };
+                    (*eid, ptr, pairs.as_slice())
+                })
+                .collect();
+            self.run_macro_subbatch(
+                weights,
+                layer_idx,
+                &batch,
+                mlp_in_dev,
+                routed_weights,
+                mlp_out_dev,
+                &mut meta_off,
+                compute_stream,
+            )?;
+            event_record(&self.compute_done[s], compute_stream).map_err(map_err)?;
+            slot_used[s] = true;
+        }
+
+        for s in 0..2 {
+            if slot_used[s] {
+                stream_wait_event(&self.copy_stream, &self.compute_done[s]).map_err(map_err)?;
             }
         }
         Ok(())

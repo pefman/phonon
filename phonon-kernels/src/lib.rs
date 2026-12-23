@@ -738,6 +738,66 @@ mod cuda {
             out_cols_in: i32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_grouped_gemma_rmsnorm_bf16w_dev(
+            hyper_in_dev: *const f32,
+            hc_norm_bf16_dev: *const c_void,
+            normed_dev: *mut f32,
+            t: i32,
+            hc_count: i32,
+            hidden: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_f32_to_bf16_slice_dev(
+            src_f32: *const f32,
+            dst_bf16: *mut c_void,
+            dst_elem_offset: usize,
+            count: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_bf16_to_f32_slice_dev(
+            src_bf16: *const c_void,
+            src_elem_offset: usize,
+            dst_f32: *mut f32,
+            count: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_moe_init_from_shared_dev(
+            shared_down_dev: *const f32,
+            shared_gate_dev: *const f32,
+            dst_moe_out_dev: *mut f32,
+            tok_offset: usize,
+            num_tokens: i32,
+            hidden: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_moe_csr_add_pairs_dev(
+            down_out_dev: *const f32,
+            active_toks_dev: *const u32,
+            tok_offsets_dev: *const u32,
+            tok_pairs_dev: *const u32,
+            tok_weights_dev: *const f32,
+            moe_out_dev: *mut f32,
+            num_active_toks: i32,
+            hidden: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_moe_fixed_to_f32_slice_dev(
+            src_fixed_dev: *const f32,
+            src_elem_offset: usize,
+            dst_f32_dev: *mut f32,
+            count: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        fn phonon_moe_scatter_add_pairs_dev(
+            down_out_dev: *const f32,
+            pair_tok_idx_dev: *const u32,
+            pair_weights_dev: *const f32,
+            moe_out_dev: *mut f32,
+            num_pairs: i32,
+            hidden: i32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_nvfp4_grouped_gemm_prefill_bm32_dev(
             act_codes_dev: *const u8,
             act_scales_dev: *const u8,
@@ -2988,6 +3048,160 @@ mod cuda {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn grouped_gemma_rmsnorm_bf16w_dev(
+        hyper_in_dev: &DeviceBuf,
+        hc_norm_bf16_dev: &DeviceBuf,
+        normed_dev: &mut DeviceBuf,
+        t: usize,
+        hc_count: usize,
+        hidden: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_grouped_gemma_rmsnorm_bf16w_dev(
+                hyper_in_dev.as_ptr() as *const f32,
+                hc_norm_bf16_dev.as_ptr(),
+                normed_dev.as_mut_ptr() as *mut f32,
+                t as i32,
+                hc_count as i32,
+                hidden as i32,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn f32_to_bf16_slice_dev(
+        src_f32: &DeviceBuf,
+        dst_bf16: &mut DeviceBuf,
+        dst_elem_offset: usize,
+        count: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_f32_to_bf16_slice_dev(
+                src_f32.as_ptr() as *const f32,
+                dst_bf16.as_mut_ptr(),
+                dst_elem_offset,
+                count,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn bf16_to_f32_slice_dev(
+        src_bf16: &DeviceBuf,
+        src_elem_offset: usize,
+        dst_f32: &mut DeviceBuf,
+        count: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_bf16_to_f32_slice_dev(
+                src_bf16.as_ptr(),
+                src_elem_offset,
+                dst_f32.as_mut_ptr() as *mut f32,
+                count,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn moe_fixed_to_f32_slice_dev(
+        src_fixed_dev: &DeviceBuf,
+        src_elem_offset: usize,
+        dst_f32_dev: &mut DeviceBuf,
+        count: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_moe_fixed_to_f32_slice_dev(
+                src_fixed_dev.as_ptr() as *const f32,
+                src_elem_offset,
+                dst_f32_dev.as_mut_ptr() as *mut f32,
+                count,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn moe_init_from_shared_dev(
+        shared_down_dev: &DeviceBuf,
+        shared_gate_dev: &DeviceBuf,
+        dst_moe_out_dev: &mut DeviceBuf,
+        tok_offset: usize,
+        num_tokens: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_moe_init_from_shared_dev(
+                shared_down_dev.as_ptr() as *const f32,
+                shared_gate_dev.as_ptr() as *const f32,
+                dst_moe_out_dev.as_mut_ptr() as *mut f32,
+                tok_offset,
+                num_tokens as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// # Safety
+    /// Caller must ensure metadata pointers stay valid until stream completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn moe_csr_add_pairs_meta_ptr(
+        down_out_dev: &DeviceBuf,
+        active_toks_ptr: *const u32,
+        tok_offsets_ptr: *const u32,
+        tok_pairs_ptr: *const u32,
+        tok_weights_ptr: *const f32,
+        moe_out_dev: &mut DeviceBuf,
+        num_active_toks: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_moe_csr_add_pairs_dev(
+                down_out_dev.as_ptr() as *const f32,
+                active_toks_ptr,
+                tok_offsets_ptr,
+                tok_pairs_ptr,
+                tok_weights_ptr,
+                moe_out_dev.as_mut_ptr() as *mut f32,
+                num_active_toks as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// # Safety
+    /// Caller must ensure pair_tok_idx_ptr and pair_weights_ptr stay valid until stream completes.
+    pub unsafe fn moe_scatter_add_pairs_meta_ptr(
+        down_out_dev: &DeviceBuf,
+        pair_tok_idx_ptr: *const u32,
+        pair_weights_ptr: *const f32,
+        moe_out_dev: &mut DeviceBuf,
+        num_pairs: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_moe_scatter_add_pairs_dev(
+                down_out_dev.as_ptr() as *const f32,
+                pair_tok_idx_ptr,
+                pair_weights_ptr,
+                moe_out_dev.as_mut_ptr() as *mut f32,
+                num_pairs as i32,
+                hidden as i32,
+                stream.raw(),
+            )
+        })
+    }
+
     /// # Safety
     /// The caller must pass device buffers and metadata pointers that match the
     /// kernel's shapes and stay valid until the work on 'stream' completes.
@@ -4578,6 +4792,73 @@ mod cuda {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
+    pub fn grouped_gemma_rmsnorm_bf16w_dev(
+        _h: &DeviceBuf,
+        _n: &DeviceBuf,
+        _o: &mut DeviceBuf,
+        _t: usize,
+        _hc: usize,
+        _hid: usize,
+        _eps: f32,
+        _s: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn f32_to_bf16_slice_dev(
+        _s: &DeviceBuf,
+        _d: &mut DeviceBuf,
+        _o: usize,
+        _c: usize,
+        _st: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn bf16_to_f32_slice_dev(
+        _s: &DeviceBuf,
+        _o: usize,
+        _d: &mut DeviceBuf,
+        _c: usize,
+        _st: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub fn moe_init_from_shared_dev(
+        _sd: &DeviceBuf,
+        _sg: &DeviceBuf,
+        _dst: &mut DeviceBuf,
+        _to: usize,
+        _nt: usize,
+        _h: usize,
+        _st: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn moe_csr_add_pairs_meta_ptr(
+        _do: &DeviceBuf,
+        _at: *const u32,
+        _to: *const u32,
+        _tp: *const u32,
+        _tw: *const f32,
+        _mo: &mut DeviceBuf,
+        _nat: usize,
+        _h: usize,
+        _st: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    pub unsafe fn moe_scatter_add_pairs_meta_ptr(
+        _do: &DeviceBuf,
+        _pti: *const u32,
+        _pw: *const f32,
+        _mo: &mut DeviceBuf,
+        _np: usize,
+        _h: usize,
+        _st: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn nvfp4_grouped_gemm_prefill_bm32_meta_ptr(
         _ac: &DeviceBuf,
         _as: &DeviceBuf,
@@ -4842,18 +5123,20 @@ mod cuda {
 pub use cuda::{
     CudaGraphExec, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes,
     alloc_pinned_mapped_cached_bytes, alloc_pinned_thp_bytes, alloc_pinned_wc_bytes,
-    argmax_top5_dev, argmax_top5_row_dev, copy_d2d_async, copy_d2h_async, copy_h2d_async,
-    create_event, create_stream, download_bytes, download_f32, embed_repeat_hc_dev, event_query,
-    event_record, gdn_conv1d_silu_dev, gdn_conv1d_silu_ro_dev, gdn_conv1d_silu_row_dev,
-    gdn_recurrence_commit_dev, gdn_recurrence_gated_norm_dev, gdn_recurrence_gated_norm_exact_dev,
-    gdn_recurrence_gated_norm_row_dev, gdn_recurrence_gated_norm_verify_ro_dev, gemm_f32_host,
-    gemma_rmsnorm_dev, gemma_rmsnorm_host, graph_launch, hc_add_broadcast_dev, hc_combine_bf16_dev,
+    argmax_top5_dev, argmax_top5_row_dev, bf16_to_f32_slice_dev, copy_d2d_async, copy_d2h_async,
+    copy_h2d_async, create_event, create_stream, download_bytes, download_f32, embed_repeat_hc_dev,
+    event_query, event_record, f32_to_bf16_slice_dev, gdn_conv1d_silu_dev, gdn_conv1d_silu_ro_dev,
+    gdn_conv1d_silu_row_dev, gdn_recurrence_commit_dev, gdn_recurrence_gated_norm_dev,
+    gdn_recurrence_gated_norm_exact_dev, gdn_recurrence_gated_norm_row_dev,
+    gdn_recurrence_gated_norm_verify_ro_dev, gemm_f32_host, gemma_rmsnorm_dev, gemma_rmsnorm_host,
+    graph_launch, grouped_gemma_rmsnorm_bf16w_dev, hc_add_broadcast_dev, hc_combine_bf16_dev,
     hc_combine_fp8_row_dev, hc_mix_bf16_dev, hc_mix_bf16_offset_dev, hc_mix_fp8_row_dev,
     hc_mix_fp8_row_offset_dev, hello_inplace, linear_bf16_w_dev, linear_bf16_w_dev_async,
     linear_fp8_row_dev_async, linear_int8_row_dev_async, linear_int8_row_fused4_dev_async,
-    lm_head_int8_row_argmax_top5_dev, mem_get_info, memset_zero_async, moe_plan_decode_dev,
-    moe_weighted_reduce_dev, moe_weighted_reduce_indirect_dev, moe_weighted_reduce_meta_ptr,
-    nvfp4_fused_gate_up_silu_quant_decode_indirect_dev,
+    lm_head_int8_row_argmax_top5_dev, mem_get_info, memset_zero_async, moe_csr_add_pairs_meta_ptr,
+    moe_fixed_to_f32_slice_dev, moe_init_from_shared_dev, moe_plan_decode_dev,
+    moe_scatter_add_pairs_meta_ptr, moe_weighted_reduce_dev, moe_weighted_reduce_indirect_dev,
+    moe_weighted_reduce_meta_ptr, nvfp4_fused_gate_up_silu_quant_decode_indirect_dev,
     nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_prefill_64x64_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_indirect_dev,

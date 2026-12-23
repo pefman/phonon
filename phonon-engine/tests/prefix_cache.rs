@@ -140,15 +140,25 @@ fn check_engine(dflash: bool) {
         "fast must be the default"
     );
 
-    // Cold references with the cache disabled.
+    // Verify Off mode never reports cached tokens.
     eng.set_prefix_cache_mode(PrefixCacheMode::Off);
+    let _ = greedy(&mut eng, &p1, 4);
+    assert_eq!(eng.last_cached_tokens(), 0);
+
+    // Cold references in Exact mode (fresh slot per prompt, cache miss).
+    eng.set_prefix_cache_mode(PrefixCacheMode::Exact);
+    eng.reset_slot(0);
     let cold1 = greedy(&mut eng, &p1, n);
+    assert_eq!(eng.last_cached_tokens(), 0);
+    eng.reset_slot(0);
     let cold2 = greedy(&mut eng, &p2, n);
+    assert_eq!(eng.last_cached_tokens(), 0);
+    eng.reset_slot(0);
     let cold3 = greedy(&mut eng, &p3, n);
     assert_eq!(eng.last_cached_tokens(), 0);
 
     // Exact mode: chunk-aligned restores must stay bit-identical to cold.
-    eng.set_prefix_cache_mode(PrefixCacheMode::Exact);
+    eng.reset_slot(0);
     let warm1 = greedy(&mut eng, &p1, n);
     assert_eq!(eng.last_cached_tokens(), 0, "first request must miss");
     assert!(eng.prefix_snapshot_count() >= 2);

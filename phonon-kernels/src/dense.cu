@@ -1659,3 +1659,80 @@ extern "C" int phonon_argmax_top5_row_dev(
         stream
     );
 }
+
+
+__global__ void f32_to_bf16_slice_kernel(
+    const float* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    size_t dst_offset,
+    size_t count
+) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < count) {
+        dst[dst_offset + idx] = __float2bfloat16(src[idx]);
+    }
+}
+
+__global__ void bf16_to_f32_slice_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    size_t src_offset,
+    float* __restrict__ dst,
+    size_t count
+) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < count) {
+        dst[idx] = __bfloat162float(src[src_offset + idx]);
+    }
+}
+
+extern "C" int phonon_grouped_gemma_rmsnorm_bf16w_dev(
+    const float* hyper_in_dev,
+    const void* hc_norm_bf16_dev,
+    float* normed_dev,
+    int t, int hc_count, int hidden, float eps,
+    void* stream
+) {
+    if (!hyper_in_dev || !hc_norm_bf16_dev || !normed_dev || t <= 0 || hc_count <= 0 || hidden <= 0) {
+        return 1;
+    }
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    grouped_gemma_rmsnorm_bf16w_kernel<<<t * hc_count, 256, 0, st>>>(
+        hyper_in_dev,
+        static_cast<const __nv_bfloat16*>(hc_norm_bf16_dev),
+        normed_dev,
+        t, hc_count, hidden, eps
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_f32_to_bf16_slice_dev(
+    const float* src_f32,
+    void* dst_bf16,
+    size_t dst_elem_offset,
+    size_t count,
+    void* stream
+) {
+    if (count == 0) return 0;
+    if (!src_f32 || !dst_bf16) return 1;
+    int blocks = static_cast<int>((count + 255) / 256);
+    f32_to_bf16_slice_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_f32, static_cast<__nv_bfloat16*>(dst_bf16), dst_elem_offset, count
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_bf16_to_f32_slice_dev(
+    const void* src_bf16,
+    size_t src_elem_offset,
+    float* dst_f32,
+    size_t count,
+    void* stream
+) {
+    if (count == 0) return 0;
+    if (!src_bf16 || !dst_f32) return 1;
+    int blocks = static_cast<int>((count + 255) / 256);
+    bf16_to_f32_slice_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16), src_elem_offset, dst_f32, count
+    );
+    return static_cast<int>(cudaGetLastError());
+}

@@ -2683,3 +2683,191 @@ extern "C" int phonon_moe_weighted_reduce_indirect_dev(
     );
     return static_cast<int>(cudaGetLastError());
 }
+
+
+static constexpr float MOE_FX_SCALE = 262144.0f;
+static constexpr float MOE_FX_INV_SCALE = 1.0f / 262144.0f;
+
+__global__ void moe_init_from_shared_kernel(
+    const float* __restrict__ shared_down,
+    const float* __restrict__ shared_gate,
+    int32_t* __restrict__ dst_moe_out,
+    size_t tok_offset,
+    int num_tokens,
+    int hidden
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = num_tokens * hidden;
+    if (idx >= total) return;
+    const int tok = idx / hidden;
+    const int h = idx % hidden;
+    const float g = shared_gate[tok];
+    const float s = 1.0f / (1.0f + expf(-g));
+    const float v = s * shared_down[idx];
+    dst_moe_out[(tok_offset + static_cast<size_t>(tok)) * hidden + h] = __float2int_rn(v * MOE_FX_SCALE);
+}
+
+__global__ void moe_scatter_add_pairs_kernel(
+    const float* __restrict__ down_out,
+    const uint32_t* __restrict__ pair_tok_idx,
+    const float* __restrict__ pair_weights,
+    float* __restrict__ moe_out,
+    int num_pairs,
+    int hidden
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = num_pairs * hidden;
+    if (idx >= total) return;
+    const int p = idx / hidden;
+    const int h = idx % hidden;
+    const size_t tok = static_cast<size_t>(pair_tok_idx[p]);
+    const float w = pair_weights[p];
+    atomicAdd(&moe_out[tok * hidden + h], w * down_out[idx]);
+}
+
+extern "C" int phonon_moe_init_from_shared_dev(
+    const float* shared_down_dev,
+    const float* shared_gate_dev,
+    float* dst_moe_out_dev,
+    size_t tok_offset,
+    int num_tokens,
+    int hidden,
+    void* stream
+) {
+    if (num_tokens <= 0 || hidden <= 0) return 0;
+    const int total = num_tokens * hidden;
+    const int blocks = (total + 255) / 256;
+    moe_init_from_shared_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        shared_down_dev, shared_gate_dev, reinterpret_cast<int32_t*>(dst_moe_out_dev),
+        tok_offset, num_tokens, hidden
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_moe_scatter_add_pairs_dev(
+    const float* down_out_dev,
+    const uint32_t* pair_tok_idx_dev,
+    const float* pair_weights_dev,
+    float* moe_out_dev,
+    int num_pairs,
+    int hidden,
+    void* stream
+) {
+    if (num_pairs <= 0 || hidden <= 0) return 0;
+    const int total = num_pairs * hidden;
+    const int blocks = (total + 255) / 256;
+    moe_scatter_add_pairs_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        down_out_dev, pair_tok_idx_dev, pair_weights_dev, moe_out_dev, num_pairs, hidden
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void moe_csr_add_pairs_kernel(
+    const float* __restrict__ down_out,
+    const uint32_t* __restrict__ active_toks,
+    const uint32_t* __restrict__ tok_offsets,
+    const uint32_t* __restrict__ tok_pairs,
+    const float* __restrict__ tok_weights,
+    int32_t* __restrict__ moe_out,
+    int num_active_toks,
+    int hidden
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((hidden & 3) == 0) {
+        const int h4 = hidden >> 2;
+        const int total4 = num_active_toks * h4;
+        if (idx >= total4) return;
+        const int ai = idx / h4;
+        const int h = idx % h4;
+        const size_t tok = static_cast<size_t>(active_toks[ai]);
+        const uint32_t beg = tok_offsets[ai];
+        const uint32_t end = tok_offsets[ai + 1];
+        int4* dst = reinterpret_cast<int4*>(moe_out + tok * hidden);
+        int4 acc = dst[h];
+        for (uint32_t i = beg; i < end; ++i) {
+            const size_t p = static_cast<size_t>(tok_pairs[i]);
+            const float ws = tok_weights[i] * MOE_FX_SCALE;
+            const float4 v = reinterpret_cast<const float4*>(down_out + p * hidden)[h];
+            acc.x += __float2int_rn(ws * v.x);
+            acc.y += __float2int_rn(ws * v.y);
+            acc.z += __float2int_rn(ws * v.z);
+            acc.w += __float2int_rn(ws * v.w);
+        }
+        dst[h] = acc;
+        return;
+    }
+    const int total = num_active_toks * hidden;
+    if (idx >= total) return;
+    const int ai = idx / hidden;
+    const int h = idx % hidden;
+    const size_t tok = static_cast<size_t>(active_toks[ai]);
+    const uint32_t beg = tok_offsets[ai];
+    const uint32_t end = tok_offsets[ai + 1];
+    int32_t acc = moe_out[tok * hidden + h];
+    for (uint32_t i = beg; i < end; ++i) {
+        const size_t p = static_cast<size_t>(tok_pairs[i]);
+        const float ws = tok_weights[i] * MOE_FX_SCALE;
+        acc += __float2int_rn(ws * down_out[p * hidden + h]);
+    }
+    moe_out[tok * hidden + h] = acc;
+}
+
+extern "C" int phonon_moe_csr_add_pairs_dev(
+    const float* down_out_dev,
+    const uint32_t* active_toks_dev,
+    const uint32_t* tok_offsets_dev,
+    const uint32_t* tok_pairs_dev,
+    const float* tok_weights_dev,
+    float* moe_out_dev,
+    int num_active_toks,
+    int hidden,
+    void* stream
+) {
+    if (num_active_toks <= 0 || hidden <= 0) return 0;
+    const int total = ((hidden & 3) == 0) ? (num_active_toks * (hidden >> 2)) : (num_active_toks * hidden);
+    const int blocks = (total + 255) / 256;
+    moe_csr_add_pairs_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        down_out_dev, active_toks_dev, tok_offsets_dev, tok_pairs_dev, tok_weights_dev,
+        reinterpret_cast<int32_t*>(moe_out_dev), num_active_toks, hidden
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void moe_fixed_to_f32_slice_kernel(
+    const int32_t* __restrict__ src_fixed,
+    size_t src_elem_offset,
+    float* __restrict__ dst_f32,
+    size_t count
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if ((count & 3) == 0 && (src_elem_offset & 3) == 0) {
+        const size_t count4 = count >> 2;
+        if (idx >= count4) return;
+        const int4 v = reinterpret_cast<const int4*>(src_fixed + src_elem_offset)[idx];
+        float4 out;
+        out.x = static_cast<float>(v.x) * MOE_FX_INV_SCALE;
+        out.y = static_cast<float>(v.y) * MOE_FX_INV_SCALE;
+        out.z = static_cast<float>(v.z) * MOE_FX_INV_SCALE;
+        out.w = static_cast<float>(v.w) * MOE_FX_INV_SCALE;
+        reinterpret_cast<float4*>(dst_f32)[idx] = out;
+        return;
+    }
+    if (idx >= count) return;
+    dst_f32[idx] = static_cast<float>(src_fixed[src_elem_offset + idx]) * MOE_FX_INV_SCALE;
+}
+
+extern "C" int phonon_moe_fixed_to_f32_slice_dev(
+    const float* src_fixed_dev,
+    size_t src_elem_offset,
+    float* dst_f32_dev,
+    size_t count,
+    void* stream
+) {
+    if (count == 0) return 0;
+    const size_t work = ((count & 3) == 0 && (src_elem_offset & 3) == 0) ? (count >> 2) : count;
+    const int blocks = static_cast<int>((work + 255) / 256);
+    moe_fixed_to_f32_slice_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const int32_t*>(src_fixed_dev), src_elem_offset, dst_f32_dev, count
+    );
+    return static_cast<int>(cudaGetLastError());
+}
