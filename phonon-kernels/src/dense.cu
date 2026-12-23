@@ -402,6 +402,7 @@ __global__ void router_topk_softmax_kernel(
     const int lane = tid & 31;
     const float* row = logits + static_cast<size_t>(tok) * num_experts;
 
+    __shared__ float s_sum[256];
     __shared__ float s_wval[8];
     __shared__ int s_widx[8];
     __shared__ float s_scalar;
@@ -431,25 +432,18 @@ __global__ void router_topk_softmax_kernel(
     __syncthreads();
     const float max_v = s_scalar;
 
-    // 2. Warp-shuffle block sum of exp(v - max_v) (2 barriers vs 8)
+    // 2. Exact binary-tree sum of exp(v - max_v) (preserves bit-exact FP32 softmax normalization)
     float ex = (tid < num_experts) ? expf(v - max_v) : 0.0f;
-    float sv = ex;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        sv += __shfl_down_sync(0xffffffffu, sv, off);
-    }
-    if (lane == 0) s_wval[warp_id] = sv;
+    s_sum[tid] = ex;
     __syncthreads();
-    if (warp_id == 0) {
-        float wv = (lane < 8) ? s_wval[lane] : 0.0f;
-        #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
-            wv += __shfl_down_sync(0xffffffffu, wv, off);
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) {
+            s_sum[tid] += s_sum[tid + st];
         }
-        if (lane == 0) s_scalar = 1.0f / wv;
+        __syncthreads();
     }
-    __syncthreads();
-    float my_prob = (tid < num_experts) ? (ex * s_scalar) : -1.0f;
+    const float inv_sum = 1.0f / s_sum[0];
+    float my_prob = (tid < num_experts) ? (ex * inv_sum) : -1.0f;
 
     // 3. Top-k via warp-shuffle argmax (2 barriers/iter vs 8, exact tie-breaking)
     for (int k = 0; k < top_k; ++k) {
@@ -1335,7 +1329,8 @@ extern "C" int phonon_router_topk_softmax_dev(
         num_experts <= 0 || num_experts > 256 || top_k <= 0 || top_k > 16) {
         return 1;
     }
-    router_topk_softmax_kernel<<<t, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    launch_pdl(
+        router_topk_softmax_kernel, dim3(t), dim3(256), 0, static_cast<cudaStream_t>(stream),
         logits_dev, out_ids_dev, out_weights_dev, t, num_experts, top_k, norm_topk_prob
     );
     return static_cast<int>(cudaGetLastError());
