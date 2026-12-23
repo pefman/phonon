@@ -41,6 +41,10 @@ pub const DFLASH2_COOLDOWN_MAX: usize = 128;
 pub const DFLASH2_COOLDOWN_WARM_TAPS: usize = 2;
 /// Fallback AL threshold before any T=1 baseline step has been timed on this engine.
 pub const DFLASH2_INITIAL_MIN_AL: f64 = 2.60;
+/// Default draft vocab shortlist size (contiguous BPE frequency prefix 0..N).
+/// Cuts draft lm_head + top-K bandwidth ~3.8x with zero extra VRAM; widens automatically
+/// to full vocab if non-special target tokens outside the shortlist are emitted.
+pub const DFLASH2_DEFAULT_SHORTLIST: usize = 65_536;
 
 /// Cumulative statistics for DFlash 2 speculative decoding.
 #[derive(Debug, Clone, Default)]
@@ -221,6 +225,10 @@ pub struct SoloDFlashState {
     pub cur_block: usize,
     /// Consecutive full-acceptance steps used to widen cur_block.
     pub wide_streak: usize,
+    /// Active draft vocab shortlist limit (0 = use runtime default; widens to full vocab on OOB tokens).
+    pub draft_vocab_limit: usize,
+    /// Consecutive non-special emitted tokens outside draft_vocab_limit.
+    pub shortlist_oob_streak: usize,
 }
 
 impl SoloDFlashState {
@@ -239,6 +247,8 @@ impl SoloDFlashState {
             is_probe: false,
             cur_block: 0,
             wide_streak: 0,
+            draft_vocab_limit: 0,
+            shortlist_oob_streak: 0,
         }
     }
 }
@@ -337,8 +347,10 @@ pub struct DFlash2Runtime {
     pub early_done_ev: CudaEvent,
     pub early_tap_in_flight: bool,
     pub early_tap_end_pos: usize,
-    pub draft_graphs: HashMap<(usize, usize), CudaGraphExec>,
+    pub draft_graphs: HashMap<(usize, usize, usize), CudaGraphExec>,
     pub use_cuda_graphs: bool,
+    /// Configured default shortlist size (0 = disabled, use full vocab).
+    pub default_shortlist: usize,
     /// Saved (qkv, a, b) for tokens 0..T during out-of-place verify for in-place commit (~7.8 MiB).
     pub gdn_replay_qkv: Vec<Option<DeviceBuf>>,
     pub gdn_replay_a: Vec<Option<DeviceBuf>>,
@@ -413,6 +425,10 @@ impl DFlash2Runtime {
         let taps_ready_ev = create_event().map_err(map_err)?;
         let early_done_ev = create_event().map_err(map_err)?;
         let use_cuda_graphs = std::env::var("PHONON_CUDA_GRAPHS").ok().as_deref() != Some("0");
+        let default_shortlist = std::env::var("PHONON_DFLASH_SHORTLIST")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DFLASH2_DEFAULT_SHORTLIST);
         let final_out_dev = alloc_bytes(max_b * h * 4).map_err(map_err)?;
         let mask_hidden_dev = alloc_bytes(max_m * h * 4).map_err(map_err)?;
         let verify_logits_dev = alloc_bytes(max_b * vocab_size * 4).map_err(map_err)?;
@@ -507,6 +523,7 @@ impl DFlash2Runtime {
             early_tap_end_pos: 0,
             draft_graphs: HashMap::new(),
             use_cuda_graphs,
+            default_shortlist,
             gdn_replay_qkv,
             gdn_replay_a,
             gdn_replay_b,
@@ -636,7 +653,7 @@ impl DFlash2Runtime {
         p_slice[4..8].copy_from_slice(&(min_valid_pos as i32).to_le_bytes());
         p_slice[8..12].copy_from_slice(&(anchor_id as i32).to_le_bytes());
 
-        let key = (q_len, ctx_len);
+        let key = (q_len, ctx_len, vocab_size);
         if self.use_cuda_graphs && self.draft_graphs.contains_key(&key) {
             let exec = self.draft_graphs.get(&key).unwrap();
             graph_launch(exec, stream).map_err(map_err)?;

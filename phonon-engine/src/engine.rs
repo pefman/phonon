@@ -4905,11 +4905,32 @@ impl Engine {
 
         let td = Instant::now();
         let start_pos = self.slots[slot_id].pos_cursor;
+        let draft_vocab = {
+            let df = self.dflash.as_ref().unwrap();
+            if state.draft_vocab_limit == 0 {
+                state.draft_vocab_limit = if df.default_shortlist > 0 {
+                    df.default_shortlist.min(vocab_size)
+                } else {
+                    vocab_size
+                };
+            }
+            if (last_emitted as usize) >= state.draft_vocab_limit
+                && (last_emitted as usize) < 248_000
+            {
+                state.shortlist_oob_streak += 1;
+                if state.shortlist_oob_streak >= 2 {
+                    state.draft_vocab_limit = vocab_size;
+                }
+            } else {
+                state.shortlist_oob_streak = 0;
+            }
+            state.draft_vocab_limit
+        };
         let draft_out = {
             let lm_head = self
                 .vram_mats
                 .get(&self.reg.lm_head)
-                .ok_or_else(|| EngineError::Invalid("missing lm_head mat".into()))?;
+                .ok_or_else(|| EngineError::Invalid("lm_head not in VRAM for DFlash 2".into()))?;
             let chain = self.chain_ws.as_ref().unwrap();
             let df = self.dflash.as_mut().unwrap();
             df.draft_block(
@@ -4920,7 +4941,7 @@ impl Engine {
                 start_pos,
                 state.kv_valid_start,
                 lm_head,
-                vocab_size,
+                draft_vocab,
                 &chain.stream,
             )?
         };
@@ -5110,6 +5131,20 @@ impl Engine {
             .dflash
             .as_ref()
             .is_some_and(|df| df.verify_ms_samples[verify_t] <= 1);
+
+        if state.draft_vocab_limit < vocab_size {
+            for &(tid, _, _) in &emitted {
+                if (tid as usize) >= state.draft_vocab_limit && (tid as usize) < 248_000 {
+                    state.shortlist_oob_streak += 1;
+                    if state.shortlist_oob_streak >= 2 {
+                        state.draft_vocab_limit = vocab_size;
+                        break;
+                    }
+                } else {
+                    state.shortlist_oob_streak = 0;
+                }
+            }
+        }
 
         stats.draft_steps += 1;
         stats.draft_tokens_proposed += k;
