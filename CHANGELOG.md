@@ -4,18 +4,39 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-23
+
+### Added
+- Standard quality evaluation harnesses (`cargo xtask eval` for fixed GSM8K-500 and MMLU-1140 subsets; `cargo xtask golden-g24` and `scripts/capture_golden_g24.py` for 24-prompt × 128-token top-20 logprob golden grading) with pre-registered thresholds in `docs/TESTING.md`.
+- CI now runs `cargo clippy`, verifies embedded `sm_120` cubins via `cuobjdump`, compiles all GPU crate tests (`--no-run`), and runs host-only pure-logic tests inside `phonon-engine` and `phonon-server`.
+- **Community benchmark submissions** (`scripts/bench.py --submit`, profile `community-1`, schema `phonon-community-bench/1`): runs the fixed standard + batching benchmark profile plus three output-correctness checks (30 Q2 tasks, 3/3 DFlash on/off identity, and 6-prompt reference prefix check), prints the allowlisted JSON for review, and writes a submission under `benchmarks/community/<gpu-slug>/`.
+- Configuration-aware community reference-prefix verification (comparing `all-vram` and `offloaded` expert placements separately), automated PR validation (`.github/workflows/community-bench.yml`), validator (`scripts/community_validate.py`), aggregated table generator (`scripts/community_table.py` -> `benchmarks/community/README.md`), contributor guide (`CONTRIBUTING.md`), and initial community submissions for RTX 5080 16 GB and RTX 5090 32 GB.
+- Separate timestamped server logs under `logs/server/` for test and benchmark runs (`scripts/logrun.sh`, `scripts/bench.py`, `tests/harness/run_harness.py`), keeping server output out of `logs/test-runs.log`.
+
 ### Changed
+- **Decode and DFlash 2 performance optimizations** (DFlash 2 remains on by default):
+  - High-occupancy PDL-chained FP8 hyper-connection decode kernels, 128-bit vectorized loads with Split-K=2 `gate_up` and PDL for NVFP4 MoE decode, fused GDN/QSA INT8 projections, multi-row shared expert, and shared-KV multi-query GQA (`T=1..8`) with device-scalar `start_pos`.
+  - Overlapped ready VRAM expert execution with LRU PCIe H2D transfers during multi-token decode, plus scan-resistant fast-decay 2-bit LFU-LRU expert residency in `ExpertPool`.
+  - Fused INT8 `lm_head` + online-softmax `argmax_top5`, bounded `stream_sync_poll` spin, and CUDA-graphed `draft_block` with mapped device parameters.
+  - Device-side zero-sync MoE decode planner and full-model CUDA graphs (`T=1..8`) when all experts fit in VRAM, alongside full-layer `T=1..8` verify CUDA graphs (including QSA) on offloaded tiers.
+  - Confidence-based adaptive DFlash 2 verify window (`T=1..8`, dynamic block `4 -> 6 -> 8` with `b=4` floor), adaptive 64K draft vocab shortlist, overlapped drafter tap KV commit on a dedicated early CUDA stream, and immediate safety abort on catastrophic first verify step (`>1.75x` `T=1` cost).
+  - Reduced DFlash 2 VRAM overhead via out-of-place split-column GDN verify with in-place commit (`-62 MiB`) and capped prefill tap capture buffer at 64 tokens (`-17.5 MiB`).
 - Faster cold and warm model startup (`phonon serve` / engine loader): expert weights now stream in sequential file order with `posix_fadvise` into a single THP-backed pinned host arena (`MADV_HUGEPAGE` + `cudaHostRegister`) overlapped with GPU uploads, cutting major page faults ~67x (11,800 -> 175), warm startup from 7.01 s to 5.86 s (-16%), and cold startup after page-cache drop from 10.54 s to 9.71 s (-8%) with unchanged decode speed.
+- Documented installation now uses `cargo install --path phonon-cli --root .` (installing `./bin/phonon`), and README, docs, and benchmark scripts reference `bin/phonon` instead of `target/release/phonon`.
+- `--tokenizer` is optional across CLI subcommands and `xtask` tools (defaulting to `tokenizer.json` next to `--model`).
 - `phonon convert` now defaults to the Format v2 (`--profile compact`) profile instead of `--profile v1` (`--profile v1` remains available for legacy packs).
 - `phonon verify` now recomputes and checks `pack_id` (BLAKE3-128 over the canonical header JSON) in addition to section dual hashes, bounds, and canonical header serialization.
 - Clarified Format v2 spec (`docs/spec/phonon-format-v2.md`) on drafter codebook host-RAM pinning by tensor name (preserving v2.0.0 pack compatibility) and the explicit `1.0` default for `output_multiplier`.
 
-### Added
-- Standard quality evaluation harnesses (`cargo xtask eval` for fixed GSM8K-500 and MMLU-1140 subsets; `cargo xtask golden-g24` and `scripts/capture_golden_g24.py` for 24-prompt × 128-token top-20 logprob golden grading) with pre-registered thresholds in `docs/TESTING.md`.
-- CI now runs `cargo clippy`, verifies embedded `sm_120` cubins via `cuobjdump`, compiles all GPU crate tests (`--no-run`), and runs 28 `host_`-prefixed pure-logic tests inside `phonon-engine` and `phonon-server`.
-- **Community benchmark submissions** (`scripts/bench.py --submit`, profile `community-1`, schema `phonon-community-bench/1`): runs the fixed standard + batching benchmark profile plus three output-correctness checks (30 Q2 tasks, 3/3 DFlash on/off identity, and 6-prompt reference prefix check), prints the allowlisted JSON for review, and writes a submission under `benchmarks/community/<gpu-slug>/`.
-- Automated community benchmark PR validation workflow (`.github/workflows/community-bench.yml`), validator (`scripts/community_validate.py`), aggregated table generator (`scripts/community_table.py` -> `benchmarks/community/README.md`), and contributor guide (`CONTRIBUTING.md`).
-- Separate timestamped server logs under `logs/server/` for test and benchmark runs (`scripts/logrun.sh`, `scripts/bench.py`, `tests/harness/run_harness.py`), keeping server output out of `logs/test-runs.log`.
+### Fixed
+- Lossless Leviathan rejection sampling (`min(1, p/q)`) for DFlash 2 when `temperature > 0`, preserving the exact target distribution under stochastic sampling.
+- `dflash2_e2e` integration test now honors `PHONON_TOKENIZER` and `PHONON_PACK` environment variables.
+
+### Performance
+Reference machine: RTX 5080 16 GB, 64 GB DDR4, default flags, standard suite ([log](docs/benchmarks/v2.1.0-standard-2026-12-23.md)). Compared with 2.0.0:
+- Decode (`tg128`): 121.5 -> 152.7 tok/s (+26%). Decode at 8K depth (`tg128@d8192`): 104.7 -> 126.6 tok/s (+21%). Chat 1K/256: 109.1 -> 141.3 tok/s (+29%).
+- Prefill: `pp512` 1,678 -> 1,804 tok/s, `pp2048` 3,340 -> 3,498 tok/s, `pp8192` 3,319 -> 3,433 tok/s. Time to first token for a 1K prompt: 388.5 -> 371.3 ms.
+- Load to first token: 8.22 -> 6.68 s (-19%).
 
 ## [2.0.0] - 2026-12-22
 
@@ -117,6 +138,7 @@ First stable release. No engine change since 0.6.0.
 ### Added
 - Phonon format v1 spec and the `ph` pack tool (`convert`, `inspect`, `verify`): byte-reproducible, dual-hashed packs. Full conversion of nvidia/Qwen4-35B-A3B-NVFP4 in 89 s.
 
-[Unreleased]: https://github.com/pefman/phonon/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/pefman/phonon/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/pefman/phonon/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/pefman/phonon/releases/tag/v2.0.0
 [1.0.0]: https://github.com/pefman/phonon/releases/tag/v1.0.0
