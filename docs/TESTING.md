@@ -160,9 +160,9 @@ Every release candidate is compared paired against the v2.0.0 baseline on the sa
 
 | Gate | Command | Pass rule |
 |---|---|---|
-| **GSM8K-500** | `cargo xtask eval --model <pack> --tokenizer <dir> --suite gsm8k500 --baseline <json>` | Paired accuracy Δ ≥ **−3.0 pp** |
-| **MMLU-1140** | `cargo xtask eval --model <pack> --tokenizer <dir> --suite mmlu1140 --baseline <json>` | Paired accuracy Δ ≥ **−2.0 pp** |
-| **G-24 golden** | `cargo xtask golden-g24 --trace <dir> --model <pack> --tokenizer <dir>` | Teacher-forced top-1 ≥ **93.0%** overall, ≥ **90.0%** per domain, median first-divergence ≥ **16** tokens |
+| **GSM8K-500** | `cargo xtask eval --model <pack> --suite gsm8k500 --baseline <json>` | Paired accuracy Δ ≥ **−3.0 pp** |
+| **MMLU-1140** | `cargo xtask eval --model <pack> --suite mmlu1140 --baseline <json>` | Paired accuracy Δ ≥ **−2.0 pp** |
+| **G-24 golden** | `cargo xtask golden-g24 --trace <dir> --model <pack>` | Teacher-forced top-1 ≥ **93.0%** overall, ≥ **90.0%** per domain, median first-divergence ≥ **16** tokens |
 | **Q1 / Q2** | `cargo xtask quality ...` | Unchanged (KLD ≤ 0.052, top-1 ≥ 93.5%, PPL ratio ≤ 1.010; Q2 ≥ v1 − 1) |
 
 - Fixed item ID lists are committed in `tests/eval/gsm8k-500.json` and `tests/eval/mmlu-1140.json` (sorted by `SHA-256(item_id + "phonon-eval-1")`).

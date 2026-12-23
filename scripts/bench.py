@@ -860,7 +860,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--bin", default=str(REPO_ROOT / "target" / "release" / "phonon"), help="Path to phonon (or phonon-server) binary")
+    p.add_argument("--bin", default=str(REPO_ROOT / "bin" / "phonon"), help="Path to phonon (or phonon-server) binary")
     p.add_argument("--server-bin", help="Explicit server binary path (optional; auto-detected from --bin)")
     p.add_argument("--model", required=True, help="Path to .phonon model pack")
     p.add_argument("--tokenizer", help="Tokenizer directory (optional if tokenizer.json is next to model)")

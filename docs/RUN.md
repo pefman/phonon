@@ -5,9 +5,8 @@ Everything runs through one program, `phonon`. The engine commands are `phonon s
 ## Server: `phonon serve`
 
 ```bash
-./target/release/phonon serve \
-  --model qwen4-35b-a3b-nvfp4-v1-phonon/qwen4-35b-a3b-nvfp4.phonon \
-  --tokenizer qwen4-35b-a3b-nvfp4-v1-phonon \
+./bin/phonon serve \
+  --model qwen4-35b-a3b-nvfp4-v2-phonon/qwen4-35b-a3b-nvfp4-v2.phonon \
   --context 131072 --port 8080
 ```
 
@@ -37,8 +36,8 @@ The server also takes the tiering flags (`--vram-reserve`, `--max-vram`, `--ram-
 ## CLI: `phonon chat` and `phonon run`
 
 ```bash
-./target/release/phonon run --model <pack.phonon> "Explain what a phonon is."   # one-shot greedy
-./target/release/phonon chat --model <pack.phonon> --max-tokens 256              # raw-prompt REPL
+./bin/phonon run --model <pack.phonon> "Explain what a phonon is."   # one-shot greedy
+./bin/phonon chat --model <pack.phonon> --max-tokens 256              # raw-prompt REPL
 ```
 
 | Flag | Default | Meaning |

@@ -404,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
             "  --model a.phonon,b.phonon --env-axis PHONON_MAX_VRAM=12G,16G\n"
         ),
     )
-    p.add_argument("--bin", default=str(REPO_ROOT / "target/release/phonon"), help="phonon binary (default: target/release/phonon)")
+    p.add_argument("--bin", default=str(REPO_ROOT / "bin/phonon"), help="phonon binary (default: bin/phonon)")
     p.add_argument("--server-bin", help="Explicit server binary (optional)")
     p.add_argument("--model", required=True, help="Model pack axis; comma-separate packs to compare them")
     p.add_argument("--tokenizer", help="Tokenizer directory (optional if tokenizer.json is next to the pack)")

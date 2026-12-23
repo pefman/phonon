@@ -698,7 +698,7 @@ pub fn run_eval(repo_root: &Path, args: &[String]) -> Result<(), String> {
     let mut out_path: Option<PathBuf> = None;
     let mut baseline_path: Option<PathBuf> = None;
     let mut concurrency: usize = 4;
-    let mut phonon_bin = repo_root.join("target/release/phonon");
+    let mut phonon_bin = repo_root.join("bin/phonon");
 
     let mut i = 0;
     while i < args.len() {
@@ -755,7 +755,7 @@ pub fn run_eval(repo_root: &Path, args: &[String]) -> Result<(), String> {
         ));
     }
     let model = model.ok_or("xtask eval requires --model <pack.phonon>")?;
-    let tokenizer = tokenizer.ok_or("xtask eval requires --tokenizer <dir>")?;
+    let tokenizer = phonon_engine::tokenizer::resolve_tokenizer_dir(tokenizer.as_deref(), &model)?;
     ensure_datasets(repo_root, &cache_dir, &suite)?;
 
     let mut report = serde_json::Map::new();
@@ -895,7 +895,7 @@ pub fn run_golden_g24(args: &[String]) -> Result<(), String> {
 
     let trace_dir = trace_dir.ok_or("golden-g24 requires --trace <dir>")?;
     let model = model.ok_or("golden-g24 requires --model <pack.phonon>")?;
-    let tokenizer = tokenizer.ok_or("golden-g24 requires --tokenizer <dir>")?;
+    let tokenizer = phonon_engine::tokenizer::resolve_tokenizer_dir(tokenizer.as_deref(), &model)?;
 
     let trace_path = trace_dir.join("trace.json");
     let trace: Value = serde_json::from_str(

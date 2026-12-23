@@ -18,10 +18,10 @@ The CUDA kernels in `phonon-kernels` are compiled by `build.rs` with `nvcc`, so 
 ```bash
 git clone https://github.com/pefman/phonon.git
 cd phonon
-cargo build --release
+cargo install --path phonon-cli --root .
 ```
 
-This produces `target/release/phonon`, the one program you need:
+This builds in release mode and installs `./bin/phonon`, the one program you need (developers working on the workspace can still run `cargo build --release` to build into `target/release/phonon`):
 
 | Command | Purpose |
 |---|---|
@@ -45,9 +45,9 @@ Either download the ready-made pack (see the README quick start), or convert the
 
 ```bash
 # <source-dir> is a local copy of nvidia/Qwen4-35B-A3B-NVFP4 (safetensors + hf_quant_config.json)
-./target/release/phonon convert <source-dir> qwen4-35b-a3b-nvfp4.phonon
-./target/release/phonon inspect qwen4-35b-a3b-nvfp4.phonon
-./target/release/phonon verify  qwen4-35b-a3b-nvfp4.phonon --sample 8
+./bin/phonon convert <source-dir> qwen4-35b-a3b-nvfp4.phonon
+./bin/phonon inspect qwen4-35b-a3b-nvfp4.phonon
+./bin/phonon verify  qwen4-35b-a3b-nvfp4.phonon --sample 8
 ```
 
 `phonon convert` verifies the fresh pack and writes its quality card next to it (see below). Conversion is deterministic: the same source produces byte-identical packs. The format is specified in [spec/phonon-format-v1.md](spec/phonon-format-v1.md).

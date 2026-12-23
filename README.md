@@ -22,18 +22,17 @@ A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-wri
 Grab the ready-made pack from Hugging Face ([model card](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v2-phonon)) instead of converting it yourself:
 
 ```bash
-# 1. Clone and build Phonon
+# 1. Clone and build Phonon (installs ./bin/phonon)
 git clone https://github.com/pefman/phonon.git
 cd phonon
-cargo build --release
+cargo install --path phonon-cli --root .
 
 # 2. Download the pack (~31 GiB) and tokenizer
 hf download pefman/qwen4-35b-a3b-nvfp4-v2-phonon --local-dir qwen4-35b-a3b-nvfp4-v2-phonon
 
 # 3. Start the OpenAI-compatible server (128K context)
-./target/release/phonon serve \
+./bin/phonon serve \
   --model qwen4-35b-a3b-nvfp4-v2-phonon/qwen4-35b-a3b-nvfp4-v2.phonon \
-  --tokenizer qwen4-35b-a3b-nvfp4-v2-phonon \
   --context 131072 --port 8080
 ```
 
@@ -44,20 +43,20 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.
 Linux. Rust. Everything runs through one program, `phonon`, with the subcommands `serve`, `chat`, `run`, `convert`, `inspect`, `verify` and `card` (`phonon --help`). The converter is host-only. GPU tests need CUDA and an sm_120 card (RTX 50-series).
 
 ```bash
-cargo build --release
+cargo install --path phonon-cli --root .
 
 # Convert, inspect, and verify a Phonon format v2 pack (.phonon)
-./target/release/phonon convert <source-dir> qwen4-35b-a3b-nvfp4-v2.phonon --profile compact --drafter <drafter-dir>
-./target/release/phonon inspect qwen4-35b-a3b-nvfp4-v2.phonon
-./target/release/phonon verify qwen4-35b-a3b-nvfp4-v2.phonon --sample 8
-./target/release/phonon card qwen4-35b-a3b-nvfp4-v2.phonon        # quality card (also written by convert)
+./bin/phonon convert <source-dir> qwen4-35b-a3b-nvfp4-v2.phonon --profile compact --drafter <drafter-dir>
+./bin/phonon inspect qwen4-35b-a3b-nvfp4-v2.phonon
+./bin/phonon verify qwen4-35b-a3b-nvfp4-v2.phonon --sample 8
+./bin/phonon card qwen4-35b-a3b-nvfp4-v2.phonon        # quality card (also written by convert)
 
-# Run one-shot generation, interactive REPL, or OpenAI-compatible server (--model is required)
+# Run one-shot generation, interactive REPL, or OpenAI-compatible server (--model is required;
+# --tokenizer defaults to the pack's directory and is only needed if tokenizer.json lives elsewhere)
 PACK=qwen4-35b-a3b-nvfp4-v2-phonon/qwen4-35b-a3b-nvfp4-v2.phonon
-TOK=qwen4-35b-a3b-nvfp4-v2-phonon
-./target/release/phonon run --model $PACK --tokenizer $TOK "Explain what a phonon is."
-./target/release/phonon chat --model $PACK --tokenizer $TOK --max-tokens 256
-./target/release/phonon serve --model $PACK --tokenizer $TOK --port 8080 --context 131072 --thinking on  # or --thinking off / PHONON_THINKING=off
+./bin/phonon run --model $PACK "Explain what a phonon is."
+./bin/phonon chat --model $PACK --max-tokens 256
+./bin/phonon serve --model $PACK --port 8080 --context 131072 --thinking on  # or --thinking off / PHONON_THINKING=off
 ```
 
 The source checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (Apache 2.0). Weights are not in this repository. The converted format v2 pack is 31.27 GiB (including the DFlash 2 drafter) and is available ready-made on [Hugging Face](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v2-phonon).

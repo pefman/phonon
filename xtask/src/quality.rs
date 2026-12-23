@@ -576,7 +576,7 @@ struct DomainStats {
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut v1_pack = PathBuf::from("models/packs/qwen4-35b-a3b-nvfp4.phonon");
     let mut v2_pack = PathBuf::from("models/packs/qwen4-35b-a3b-nvfp4-v2.phonon");
-    let mut tokenizer = PathBuf::from("models/source/nvfp4-official/tokenizer-compat");
+    let mut tokenizer: Option<PathBuf> = None;
     let mut suite_path = PathBuf::from("tests/quality/prompts.json");
     let mut ref_cache_path = PathBuf::from("target/quality-v1-ref.json");
     let mut tasks_path = PathBuf::from("tests/quality/tasks.json");
@@ -598,7 +598,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "--tokenizer" => {
                 i += 1;
-                tokenizer = PathBuf::from(args.get(i).ok_or("--tokenizer needs dir")?);
+                tokenizer = Some(PathBuf::from(args.get(i).ok_or("--tokenizer needs dir")?));
             }
             "--suite" => {
                 i += 1;
@@ -686,6 +686,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         (None, None, None)
     };
+
+    let tokenizer =
+        match phonon_engine::tokenizer::resolve_tokenizer_dir(tokenizer.as_deref(), &v2_pack) {
+            Ok(dir) => dir,
+            Err(e) if tokenizer.is_none() => {
+                let dev_default = PathBuf::from("models/source/nvfp4-official/tokenizer-compat");
+                if dev_default.join("tokenizer.json").is_file() {
+                    dev_default
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        };
 
     if (run_q1 && ref_cache.is_none()) || (run_q2 && tasks_ref_cache.is_none()) {
         eprintln!(

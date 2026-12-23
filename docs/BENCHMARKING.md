@@ -42,14 +42,14 @@ Pass `--suite extended` to add:
 Ensure the GPU is otherwise idle (check with `nvidia-smi`). Log every run with `scripts/logrun.sh`:
 
 ```bash
-cargo build --release
+cargo install --path phonon-cli --root .
 
 # Correctness first: the golden suite must pass before speed counts
 scripts/logrun.sh "golden" cargo run --release -p xtask -- golden --kv-cache nvfp4 --model <pack.phonon>
 
 # Standard suite (writes docs/benchmarks/<label>.md and .json)
 scripts/logrun.sh "bench vX.Y.Z" python3 scripts/bench.py \
-  --bin ./target/release/phonon \
+  --bin ./bin/phonon \
   --suite standard \
   --label vX.Y.Z-standard-$(date +%Y-%m-%d) \
   --model <pack.phonon> \
@@ -57,7 +57,7 @@ scripts/logrun.sh "bench vX.Y.Z" python3 scripts/bench.py \
 
 # Extended suite
 scripts/logrun.sh "bench vX.Y.Z ext" python3 scripts/bench.py \
-  --bin ./target/release/phonon \
+  --bin ./bin/phonon \
   --suite extended \
   --label vX.Y.Z-extended-$(date +%Y-%m-%d) \
   --model <pack.phonon> \
@@ -67,7 +67,7 @@ scripts/logrun.sh "bench vX.Y.Z ext" python3 scripts/bench.py \
 To benchmark the support floor, pass the caps from [TIERING.md](TIERING.md):
 
 ```bash
-python3 scripts/bench.py --bin ./target/release/phonon --suite standard \
+python3 scripts/bench.py --bin ./bin/phonon --suite standard \
   --label vX.Y.Z-floor --model <pack.phonon> \
   --extra-env PHONON_MAX_VRAM=12G --extra-env PHONON_MAX_RAM=16G
 ```
@@ -116,7 +116,7 @@ python3 scripts/sweep.py --model <pack.phonon> --serve-flag 'dflash-block=4,5,6,
 python3 scripts/sweep.py --model <pack.phonon> --context 16k,64k --full --name context-full
 ```
 
-Results go to `docs/benchmarks/sweeps/<date>-<name>.md` and `.json`. Use `--bin` for a binary other than `target/release/phonon`, `--tokenizer` when `tokenizer.json` is not next to the pack, and `--extra-env KEY=VAL` for a fixed environment variable. `scripts/bench.py --serve-arg` passes extra arguments to the server the same way.
+Results go to `docs/benchmarks/sweeps/<date>-<name>.md` and `.json`. Use `--bin` for a binary other than `bin/phonon`, `--tokenizer` when `tokenizer.json` is not next to the pack, and `--extra-env KEY=VAL` for a fixed environment variable. `scripts/bench.py --serve-arg` passes extra arguments to the server the same way.
 
 Offline tests (no GPU required): `scripts/test-sweep.sh`.
 
@@ -140,7 +140,7 @@ scripts/cloudbench.py --gpu "RTX 5070" --max-price 0.5 --max-minutes 90 --ref ma
 
 - **Offers:** single Blackwell GPUs Phonon supports (RTX 50-series, RTX PRO 6000 Blackwell; compute capability 12.0), at least 64 GB system RAM, 120 GB disk and CUDA 12.8. Ranked by download speed first, then price. Default price cap $1/h (`--max-price`).
 - **Approval:** the script prints the chosen offer (GPU, VRAM, RAM, download speed, $/h, estimated and maximum cost) and rents only after you type `yes` in a terminal. There is no flag to skip this.
-- **On the instance:** clones the public repository at `--ref`, runs `cargo build --release`, downloads the model pack from Hugging Face at a pinned revision, and runs `scripts/bench.py --suite standard` (override with `--bench-cmd`).
+- **On the instance:** clones the public repository at `--ref`, runs `cargo install --path phonon-cli --root . --locked`, downloads the model pack from Hugging Face at a pinned revision, and runs `scripts/bench.py --suite standard` (override with `--bench-cmd`).
 - **Results:** copied to `docs/benchmarks/cloud/<date>-<gpu>/`: the benchmark Markdown + JSON output, `hardware.txt` (GPU, driver, PCIe link, CPU, RAM, disk, CUDA) and `offer.json`.
 - **Cleanup:** the instance is destroyed when the run ends, fails, is interrupted (Ctrl-C, SIGTERM) or hits `--max-minutes` (default 120). The script prints the destroy confirmation; if destroying fails it prints a warning to remove the instance by hand.
 

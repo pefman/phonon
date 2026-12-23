@@ -1,5 +1,8 @@
 # ── Rust / Cargo ──────────────────────────────────────────────
 /target/
+/bin/
+/.crates.toml
+/.crates2.json
 # NOTE: Cargo.lock is intentionally COMMITTED — phonon ships binaries (bp, engine CLI, server).
 
 # ── CUDA / native build artifacts ─────────────────────────────

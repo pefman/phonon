@@ -78,7 +78,7 @@ fn bench_cmd(args: &[String]) -> ExitCode {
     let mut engine_mode = false;
     let mut trace_dir = golden::default_trace_dir(&root);
     let mut pack_path = root.join("models/packs/qwen4-35b-a3b-nvfp4.phonon");
-    let mut tok_dir = root.join("models/source/nvfp4-official/tokenizer-compat");
+    let mut tok_dir: Option<PathBuf> = None;
     let mut kv_mode = KvMode::Nvfp4;
     let mut warmups = 3usize;
     let mut runs = 5usize;
@@ -132,7 +132,7 @@ fn bench_cmd(args: &[String]) -> ExitCode {
                 i += 2;
             }
             ("--tokenizer", Some(v)) => {
-                tok_dir = PathBuf::from(v);
+                tok_dir = Some(PathBuf::from(v));
                 i += 2;
             }
             ("--kv-cache", Some(v)) => match parse_kv_mode(v) {
@@ -175,6 +175,13 @@ fn bench_cmd(args: &[String]) -> ExitCode {
 
     let out = out.unwrap_or_else(|| root.join("docs/benchmarks"));
     let res = if engine_mode {
+        let tok_dir = match resolve_xtask_tokenizer(tok_dir.as_deref(), &pack_path, &root) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("xtask bench: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         bench::write_engine_entry(
             &root, &out, &label, &trace_dir, &pack_path, &tok_dir, kv_mode, warmups, runs,
             &full_opts,
@@ -198,7 +205,7 @@ fn golden_cmd(args: &[String]) -> ExitCode {
     let root = repo_root();
     let mut trace_dir = golden::default_trace_dir(&root);
     let mut pack_path = root.join("models/packs/qwen4-35b-a3b-nvfp4.phonon");
-    let mut tok_dir = root.join("models/source/nvfp4-official/tokenizer-compat");
+    let mut tok_dir: Option<PathBuf> = None;
     let mut kv_mode = KvMode::Nvfp4;
 
     let mut i = 0;
@@ -213,7 +220,7 @@ fn golden_cmd(args: &[String]) -> ExitCode {
                 i += 2;
             }
             ("--tokenizer", Some(v)) => {
-                tok_dir = PathBuf::from(v);
+                tok_dir = Some(PathBuf::from(v));
                 i += 2;
             }
             ("--kv-cache", Some(v)) => match parse_kv_mode(v) {
@@ -234,6 +241,13 @@ fn golden_cmd(args: &[String]) -> ExitCode {
         }
     }
 
+    let tok_dir = match resolve_xtask_tokenizer(tok_dir.as_deref(), &pack_path, &root) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("xtask golden: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     match golden::run_golden(&root, &trace_dir, &pack_path, &tok_dir, kv_mode) {
         Ok(report) => {
             report.print_summary();
@@ -247,6 +261,25 @@ fn golden_cmd(args: &[String]) -> ExitCode {
             eprintln!("xtask golden: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn resolve_xtask_tokenizer(
+    explicit: Option<&std::path::Path>,
+    model: &std::path::Path,
+    root: &std::path::Path,
+) -> Result<PathBuf, String> {
+    match phonon_engine::tokenizer::resolve_tokenizer_dir(explicit, model) {
+        Ok(dir) => Ok(dir),
+        Err(e) if explicit.is_none() => {
+            let dev_default = root.join("models/source/nvfp4-official/tokenizer-compat");
+            if dev_default.join("tokenizer.json").is_file() {
+                Ok(dev_default)
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
     }
 }
 

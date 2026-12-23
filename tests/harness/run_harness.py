@@ -27,7 +27,7 @@ if os.environ.get("PHONON_SERVER_BIN") and not os.environ.get("PHONON_BIN"):
     SERVER_BIN = Path(os.environ["PHONON_SERVER_BIN"])
     SERVER_ARGS: list[str] = []
 else:
-    SERVER_BIN = Path(os.environ.get("PHONON_BIN", REPO_ROOT / "target/release/phonon"))
+    SERVER_BIN = Path(os.environ.get("PHONON_BIN", REPO_ROOT / "bin/phonon"))
     SERVER_ARGS = ["serve"]
 TASK_TIMEOUT = int(os.environ.get("PHONON_HARNESS_TIMEOUT", "300"))
 FULL_PROMPT = ("--full-prompt" in sys.argv) or (os.environ.get("PHONON_HARNESS_FULL_PROMPT", "0") == "1")
@@ -548,7 +548,7 @@ def run_harness_suite_for_mode(thinking_mode: str, work_root: Path, results: lis
 
 def main() -> int:
     if not SERVER_BIN.is_file():
-        print(f"ERROR: server binary not found: {SERVER_BIN} (run cargo build --release)", file=sys.stderr)
+        print(f"ERROR: server binary not found: {SERVER_BIN} (run cargo install --path phonon-cli --root .)", file=sys.stderr)
         return 2
     if not MODEL_PATH.is_file():
         print(f"ERROR: model pack not found: {MODEL_PATH}", file=sys.stderr)

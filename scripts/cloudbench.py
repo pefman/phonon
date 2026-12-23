@@ -35,7 +35,7 @@ SUPPORTED = re.compile(r"^RTX (50[5-9]0( Ti)?|PRO 6000( Blackwell)?( (Server|Wor
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_BENCH_CMD = (
-    "python3 scripts/bench.py --bin ./target/release/phonon --suite standard "
+    "python3 scripts/bench.py --bin ./bin/phonon --suite standard "
     "--label cloud-$PHONON_GPU_SLUG --model $PHONON_PACK --kv-cache nvfp4 --out $PHONON_RESULTS"
 )
 
@@ -116,7 +116,7 @@ command -v cargo >/dev/null || curl -sSf https://sh.rustup.rs | sh -s -- -y -q
 . "$HOME/.cargo/env"
 pip install -q --break-system-packages -U "huggingface_hub[cli]"
 cd /root && rm -rf phonon && git clone -q {repo} phonon && cd phonon && git checkout -q {ref}
-cargo build --release -q
+cargo install --path phonon-cli --root . --locked -q
 hf download {hf} --revision {rev} --local-dir /root/model
 export PHONON_PACK=/root/model/{pack} PHONON_RESULTS=/root/results PHONON_GPU_SLUG={slug}
 mkdir -p "$PHONON_RESULTS"

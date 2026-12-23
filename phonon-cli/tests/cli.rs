@@ -208,3 +208,47 @@ fn pack_commands_run_without_gpu() {
     assert!(!o.status.success());
     assert!(!err(&o).to_lowercase().contains("cuda"), "{}", err(&o));
 }
+
+#[test]
+fn tokenizer_default_resolution_in_cli_and_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("dummy.phonon");
+    std::fs::write(&model, b"not a valid pack").unwrap();
+    let model_str = model.to_str().unwrap();
+
+    // Missing tokenizer.json next to --model -> clear error mentioning --tokenizer.
+    for args in [
+        vec!["serve", "--model", model_str],
+        vec!["run", "--model", model_str, "hello"],
+    ] {
+        let o = phonon(&args);
+        assert!(!o.status.success(), "{args:?} unexpectedly succeeded");
+        let e = err(&o);
+        assert!(
+            e.contains("--tokenizer") && e.contains("tokenizer.json"),
+            "{args:?} stderr: {e}"
+        );
+    }
+
+    // Explicit --tokenizer override gets past default next-to-model lookup.
+    let override_dir = tempfile::tempdir().unwrap();
+    std::fs::write(override_dir.path().join("tokenizer.json"), b"{").unwrap();
+    let override_str = override_dir.path().to_str().unwrap();
+    let o = phonon(&["serve", "--model", model_str, "--tokenizer", override_str]);
+    assert!(!o.status.success());
+    let e = err(&o);
+    assert!(
+        !e.contains("no tokenizer.json found next to the model"),
+        "override should bypass default lookup, got: {e}"
+    );
+
+    // tokenizer.json next to --model resolves automatically without --tokenizer.
+    std::fs::write(dir.path().join("tokenizer.json"), b"{").unwrap();
+    let o = phonon(&["serve", "--model", model_str]);
+    assert!(!o.status.success());
+    let e = err(&o);
+    assert!(
+        !e.contains("no tokenizer.json found next to the model"),
+        "default lookup should find tokenizer.json next to model, got: {e}"
+    );
+}
