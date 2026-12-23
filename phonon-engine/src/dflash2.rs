@@ -242,6 +242,49 @@ impl SoloDFlashState {
     }
 }
 
+/// Output of one DFlash 2 block draft pass, including per-position selector confidence
+/// and top-K candidates/scores for adaptive verify windowing and stochastic rejection sampling.
+#[derive(Debug, Clone)]
+pub struct DraftBlockOut {
+    pub greedy_ids: Vec<u32>,
+    /// Per-position selector softmax probability of greedy_ids[pos] in [0, 1].
+    pub conf: Vec<f32>,
+    /// Flattened [m, top_k] candidate token IDs.
+    pub cand_ids: Vec<u32>,
+    /// Flattened [m, top_k] selector scores.
+    pub cand_scores: Vec<f32>,
+    pub top_k: usize,
+}
+
+/// Choose the optimal verify window T in 1..=max_t maximizing expected tokens per ms:
+///   E[T] / (draft_ms + verify_ms[T])
+/// where E[T] = 1 + sum_{i=0..T-2} prod_{j=0..=i} p_acc(conf[j]).
+pub fn choose_verify_window(
+    conf: &[f32],
+    max_t: usize,
+    draft_ms: f64,
+    verify_ms: &[f64; DFLASH2_MAX_BLOCK + 1],
+) -> usize {
+    let max_t = max_t.clamp(1, (conf.len() + 1).min(DFLASH2_MAX_BLOCK));
+    let mut best_t = 1usize;
+    let mut best_rate = 1.0 / (draft_ms + verify_ms[1]).max(1e-3);
+    let mut expected_toks = 1.0f64;
+    let mut prod_p = 1.0f64;
+    for t in 2..=max_t {
+        // Concave calibration (0.35) maps selector top-16 softmax confidence to empirical acceptance rate.
+        let c = (conf[t - 2] as f64).clamp(0.0, 1.0);
+        prod_p *= c.powf(0.35);
+        expected_toks += prod_p;
+        let cost = (draft_ms + verify_ms[t]).max(1e-3);
+        let rate = expected_toks / cost;
+        if rate > best_rate {
+            best_rate = rate;
+            best_t = t;
+        }
+    }
+    best_t
+}
+
 /// Full DFlash 2 runtime: weights, 10 MiB KV ring, scratch workspace, and
 /// single-snapshot + prefix-replay GDN/PLE rollback state.
 pub struct DFlash2Runtime {
@@ -275,6 +318,15 @@ pub struct DFlash2Runtime {
     /// Reusable pinned host buffers for zero-alloc async H2D anchor upload and D2H draft download.
     pub anchor_pinned: MappedPinnedBuf,
     pub selected_ids_pinned: MappedPinnedBuf,
+    pub cand_ids_pinned: MappedPinnedBuf,
+    pub selected_scores_pinned: MappedPinnedBuf,
+    /// Measured EMA verify latency (ms) per verify window T in 1..=DFLASH2_MAX_BLOCK.
+    pub verify_ms_ema: [f64; DFLASH2_MAX_BLOCK + 1],
+    /// Sample count per verify window T (first sample is skipped to avoid CUDA graph capture spikes).
+    pub verify_ms_samples: [u32; DFLASH2_MAX_BLOCK + 1],
+    /// Measured EMA draft latency (ms).
+    pub draft_ms_ema: f64,
+    pub draft_ms_samples: u32,
     /// Mapped pinned [start_pos, min_valid_pos, anchor_id, 0] (i32) for CUDA-graphed draft_block.
     pub draft_params_pinned: MappedPinnedBuf,
     pub draft_done_ev: CudaEvent,
@@ -348,6 +400,9 @@ impl DFlash2Runtime {
         }
         let anchor_pinned = alloc_pinned_mapped_bytes(h * 4).map_err(map_err)?;
         let selected_ids_pinned = alloc_pinned_mapped_bytes(max_m * 4).map_err(map_err)?;
+        let cand_ids_pinned = alloc_pinned_mapped_bytes(max_m * top_k * 4).map_err(map_err)?;
+        let selected_scores_pinned =
+            alloc_pinned_mapped_bytes(max_m * top_k * 4).map_err(map_err)?;
         let draft_params_pinned = alloc_pinned_mapped_bytes(16).map_err(map_err)?;
         let draft_done_ev = phonon_kernels::create_event().map_err(map_err)?;
         let use_cuda_graphs = std::env::var("PHONON_CUDA_GRAPHS").ok().as_deref() != Some("0");
@@ -443,6 +498,12 @@ impl DFlash2Runtime {
             mask_emb_host,
             anchor_pinned,
             selected_ids_pinned,
+            cand_ids_pinned,
+            selected_scores_pinned,
+            verify_ms_ema: [0.0; DFLASH2_MAX_BLOCK + 1],
+            verify_ms_samples: [0; DFLASH2_MAX_BLOCK + 1],
+            draft_ms_ema: 2.5,
+            draft_ms_samples: 0,
             draft_params_pinned,
             draft_done_ev,
             draft_graphs: HashMap::new(),
@@ -516,7 +577,7 @@ impl DFlash2Runtime {
         lm_head: &DenseMat,
         vocab_size: usize,
         stream: &CudaStream,
-    ) -> EngineResult<Vec<u32>> {
+    ) -> EngineResult<DraftBlockOut> {
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
         debug_assert!((2..=DFLASH2_MAX_BLOCK).contains(&q_len));
         debug_assert!(ctx_len <= DFLASH2_CTX_CHUNK);
@@ -680,6 +741,20 @@ impl DFlash2Runtime {
                 stream,
             )
             .map_err(map_err)?;
+            copy_d2h_async(
+                &self.cand_ids_dev,
+                0,
+                &mut self.cand_ids_pinned.as_mut_slice()[..m * top_k * 4],
+                stream,
+            )
+            .map_err(map_err)?;
+            copy_d2h_async(
+                &self.selected_scores_dev,
+                0,
+                &mut self.selected_scores_pinned.as_mut_slice()[..m * top_k * 4],
+                stream,
+            )
+            .map_err(map_err)?;
 
             if capturing {
                 let exec = stream_end_capture_instantiate(stream).map_err(map_err)?;
@@ -688,11 +763,91 @@ impl DFlash2Runtime {
             }
             stream_sync_poll(&self.draft_done_ev, stream).map_err(map_err)?;
         }
-        let drafts: Vec<u32> = self.selected_ids_pinned.as_mut_slice()[..m * 4]
+        let greedy_ids: Vec<u32> = self.selected_ids_pinned.as_mut_slice()[..m * 4]
             .chunks_exact(4)
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as u32)
             .collect();
-        Ok(drafts)
+        let cand_ids: Vec<u32> = self.cand_ids_pinned.as_mut_slice()[..m * top_k * 4]
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as u32)
+            .collect();
+        let cand_scores: Vec<f32> = self.selected_scores_pinned.as_mut_slice()[..m * top_k * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut conf = Vec::with_capacity(m);
+        for pos in 0..m {
+            let row = &cand_scores[pos * top_k..(pos + 1) * top_k];
+            let max_s = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum_exp: f32 = row.iter().map(|&v| (v - max_s).exp()).sum();
+            let p_top = if sum_exp > 0.0 && sum_exp.is_finite() {
+                (1.0 / sum_exp).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            conf.push(p_top);
+        }
+        Ok(DraftBlockOut {
+            greedy_ids,
+            conf,
+            cand_ids,
+            cand_scores,
+            top_k,
+        })
+    }
+
+    /// Update EMA verify latency for window size t (1..=DFLASH2_MAX_BLOCK), skipping the first
+    /// call for each T so CUDA graph capture latency never poisons the cost model.
+    pub fn record_verify_ms(&mut self, t: usize, ms: f64) {
+        if (1..=DFLASH2_MAX_BLOCK).contains(&t) && ms > 0.0 {
+            self.verify_ms_samples[t] = self.verify_ms_samples[t].saturating_add(1);
+            if self.verify_ms_samples[t] <= 1 {
+                return;
+            }
+            let cur = self.verify_ms_ema[t];
+            self.verify_ms_ema[t] = if cur == 0.0 { ms } else { 0.7 * cur + 0.3 * ms };
+        }
+    }
+
+    pub fn record_draft_ms(&mut self, ms: f64) {
+        if ms > 0.0 {
+            self.draft_ms_samples = self.draft_ms_samples.saturating_add(1);
+            if self.draft_ms_samples <= 1 {
+                return;
+            }
+            self.draft_ms_ema = 0.7 * self.draft_ms_ema + 0.3 * ms;
+        }
+    }
+
+    /// Build a complete verify cost table for T=1..=DFLASH2_MAX_BLOCK using measured EMA entries
+    /// and linear interpolation/extrapolation for unmeasured T values.
+    pub fn estimate_verify_costs(
+        &self,
+        t1_hint_ms: f64,
+        is_vram_tiered: bool,
+    ) -> [f64; DFLASH2_MAX_BLOCK + 1] {
+        let mut out = self.verify_ms_ema;
+        let t1 = if out[1] > 0.0 {
+            out[1]
+        } else if t1_hint_ms > 0.0 {
+            t1_hint_ms
+        } else {
+            6.7
+        };
+        out[1] = t1;
+        let mut slope = if is_vram_tiered { 0.35 * t1 } else { 0.08 * t1 };
+        for t in (2..=DFLASH2_MAX_BLOCK).rev() {
+            if out[t] > 0.0 {
+                slope = ((out[t] - t1) / ((t - 1) as f64)).max(0.02 * t1);
+                break;
+            }
+        }
+        for t in 2..=DFLASH2_MAX_BLOCK {
+            if out[t] == 0.0 {
+                out[t] = t1 + slope * ((t - 1) as f64);
+            }
+        }
+        out
     }
 }
 
@@ -745,4 +900,24 @@ fn next_f32(state: &mut u64) -> f32 {
     *state = x;
     let r = x.wrapping_mul(0x2545f4914f6cdd1d);
     ((r >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+#[cfg(test)]
+mod host_dflash_window_tests {
+    use super::*;
+
+    #[test]
+    fn host_choose_verify_window_adapts_to_confidence() {
+        let mut v = [0.0; DFLASH2_MAX_BLOCK + 1];
+        for t in 1..=DFLASH2_MAX_BLOCK {
+            v[t] = 6.7 + 4.2 * ((t - 1) as f64);
+        }
+        assert_eq!(choose_verify_window(&[0.02, 0.02, 0.02], 4, 2.5, &v), 1);
+        assert_eq!(choose_verify_window(&[0.85, 0.02, 0.02], 4, 2.5, &v), 2);
+        assert_eq!(choose_verify_window(&[0.98, 0.97, 0.96], 4, 2.5, &v), 4);
+        assert_eq!(
+            choose_verify_window(&[0.99, 0.98, 0.98, 0.97, 0.96, 0.96, 0.95], 8, 4.0, &v),
+            8
+        );
+    }
 }

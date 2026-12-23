@@ -14,8 +14,8 @@ use crate::dense::{
 };
 use crate::dflash2::{
     DFLASH2_COOLDOWN_INIT, DFLASH2_COOLDOWN_MAX, DFLASH2_COOLDOWN_WARM_TAPS, DFLASH2_DEFAULT_BLOCK,
-    DFLASH2_INITIAL_MIN_AL, DFLASH2_MAX_BLOCK, DFLASH2_MIN_BLOCK, DFlash2Runtime, DFlash2Stats,
-    DFlash2WeightsGpu, SoloDFlashState, speculative_accept_deterministic,
+    DFLASH2_MAX_BLOCK, DFLASH2_MIN_BLOCK, DFlash2Runtime, DFlash2Stats, DFlash2WeightsGpu,
+    SoloDFlashState, choose_verify_window, speculative_accept_deterministic,
 };
 use crate::expert_pool::ExpertPool;
 use crate::gdn::{
@@ -182,7 +182,8 @@ pub struct SeqSlot {
     /// Per-slot CUDA graph execs for T=4 DFlash verify (all 40 layers: GDN + QSA).
     pub(crate) verify_pre_router: HashMap<usize, Vec<Option<phonon_kernels::CudaGraphExec>>>,
     /// Full-model CUDA graphs keyed by (is_dflash_verify, fast_greedy, t) -> (exec, end_cur_is_a).
-    pub(crate) full_decode_graphs: HashMap<(bool, bool, usize), (phonon_kernels::CudaGraphExec, bool)>,
+    pub(crate) full_decode_graphs:
+        HashMap<(bool, bool, usize), (phonon_kernels::CudaGraphExec, bool)>,
 }
 
 /// Loaded Qwen4-35B-A3B-NVFP4 inference engine.
@@ -1358,7 +1359,8 @@ impl Engine {
         if use_dev_moe {
             // Upload token embeddings H2D
             let emb_bytes = t * h * 4;
-            let emb_u8 = unsafe { std::slice::from_raw_parts(emb.as_ptr() as *const u8, emb_bytes) };
+            let emb_u8 =
+                unsafe { std::slice::from_raw_parts(emb.as_ptr() as *const u8, emb_bytes) };
             chain.pinned_io.as_mut_slice()[..emb_bytes].copy_from_slice(emb_u8);
             phonon_kernels::copy_h2d_async(
                 &mut chain.emb_dev,
@@ -1429,7 +1431,9 @@ impl Engine {
             let graph_key = (is_dflash_verify, fast_greedy, t);
             let can_capture_full = chain.cuda_graphs_enabled;
 
-            let end_cur_is_a = if can_capture_full && slot.full_decode_graphs.contains_key(&graph_key) {
+            let end_cur_is_a = if can_capture_full
+                && slot.full_decode_graphs.contains_key(&graph_key)
+            {
                 for li in 0..num_layers {
                     if self.reg.layers[li].kind == LayerKind::Qsa {
                         let kv = slot.kv_caches_gpu[li].as_mut().unwrap();
@@ -1661,7 +1665,8 @@ impl Engine {
                                     let n_save = t - 1;
                                     let qkv_dim =
                                         slot.gdn_states_gpu[li].as_ref().unwrap().cfg.qkv_dim();
-                                    let nv = slot.gdn_states_gpu[li].as_ref().unwrap().cfg.num_v_heads;
+                                    let nv =
+                                        slot.gdn_states_gpu[li].as_ref().unwrap().cfg.num_v_heads;
                                     phonon_kernels::copy_d2d_async(
                                         df.gdn_replay_qkv[li].as_mut().unwrap(),
                                         0,
@@ -1990,7 +1995,8 @@ impl Engine {
                         phonon_kernels::copy_d2h_async(
                             &df.verify_lps_dev,
                             0,
-                            &mut chain.pinned_verify_top5.as_mut_slice()[ids_bytes..ids_bytes + lps_bytes],
+                            &mut chain.pinned_verify_top5.as_mut_slice()
+                                [ids_bytes..ids_bytes + lps_bytes],
                             &chain.stream,
                         )
                         .map_err(map_err)?;
@@ -2019,7 +2025,9 @@ impl Engine {
                     )?;
                     if fast_greedy {
                         let lm_mat = get_mat(&self.reg.lm_head)?;
-                        if let DenseMat::VramInt8Row { buf, scales_off } = lm_mat && (h & 15) == 0 {
+                        if let DenseMat::VramInt8Row { buf, scales_off } = lm_mat
+                            && (h & 15) == 0
+                        {
                             phonon_kernels::lm_head_int8_row_argmax_top5_dev(
                                 &chain.block_in_dev,
                                 buf,
@@ -2136,13 +2144,8 @@ impl Engine {
                             t * vocab_size * 4,
                         )
                     };
-                    phonon_kernels::copy_d2h_async(
-                        &df.verify_logits_dev,
-                        0,
-                        dst_u8,
-                        &chain.stream,
-                    )
-                    .map_err(map_err)?;
+                    phonon_kernels::copy_d2h_async(&df.verify_logits_dev, 0, dst_u8, &chain.stream)
+                        .map_err(map_err)?;
                     phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
                     let mut rows = Vec::with_capacity(t);
                     for tok in 0..t {
@@ -2204,8 +2207,12 @@ impl Engine {
 
         let mut cur_is_a = true;
 
-        let graph_t1 = t == 1 && !is_dflash_verify && !hooks.is_enabled() && chain.cuda_graphs_enabled;
-        let graph_t4 = matches!(t, 4 | 6 | 8) && is_dflash_verify && !hooks.is_enabled() && chain.cuda_graphs_enabled;
+        let graph_t1 =
+            t == 1 && !is_dflash_verify && !hooks.is_enabled() && chain.cuda_graphs_enabled;
+        let graph_t4 = (2..=8).contains(&t)
+            && is_dflash_verify
+            && !hooks.is_enabled()
+            && chain.cuda_graphs_enabled;
         let use_graphs = graph_t1 || graph_t4;
         if graph_t1 {
             if slot.decode_gdn_pre_router.len() < num_layers {
@@ -2228,7 +2235,6 @@ impl Engine {
             if vp.len() < num_layers {
                 vp.resize_with(num_layers, || None);
             }
-
         }
         if use_graphs {
             let pos_i32 = slot.pos_cursor as i32;
@@ -2471,7 +2477,9 @@ impl Engine {
             let pre_graph_hit = if graph_t1 {
                 slot.decode_gdn_pre_router[li].is_some()
             } else if graph_t4 {
-                slot.verify_pre_router.get(&t).is_some_and(|v| v[li].is_some())
+                slot.verify_pre_router
+                    .get(&t)
+                    .is_some_and(|v| v[li].is_some())
             } else {
                 false
             };
@@ -2489,7 +2497,9 @@ impl Engine {
                 let exec = if graph_t1 {
                     slot.decode_gdn_pre_router[li].as_ref().unwrap()
                 } else {
-                    slot.verify_pre_router.get(&t).unwrap()[li].as_ref().unwrap()
+                    slot.verify_pre_router.get(&t).unwrap()[li]
+                        .as_ref()
+                        .unwrap()
                 };
                 phonon_kernels::graph_launch(exec, &chain.stream).map_err(map_err)?;
                 cur_is_a = !cur_is_a;
@@ -2919,7 +2929,10 @@ impl Engine {
             let pm_graph_hit = if graph_t1 {
                 chain.decode_post_moe[li].is_some()
             } else if graph_t4 {
-                chain.verify_post_moe.get(&t).is_some_and(|v| v[li].is_some())
+                chain
+                    .verify_post_moe
+                    .get(&t)
+                    .is_some_and(|v| v[li].is_some())
             } else {
                 false
             };
@@ -3150,11 +3163,8 @@ impl Engine {
         slot.pos_cursor += t;
 
         if fast_greedy && graph_t1 && chain.decode_final_fast.is_some() {
-            phonon_kernels::graph_launch(
-                chain.decode_final_fast.as_ref().unwrap(),
-                &chain.stream,
-            )
-            .map_err(map_err)?;
+            phonon_kernels::graph_launch(chain.decode_final_fast.as_ref().unwrap(), &chain.stream)
+                .map_err(map_err)?;
             phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
                 .map_err(map_err)?;
             let ids =
@@ -4958,14 +4968,13 @@ impl Engine {
             return Ok(vec![(tid, lp, vec![(tid, lp)])]);
         }
 
-        let k = q_len - 1;
         let step_t0 = Instant::now();
         let anchor_emb = self.embed(&[last_emitted])?;
         let vocab_size = self.reg.dims.vocab_size;
 
         let td = Instant::now();
         let start_pos = self.slots[slot_id].pos_cursor;
-        let drafts = {
+        let draft_out = {
             let lm_head = self
                 .vram_mats
                 .get(&self.reg.lm_head)
@@ -4984,107 +4993,136 @@ impl Engine {
                 &chain.stream,
             )?
         };
-        stats.draft_ms += td.elapsed().as_secs_f64() * 1000.0;
+        let draft_step_ms = td.elapsed().as_secs_f64() * 1000.0;
+        stats.draft_ms += draft_step_ms;
         state.kv_pos = start_pos;
         state.pending_ctx_len = 0;
 
-        let mut verify_toks = Vec::with_capacity(q_len);
-        verify_toks.push(last_emitted);
-        verify_toks.extend_from_slice(&drafts);
-
-        let mut ngram_snaps: Vec<Vec<u32>> = Vec::with_capacity(q_len);
-        {
-            let mut ctx = self.slots[slot_id].ple_state.ngram_context.clone();
-            for &vt in &verify_toks {
-                if !ctx.is_empty() {
-                    ctx.rotate_left(1);
-                    *ctx.last_mut().unwrap() = vt;
-                }
-                ngram_snaps.push(ctx.clone());
-            }
-        }
-
-        let verify_start_pos = self.slots[slot_id].pos_cursor;
-        let mut hooks = HookBus::disabled();
-        let tv = Instant::now();
-        let (vout, _) = self.forward_chunk_chained_ex(
-            slot_id,
-            &verify_toks,
-            &mut hooks,
-            false,
-            ChainOutMode::DFlashVerify {
-                fast_greedy: is_greedy,
-            },
-        )?;
-        stats.verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+        let is_vram_tiered = self.tier_plan.n_vram_experts < self.tier_plan.total_experts();
+        let verify_t = {
+            let df = self.dflash.as_mut().unwrap();
+            df.record_draft_ms(draft_step_ms);
+            let costs = df.estimate_verify_costs(self.dflash_t1_ms_ema, is_vram_tiered);
+            choose_verify_window(&draft_out.conf, q_len, df.draft_ms_ema, &costs)
+        };
+        let k = verify_t - 1;
+        let drafts = &draft_out.greedy_ids[..k];
 
         let mut accepted = 0usize;
-        let mut emitted: Vec<(u32, f32, Vec<(u32, f32)>)> = Vec::with_capacity(q_len);
-        match vout {
-            ForwardOut::VerifyGreedy(rows) => {
-                for j in 0..k {
-                    let (tid, tlp, ref t5) = rows[j];
-                    emitted.push((tid, tlp, t5.clone()));
-                    if tid == drafts[j] {
-                        accepted += 1;
-                    } else {
-                        break;
+        let mut emitted: Vec<(u32, f32, Vec<(u32, f32)>)> = Vec::with_capacity(verify_t);
+
+        if verify_t == 1 {
+            // Confidence too low to justify multi-token verify: run fast T=1 decode (skips GDN/PLE snapshots).
+            let tv = Instant::now();
+            let outs = self.decode_batch_step(&[(slot_id, last_emitted)], is_greedy)?;
+            let v_ms = tv.elapsed().as_secs_f64() * 1000.0;
+            stats.verify_ms += v_ms;
+            if let Some(df) = self.dflash.as_mut() {
+                df.record_verify_ms(1, v_ms);
+            }
+            let (tid, lp) =
+                Self::sample_step_out(outs.into_iter().next().unwrap(), sampling, rng_state);
+            emitted.push((tid, lp, vec![(tid, lp)]));
+            state.pending_ctx_len = 1;
+        } else {
+            let mut verify_toks = Vec::with_capacity(verify_t);
+            verify_toks.push(last_emitted);
+            verify_toks.extend_from_slice(drafts);
+
+            let mut ngram_snaps: Vec<Vec<u32>> = Vec::with_capacity(verify_t);
+            {
+                let mut ctx = self.slots[slot_id].ple_state.ngram_context.clone();
+                for &vt in &verify_toks {
+                    if !ctx.is_empty() {
+                        ctx.rotate_left(1);
+                        *ctx.last_mut().unwrap() = vt;
                     }
-                }
-                if accepted == k {
-                    let (bid, blp, ref bt5) = rows[k];
-                    emitted.push((bid, blp, bt5.clone()));
+                    ngram_snaps.push(ctx.clone());
                 }
             }
-            ForwardOut::VerifyLogits(rows) => {
-                let samp = sampling.unwrap();
-                for j in 0..k {
-                    let p = logits_to_top_p_probs(&rows[j], samp.temperature, samp.top_p);
-                    let (_, _, gt5) = sample_greedy_top5(&rows[j]);
-                    let (acc, tok, lp) = speculative_accept_deterministic(&p, drafts[j], rng_state);
-                    emitted.push((tok, lp, gt5));
-                    if acc {
-                        accepted += 1;
-                    } else {
-                        break;
+
+            let verify_start_pos = self.slots[slot_id].pos_cursor;
+            let mut hooks = HookBus::disabled();
+            let tv = Instant::now();
+            let (vout, _) = self.forward_chunk_chained_ex(
+                slot_id,
+                &verify_toks,
+                &mut hooks,
+                false,
+                ChainOutMode::DFlashVerify {
+                    fast_greedy: is_greedy,
+                },
+            )?;
+            let v_ms = tv.elapsed().as_secs_f64() * 1000.0;
+            stats.verify_ms += v_ms;
+            if let Some(df) = self.dflash.as_mut() {
+                df.record_verify_ms(verify_t, v_ms);
+            }
+
+            match vout {
+                ForwardOut::VerifyGreedy(rows) => {
+                    for j in 0..k {
+                        let (tid, tlp, ref t5) = rows[j];
+                        emitted.push((tid, tlp, t5.clone()));
+                        if tid == drafts[j] {
+                            accepted += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if accepted == k {
+                        let (bid, blp, ref bt5) = rows[k];
+                        emitted.push((bid, blp, bt5.clone()));
                     }
                 }
-                if accepted == k {
-                    let p = logits_to_top_p_probs(&rows[k], samp.temperature, samp.top_p);
-                    let (_, _, gt5) = sample_greedy_top5(&rows[k]);
-                    let (btok, blp) = sample_from_probs(&p, rng_state);
-                    emitted.push((btok, blp, gt5));
+                ForwardOut::VerifyLogits(rows) => {
+                    let samp = sampling.unwrap();
+                    for j in 0..k {
+                        let p = logits_to_top_p_probs(&rows[j], samp.temperature, samp.top_p);
+                        let (_, _, gt5) = sample_greedy_top5(&rows[j]);
+                        let (acc, tok, lp) =
+                            speculative_accept_deterministic(&p, drafts[j], rng_state);
+                        emitted.push((tok, lp, gt5));
+                        if acc {
+                            accepted += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if accepted == k {
+                        let p = logits_to_top_p_probs(&rows[k], samp.temperature, samp.top_p);
+                        let (_, _, gt5) = sample_greedy_top5(&rows[k]);
+                        let (btok, blp) = sample_from_probs(&p, rng_state);
+                        emitted.push((btok, blp, gt5));
+                    }
                 }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
+
+            let tr = Instant::now();
+            self.commit_verify_dflash(
+                slot_id,
+                verify_start_pos,
+                accepted,
+                verify_t,
+                &ngram_snaps[accepted],
+            )?;
+            stats.rollback_ms += tr.elapsed().as_secs_f64() * 1000.0;
+
+            let n_kept = accepted + 1;
+            state.pending_ctx_len = n_kept;
         }
 
-        let tr = Instant::now();
-        self.commit_verify_dflash(
-            slot_id,
-            verify_start_pos,
-            accepted,
-            q_len,
-            &ngram_snaps[accepted],
-        )?;
-        stats.rollback_ms += tr.elapsed().as_secs_f64() * 1000.0;
-
-        let n_kept = accepted + 1;
-        state.pending_ctx_len = n_kept;
-
-        // Dynamic draft block length (4 -> 6 -> 8): widen on consecutive full-acceptance
-        // streaks (structured code/JSON) when VRAM residency is high (>=85% of experts in VRAM,
-        // avoiding extra PCIe H2D traffic on VRAM-tiered GPUs), and shrink back on low acceptance.
-        let high_vram_residency =
-            self.tier_plan.n_vram_experts * 100 >= self.tier_plan.total_experts().max(1) * 85;
-        if high_vram_residency && block_cfg < DFLASH2_MAX_BLOCK && q_len == state.cur_block {
-            if accepted == k {
+        // Dynamic draft block length (block_cfg -> 6 -> 8): widen on consecutive full-acceptance
+        // streaks (structured code/JSON) and shrink back when confidence or acceptance drops.
+        if block_cfg < DFLASH2_MAX_BLOCK && q_len == state.cur_block {
+            if verify_t == q_len && accepted == k {
                 state.wide_streak += 1;
                 if state.wide_streak >= 2 && state.cur_block < DFLASH2_MAX_BLOCK {
                     state.cur_block = (state.cur_block + 2).min(DFLASH2_MAX_BLOCK);
                     state.wide_streak = 0;
                 }
-            } else if accepted + 2 < k {
+            } else if verify_t < q_len || accepted + 2 < k {
                 state.wide_streak = 0;
                 if state.cur_block > block_cfg {
                     state.cur_block = state.cur_block.saturating_sub(2).max(block_cfg);
@@ -5097,19 +5135,25 @@ impl Engine {
         let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
         let n_emit = emitted.len().max(1);
         let ms_per_tok = step_ms / (n_emit as f64);
+        let is_graph_warmup = self
+            .dflash
+            .as_ref()
+            .is_some_and(|df| df.verify_ms_samples[verify_t] <= 1);
 
         stats.draft_steps += 1;
         stats.draft_tokens_proposed += k;
         stats.draft_tokens_accepted += accepted;
         stats.total_tokens_emitted += emitted.len();
 
-        state.active_steps += 1;
-        if state.active_steps == 1 {
-            state.ema_spec_ms_per_tok = ms_per_tok;
-            state.ema_al = n_emit as f64;
-        } else {
-            state.ema_spec_ms_per_tok = 0.65 * state.ema_spec_ms_per_tok + 0.35 * ms_per_tok;
-            state.ema_al = 0.65 * state.ema_al + 0.35 * (n_emit as f64);
+        if !is_graph_warmup {
+            state.active_steps += 1;
+            if state.active_steps == 1 {
+                state.ema_spec_ms_per_tok = ms_per_tok;
+                state.ema_al = n_emit as f64;
+            } else {
+                state.ema_spec_ms_per_tok = 0.65 * state.ema_spec_ms_per_tok + 0.35 * ms_per_tok;
+                state.ema_al = 0.65 * state.ema_al + 0.35 * (n_emit as f64);
+            }
         }
 
         // Adaptive gating: if drafting is slower than fast T=1 decode, pause and re-probe later.
@@ -5127,9 +5171,14 @@ impl Engine {
                 false
             }
         } else {
-            // Before any T=1 baseline has been timed on this engine: pause only if AL is clearly low.
-            (state.active_steps == 2 && state.ema_al < 2.35)
-                || (state.active_steps >= 3 && state.ema_al < DFLASH2_INITIAL_MIN_AL)
+            // Before any T=1 baseline has been timed on this engine: pause only if AL is clearly low
+            // (and never pause on a step that achieved full acceptance on a confidence-truncated window).
+            // When confidence windowing is active, only pause before T=1 calibration if
+            // acceptance is genuinely poor (<2.0 tokens/step) on a non-truncated step.
+            let full_trunc_hit = verify_t >= 2 && verify_t < q_len && accepted == k;
+            !full_trunc_hit
+                && ((state.active_steps == 2 && state.ema_al < 1.90)
+                    || (state.active_steps >= 3 && state.ema_al < 2.05))
         };
 
         if should_pause {
