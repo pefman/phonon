@@ -1363,6 +1363,13 @@ impl Engine {
             let c = p.conv_state.len_bytes();
             phonon_kernels::copy_h2d_async(&mut p.conv_state, 0, &src[off..off + c], stream)
                 .map_err(map_err)?;
+            off += c;
+        }
+        for kv in slot.kv_caches_gpu.iter_mut().flatten() {
+            let c = kv.idx_k_raw_tail.len_bytes();
+            phonon_kernels::copy_h2d_async(&mut kv.idx_k_raw_tail, 0, &src[off..off + c], stream)
+                .map_err(map_err)?;
+            off += c;
         }
         phonon_kernels::stream_sync(stream).map_err(map_err)?;
         slot.ple_state.ngram_context.copy_from_slice(&snap.ngram);
@@ -1381,6 +1388,9 @@ impl Engine {
         }
         if let Some(p) = slot.ple_state_gpu.as_ref() {
             n += p.conv_state.len_bytes();
+        }
+        for kv in slot.kv_caches_gpu.iter().flatten() {
+            n += kv.idx_k_raw_tail.len_bytes();
         }
         n
     }
@@ -1432,6 +1442,18 @@ impl Engine {
                 let c = p.conv_state.len_bytes();
                 phonon_kernels::copy_d2h_async(&p.conv_state, 0, &mut dst[off..off + c], stream)
                     .map_err(map_err)?;
+                off += c;
+            }
+            for kv in slot.kv_caches_gpu.iter().flatten() {
+                let c = kv.idx_k_raw_tail.len_bytes();
+                phonon_kernels::copy_d2h_async(
+                    &kv.idx_k_raw_tail,
+                    0,
+                    &mut dst[off..off + c],
+                    stream,
+                )
+                .map_err(map_err)?;
+                off += c;
             }
         }
         phonon_kernels::stream_sync(stream).map_err(map_err)?;
@@ -1793,8 +1815,9 @@ impl Engine {
             pending_snaps.push((b, buf, Vec::new()));
         }
 
-        // Precompute GDN/PLE byte offsets in PrefixSnapshot layout (matches prefix_snapshot()).
+        // Precompute GDN/PLE/QSA-tail byte offsets in PrefixSnapshot layout (matches prefix_snapshot()).
         let mut gdn_snap_off: Vec<Option<(usize, usize)>> = vec![None; num_layers];
+        let mut qsa_tail_snap_off: Vec<Option<usize>> = vec![None; num_layers];
         let ple_snap_off: usize;
         {
             let mut off = 0usize;
@@ -1807,6 +1830,15 @@ impl Engine {
                 }
             }
             ple_snap_off = off;
+            if let Some(p) = self.slots[slot_id].ple_state_gpu.as_ref() {
+                off += p.conv_state.len_bytes();
+            }
+            for (li, kv_opt) in self.slots[slot_id].kv_caches_gpu.iter().enumerate() {
+                if let Some(kv) = kv_opt {
+                    qsa_tail_snap_off[li] = Some(off);
+                    off += kv.idx_k_raw_tail.len_bytes();
+                }
+            }
         }
 
         // Compute embeddings for all micro-chunks upfront (CPU embed table lookup).
@@ -2241,6 +2273,21 @@ impl Engine {
                                 t,
                                 &chain.stream,
                             )?;
+                        }
+                        if let Some(tail_off) = qsa_tail_snap_off[li] {
+                            let kv = slot.kv_caches_gpu[li].as_ref().unwrap();
+                            let c = kv.idx_k_raw_tail.len_bytes();
+                            for (sb, sbuf, _) in &mut pending_snaps {
+                                if *sb == end_c {
+                                    phonon_kernels::copy_d2h_async(
+                                        &kv.idx_k_raw_tail,
+                                        0,
+                                        &mut sbuf.as_mut_slice()[tail_off..tail_off + c],
+                                        &chain.stream,
+                                    )
+                                    .map_err(map_err)?;
+                                }
+                            }
                         }
                         prof_tick!(t_qsa_core_ms, pt_qc);
                         let pt_qo = std::time::Instant::now();

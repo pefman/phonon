@@ -2202,29 +2202,63 @@ __global__ __launch_bounds__(256) void qsa_indexer_topk512_kernel(
     __syncthreads();
 
     const uint32_t th = sh_thresh;
-    for (int b = tid; b < past_blocks; b += 256) {
-        uint32_t u = __float_as_uint(fmaxf(0.0f, scores[b]));
-        uint32_t bin = u >> 20;
-        if (bin > 2047u) bin = 2047u;
-        if (bin > th) {
-            uint32_t pos = atomicAdd(&sh_out_cnt, 1u);
-            if (pos < (uint32_t)block_topk) out_blk[pos] = b;
-        }
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+    __shared__ uint32_t sh_warp_cnt[8];
+
+    // Deterministic single-pass collection: strictly sorted b order!
+    // Count how many blocks have bin > th; we take all of them plus the first (block_topk - strict_cnt) blocks with bin == th.
+    __shared__ uint32_t sh_tie_budget;
+    if (tid == 0) {
+        uint32_t strict_cnt = 0u;
+        for (int bin = 2047; bin > (int)th; --bin) strict_cnt += hist[bin];
+        sh_tie_budget = ((uint32_t)block_topk > strict_cnt) ? ((uint32_t)block_topk - strict_cnt) : 0u;
+        sh_out_cnt = 0u;
     }
     __syncthreads();
 
-    if (sh_out_cnt < (uint32_t)block_topk) {
-        for (int b = tid; b < past_blocks; b += 256) {
+    uint32_t tie_rem = sh_tie_budget;
+    uint32_t out_base = 0u;
+    for (int b0 = 0; b0 < past_blocks; b0 += 256) {
+        const int b = b0 + tid;
+        bool is_gt = false;
+        bool is_eq = false;
+        if (b < past_blocks) {
             uint32_t u = __float_as_uint(fmaxf(0.0f, scores[b]));
             uint32_t bin = u >> 20;
             if (bin > 2047u) bin = 2047u;
-            if (bin == th) {
-                uint32_t pos = atomicAdd(&sh_out_cnt, 1u);
-                if (pos < (uint32_t)block_topk) out_blk[pos] = b;
-            }
+            is_gt = (bin > th);
+            is_eq = (bin == th);
         }
+        // First compute deterministic tie-rank within this 256-block chunk
+        uint32_t eq_mask = __ballot_sync(0xFFFFFFFFu, is_eq);
+        if (lane == 0) sh_warp_cnt[warp] = __popc(eq_mask);
+        __syncthreads();
+        uint32_t eq_w_off = 0u;
+        for (int w = 0; w < warp; ++w) eq_w_off += sh_warp_cnt[w];
+        uint32_t eq_total = eq_w_off;
+        for (int w = warp; w < 8; ++w) eq_total += sh_warp_cnt[w];
+        uint32_t eq_rank = eq_w_off + __popc(eq_mask & lane_mask);
+        bool take = is_gt || (is_eq && eq_rank < tie_rem);
+        tie_rem = (tie_rem > eq_total) ? (tie_rem - eq_total) : 0u;
+        __syncthreads();
+
+        // Deterministic prefix-sum of taken blocks -> strictly increasing b order!
+        uint32_t tk_mask = __ballot_sync(0xFFFFFFFFu, take);
+        if (lane == 0) sh_warp_cnt[warp] = __popc(tk_mask);
+        __syncthreads();
+        uint32_t tk_w_off = 0u;
+        for (int w = 0; w < warp; ++w) tk_w_off += sh_warp_cnt[w];
+        uint32_t tk_total = tk_w_off;
+        for (int w = warp; w < 8; ++w) tk_total += sh_warp_cnt[w];
+        if (take) {
+            uint32_t pos = out_base + tk_w_off + __popc(tk_mask & lane_mask);
+            if (pos < (uint32_t)block_topk) out_blk[pos] = b;
+        }
+        out_base += tk_total;
+        __syncthreads();
     }
-    __syncthreads();
 
     const int local_blocks = total_blocks - past_blocks;
     for (int i = tid; i < local_blocks; i += 256) {
