@@ -246,6 +246,7 @@ pub struct ExpertPool {
     hit_counts_dev: Option<DeviceBuf>,
     /// Cached GPU-accessible mapped device pointers for each RAM slab.
     ram_slab_dev_ptrs: Vec<usize>,
+    force_dev_moe: bool,
     stats: PoolStats,
     warnings: Vec<String>,
 }
@@ -295,6 +296,7 @@ impl ExpertPool {
             expert_meta_dev: None,
             hit_counts_dev: None,
             ram_slab_dev_ptrs: Vec::new(),
+            force_dev_moe: std::env::var("PHONON_DEV_MOE_FORCE").as_deref() == Ok("1"),
             stats: PoolStats {
                 n_ssd,
                 ..Default::default()
@@ -810,9 +812,8 @@ impl ExpertPool {
                     }
                 }
             }
-            let ptrs_bytes = unsafe {
-                std::slice::from_raw_parts(ptrs_u64.as_ptr() as *const u8, total * 8)
-            };
+            let ptrs_bytes =
+                unsafe { std::slice::from_raw_parts(ptrs_u64.as_ptr() as *const u8, total * 8) };
             let metas_bytes = unsafe {
                 std::slice::from_raw_parts(
                     metas.as_ptr() as *const u8,
@@ -852,6 +853,7 @@ impl ExpertPool {
             expert_meta_dev,
             hit_counts_dev,
             ram_slab_dev_ptrs,
+            force_dev_moe: std::env::var("PHONON_DEV_MOE_FORCE").as_deref() == Ok("1"),
             stats,
             warnings,
         })
@@ -893,9 +895,14 @@ impl ExpertPool {
 
     #[inline]
     pub fn can_device_plan(&self) -> bool {
-        self.stats.n_ssd == 0
-            && self.expert_ptrs_dev.is_some()
-            && self.expert_meta_dev.is_some()
+        if self.stats.n_ssd != 0 || self.expert_ptrs_dev.is_none() || self.expert_meta_dev.is_none()
+        {
+            return false;
+        }
+        // Use device-side zero-sync planning (full-model CUDA graphs) when all experts
+        // fit in VRAM (n_ram == 0), or when explicitly forced via PHONON_DEV_MOE_FORCE=1.
+        // When n_ram > 0, VRAM LRU + H2D DMA avoids uncached zero-copy PCIe GEMM reads.
+        self.stats.n_ram == 0 || self.force_dev_moe
     }
 
     pub fn device_plan_tables(&self) -> Option<(&DeviceBuf, &DeviceBuf, Option<&DeviceBuf>)> {
