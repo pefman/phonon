@@ -510,6 +510,10 @@
     "notes": {
       "type": "string",
       "maxLength": 200
+    },
+    "hardware_details": {
+      "type": "object",
+      "description": "Optional extended hardware inventory, GPU telemetry during the run, and short RAM/PCIe bandwidth measurements. Unreadable values are the string 'unknown'."
     }
   },
   "$defs": {

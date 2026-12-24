@@ -14,9 +14,13 @@ import socket
 import statistics
 import subprocess
 import sys
+
 import time
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hwinfo  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMMUNITY_DIR = REPO_ROOT / 'benchmarks' / 'community'
@@ -576,6 +580,10 @@ def run_community_submit(bench_mod: Any, args: Any) -> int:
     vram_hwm = [bench_mod.query_vram_used_mib()]
     proc_ram_hwm = 0.0
 
+    print('[submit] collecting extended hardware info...', flush=True)
+    hw_details = hwinfo.collect_details(model_path, bandwidth=False)
+    telemetry = hwinfo.GpuTelemetry(interval_s=1.0).start()
+
     # --- Phase 1: N=1 server (standard workloads + Q2 + reference prefix + DFlash-on golden) ---
     port1 = bench_mod.find_free_port()
     cmd1 = bench_mod.build_server_cmd(style, server_bin, model_path, tok_path, port1, 16384, 'nvfp4', None, 1, None)
@@ -706,6 +714,20 @@ def run_community_submit(bench_mod: Any, args: Any) -> int:
     finally:
         _stop_server(proc3)
 
+    telemetry.stop()
+    if not getattr(args, 'no_hw_bandwidth', False):
+        print('[submit] running short RAM and pinned PCIe bandwidth tests...', flush=True)
+        bw = hwinfo.run_bandwidth_tests()
+        hw_details['bandwidth'] = bw['bandwidth']
+        hw_details['system'] = hwinfo.system_details(model_path, bw['cuda_versions'])
+    tel = telemetry.summary()
+    hw_details['gpu_telemetry'] = tel
+    hw_details['gpu']['pcie_link_in_use'] = (
+        tel['pcie_link_under_load']
+        if tel['pcie_link_under_load'] != hwinfo.UNKNOWN
+        else hw_details.get('bandwidth', {}).get('pcie_link_during_transfer', hwinfo.UNKNOWN)
+    )
+
     overall_pass = bool(q2_res['pass']) and bool(df_id_res['pass']) and (ref_res['pass'] is not False)
     payload = {
         'schema': 'phonon-community-bench/1',
@@ -741,6 +763,7 @@ def run_community_submit(bench_mod: Any, args: Any) -> int:
             'overall': 'pass' if overall_pass else 'fail',
         },
         'notes': notes,
+        'hardware_details': hw_details,
     }
 
     rendered = json.dumps(payload, indent=2) + '\n'

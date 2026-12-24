@@ -12,6 +12,7 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import http.client
+
 import json
 import math
 import os
@@ -26,6 +27,9 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hwinfo  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -240,7 +244,7 @@ def query_host_ram_used_gib() -> float:
 
 
 def collect_hardware_snapshot() -> dict[str, Any]:
-    """Collect a public-safe hardware snapshot (no hostname, paths, kernel, or channel quirks)."""
+    """Collect a public-safe hardware snapshot (no hostname, serial numbers, usernames, MACs, or paths)."""
     snap: dict[str, Any] = {
         "recorded_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "gpu": "unknown",
@@ -304,7 +308,6 @@ def collect_hardware_snapshot() -> dict[str, Any]:
         pass
 
     # Detect DDR generation/speed without root if inxi is available.
-    # Never record channel topology or DIMM slot layout.
     try:
         out = subprocess.check_output(["inxi", "-m", "-c", "0"], text=True, timeout=5, stderr=subprocess.DEVNULL)
         m_type = re.search(r"\btype:\s*(DDR[345])\b", out, re.I)
@@ -834,6 +837,53 @@ def render_warm_markdown(warm: dict[str, Any] | None) -> list[str]:
     return lines
 
 
+def _fmt(v: Any, unit: str = "") -> str:
+    if v is None or v == hwinfo.UNKNOWN:
+        return "unknown"
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    if isinstance(v, list):
+        return ", ".join(str(x) for x in v) if v else "none"
+    return f"{v}{unit}"
+
+
+def render_hardware_details(d: dict[str, Any] | None) -> list[str]:
+    if not d:
+        return []
+    g = d.get("gpu", {})
+    t = d.get("gpu_telemetry", {})
+    c = d.get("cpu", {})
+    r = d.get("ram", {})
+    b = d.get("bandwidth", {})
+    sy = d.get("system", {})
+    rows = [
+        ("GPU compute capability", _fmt(g.get("compute_capability"))),
+        ("GPU max clocks (SM / memory)", f"{_fmt(g.get('max_sm_clock_mhz'), ' MHz')} / {_fmt(g.get('max_memory_clock_mhz'), ' MHz')}"),
+        ("GPU power limit", _fmt(g.get("power_limit_w"), " W")),
+        ("PCIe link in use (under load)", _fmt(g.get("pcie_link_in_use"))),
+        ("GPU power during run (avg / peak)", f"{_fmt(t.get('power_avg_w'), ' W')} / {_fmt(t.get('power_peak_w'), ' W')}"),
+        ("GPU max temperature during run", _fmt(t.get("temp_max_c"), " °C")),
+        ("GPU clocks during run, median (SM / memory)", f"{_fmt(t.get('sm_clock_median_mhz'), ' MHz')} / {_fmt(t.get('memory_clock_median_mhz'), ' MHz')}"),
+        ("GPU throttle reasons during run (other than idle)", _fmt(t.get("throttle_reasons_other_than_idle"))),
+        ("CPU cores / threads", f"{_fmt(c.get('physical_cores'))} / {_fmt(c.get('threads'))}"),
+        ("CPU max boost", _fmt(c.get("max_boost_mhz"), " MHz")),
+        ("CPU L3 cache", _fmt(c.get("l3_cache"))),
+        ("CPU AVX2 / AVX-512", f"{_fmt(c.get('avx2'))} / {_fmt(c.get('avx512'))}"),
+        ("RAM type / speed", f"{_fmt(r.get('type'))} / {_fmt(r.get('speed_mt_s'), ' MT/s')}"),
+        ("RAM populated DIMMs / channels", f"{_fmt(r.get('populated_dimms'))} / {_fmt(r.get('channels'))}"),
+        ("RAM bandwidth, multi-threaded copy / read", f"{_fmt(b.get('ram_copy_gb_s'), ' GB/s')} / {_fmt(b.get('ram_read_gb_s'), ' GB/s')}"),
+        ("Pinned PCIe bandwidth H2D / D2H", f"{_fmt(b.get('pcie_h2d_pinned_gb_s'), ' GB/s')} / {_fmt(b.get('pcie_d2h_pinned_gb_s'), ' GB/s')}"),
+        ("OS / kernel", f"{_fmt(sy.get('distro'))} / {_fmt(sy.get('kernel'))}"),
+        ("Phonon version / commit", f"{_fmt(sy.get('phonon_version'))} / {_fmt(sy.get('git_commit'))}"),
+        ("CUDA driver / runtime", f"{_fmt(sy.get('cuda_driver'))} / {_fmt(sy.get('cuda_runtime'))}"),
+        ("Model storage", _fmt(sy.get("model_storage"))),
+    ]
+    out = ["## Hardware details", "", "| Field | Value |", "|---|---|"]
+    out += [f"| {k} | {v} |" for k, v in rows]
+    out.append("")
+    return out
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     hw = report["hardware"]
     wl = report["workloads"]
@@ -858,6 +908,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"| Host memory | {hw['ram_gib']} GiB {hw['ram_type']} |",
         f"| Recorded | {hw['recorded_utc']} |",
         "",
+    ]
+    lines += render_hardware_details(hw.get("details"))
+    lines += [
         "## Headline metrics (standard suite, cold: prefix cache off)",
         "",
         "| Workload | Prompt tok | Gen tok | Prefill tok/s (med, min–max, ±σ) | Decode tok/s (med, min–max, ±σ) | TTFT p50 / p99 (ms) | ITL p50 / p99 (ms) |",
@@ -996,6 +1049,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--serve-arg", action="append", default=[], help="Extra argument passed to the server as-is (repeatable, e.g. --serve-arg=--flag --serve-arg=value)")
     p.add_argument("--dry-run", action="store_true", help="Validate CLI detection and print plan without running")
     p.add_argument("--submit", action="store_true", help="Run the fixed community-1 profile + correctness checks and write a community submission JSON")
+    p.add_argument("--no-hw-bandwidth", action="store_true", help="Skip the short RAM and pinned PCIe bandwidth tests in the hardware details")
     p.add_argument("--ram-channels", type=int, default=None, help="Override RAM channel count for --submit (sets channels_source=user)")
     p.add_argument("--notes", default="", help="Optional free-text note for --submit (max 200 chars, shown in review)")
     p.add_argument("--yes", action="store_true", help="Skip interactive confirmation when writing the --submit JSON")
@@ -1060,6 +1114,12 @@ def main(argv: list[str] | None = None) -> int:
 
     t_suite_start = time.perf_counter()
     hw = collect_hardware_snapshot()
+    print("[bench] collecting extended hardware info...", flush=True)
+    # Static inventory only here; the bandwidth tests run after the timed suite so they
+    # cannot evict the model from the page cache or warm up the GPU before loading.
+    details = hwinfo.collect_details(model_path, bandwidth=False)
+    hw["details"] = details
+    telemetry = hwinfo.GpuTelemetry(interval_s=1.0).start()
     local_tok = LocalTokenizer(tok_path or model_path.parent)
     vram_hwm = [query_vram_used_mib()]
 
@@ -1167,6 +1227,20 @@ def main(argv: list[str] | None = None) -> int:
     warm = None
     if args.suite == "standard" and not args.concurrency_only:
         warm = run_warm_pass(args, style, server_bin, model_path, tok_path, extra_env, vram_hwm)
+
+    telemetry.stop()
+    if not args.no_hw_bandwidth:
+        print("[bench] running short RAM and pinned PCIe bandwidth tests...", flush=True)
+        bw = hwinfo.run_bandwidth_tests()
+        details["bandwidth"] = bw["bandwidth"]
+        details["system"] = hwinfo.system_details(model_path, bw["cuda_versions"])
+    tel = telemetry.summary()
+    details["gpu_telemetry"] = tel
+    details["gpu"]["pcie_link_in_use"] = (
+        tel["pcie_link_under_load"]
+        if tel["pcie_link_under_load"] != hwinfo.UNKNOWN
+        else details.get("bandwidth", {}).get("pcie_link_during_transfer", hwinfo.UNKNOWN)
+    )
 
     stderr_info = parse_server_stderr(stderr_lines)
     wall_s = time.perf_counter() - t_suite_start
