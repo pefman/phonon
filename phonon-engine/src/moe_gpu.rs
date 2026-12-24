@@ -365,6 +365,7 @@ pub struct MoeWorkspace {
     scratch_up_in_scales: Vec<f32>,
     scratch_down_in_scales: Vec<f32>,
     scratch_gu_descs: Vec<Nvfp4GateUpDesc>,
+    scratch_dn_descs: Vec<Nvfp4GroupDesc>,
     scratch_tiles_gu: Vec<Nvfp4TileWork>,
     scratch_tiles_down: Vec<Nvfp4TileWork>,
     split_t1_overlap: bool,
@@ -601,6 +602,7 @@ impl MoeWorkspace {
             scratch_up_in_scales: Vec::with_capacity(128),
             scratch_down_in_scales: Vec::with_capacity(128),
             scratch_gu_descs: Vec::with_capacity(64),
+            scratch_dn_descs: Vec::with_capacity(64),
             scratch_tiles_gu: Vec::with_capacity(2048),
             scratch_tiles_down: Vec::with_capacity(4096),
             split_t1_overlap: std::env::var("PHONON_SPLIT_T1").ok().as_deref() != Some("0"),
@@ -840,6 +842,47 @@ impl MoeWorkspace {
             }
         }
         Ok((gate_descs, up_descs, down_descs))
+    }
+
+    /// Zero-allocation descriptor builder directly into scratch_gu_descs and scratch_dn_descs.
+    fn fill_gu_dn_descs(
+        &mut self,
+        weights: &EngineWeights,
+        layer_idx: usize,
+        buckets: &[ExpertBucket],
+        base_ptrs: &[*const u8],
+    ) -> EngineResult<()> {
+        self.scratch_gu_descs.clear();
+        self.scratch_dn_descs.clear();
+        let lay = &self.layout;
+        for (b, &e_ptr) in buckets.iter().zip(base_ptrs.iter()) {
+            let erec = weights
+                .expert_record(layer_idx, b.expert_id as usize)
+                .ok_or_else(|| {
+                    EngineError::Invalid(format!("missing expert ({layer_idx}, {})", b.expert_id))
+                })?;
+            unsafe {
+                self.scratch_gu_descs.push(Nvfp4GateUpDesc {
+                    gate_codes: e_ptr.add(lay.gate_codes_off),
+                    gate_scales: e_ptr.add(lay.gate_scales_off),
+                    up_codes: e_ptr.add(lay.up_codes_off),
+                    up_scales: e_ptr.add(lay.up_scales_off),
+                    x_offset: b.x_offset,
+                    m_e: b.m_e,
+                    alpha_gate: erec.gate.input_scale * erec.gate.scale2,
+                    alpha_up: erec.up.input_scale * erec.up.scale2,
+                });
+                self.scratch_dn_descs.push(Nvfp4GroupDesc {
+                    w_codes: e_ptr.add(lay.down_codes_off),
+                    w_scales: e_ptr.add(lay.down_scales_off),
+                    x_offset: b.x_offset,
+                    m_e: b.m_e,
+                    alpha: erec.down.input_scale * erec.down.scale2,
+                    _pad: 0,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Stage one chunk of PinnedRam / Ssd experts into vram_slots[s] on copy_stream and record h2d_done[s].
@@ -2269,34 +2312,16 @@ impl MoeWorkspace {
             let mut off_r_gu = 0usize;
             let mut off_r_dn = 0usize;
             if !ready_vram_buckets.is_empty() {
-                let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, &ready_vram_buckets, &ready_vram_ptrs)?;
-                self.scratch_gu_descs.clear();
-                for (g, u) in gd.iter().zip(ud.iter()) {
-                    self.scratch_gu_descs.push(Nvfp4GateUpDesc {
-                        gate_codes: g.w_codes, gate_scales: g.w_scales,
-                        up_codes: u.w_codes, up_scales: u.w_scales,
-                        x_offset: g.x_offset, m_e: g.m_e,
-                        alpha_gate: g.alpha, alpha_up: u.alpha,
-                    });
-                }
+                self.fill_gu_dn_descs(weights, layer_idx, &ready_vram_buckets, &ready_vram_ptrs)?;
                 off_r_gu = Self::stage_pinned_offset(&mut self.pinned_meta, &mut meta_off, as_bytes_gu_desc(&self.scratch_gu_descs))?;
-                off_r_dn = Self::stage_pinned_offset(&mut self.pinned_meta, &mut meta_off, as_bytes_desc(&dd))?;
+                off_r_dn = Self::stage_pinned_offset(&mut self.pinned_meta, &mut meta_off, as_bytes_desc(&self.scratch_dn_descs))?;
             }
             let mut off_p_gu = 0usize;
             let mut off_p_dn = 0usize;
             if !promoted_lru_buckets.is_empty() {
-                let (gd, ud, dd) = self.build_descs_for_ptrs(weights, layer_idx, &promoted_lru_buckets, &promoted_lru_ptrs)?;
-                self.scratch_gu_descs.clear();
-                for (g, u) in gd.iter().zip(ud.iter()) {
-                    self.scratch_gu_descs.push(Nvfp4GateUpDesc {
-                        gate_codes: g.w_codes, gate_scales: g.w_scales,
-                        up_codes: u.w_codes, up_scales: u.w_scales,
-                        x_offset: g.x_offset, m_e: g.m_e,
-                        alpha_gate: g.alpha, alpha_up: u.alpha,
-                    });
-                }
+                self.fill_gu_dn_descs(weights, layer_idx, &promoted_lru_buckets, &promoted_lru_ptrs)?;
                 off_p_gu = Self::stage_pinned_offset(&mut self.pinned_meta, &mut meta_off, as_bytes_gu_desc(&self.scratch_gu_descs))?;
-                off_p_dn = Self::stage_pinned_offset(&mut self.pinned_meta, &mut meta_off, as_bytes_desc(&dd))?;
+                off_p_dn = Self::stage_pinned_offset(&mut self.pinned_meta, &mut meta_off, as_bytes_desc(&self.scratch_dn_descs))?;
             }
 
             // Copy tiny metadata (~2-4 KB) from mapped pinned_meta to meta_dev using a 1-block SM
