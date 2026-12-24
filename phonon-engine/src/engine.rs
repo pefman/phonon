@@ -3782,10 +3782,11 @@ impl Engine {
 
         let graph_t1 =
             t == 1 && !is_dflash_verify && !hooks.is_enabled() && chain.cuda_graphs_enabled;
-        let graph_t4 = (2..=8).contains(&t)
-            && is_dflash_verify
-            && !hooks.is_enabled()
-            && chain.cuda_graphs_enabled;
+        // Tiered verify breaks out of CUDA graphs at every layer for host-side MoE staging;
+        // 121 tiny per-layer graphs per T cost VRAM (evicting resident experts) and capture/launch
+        // overhead, regressing DFlash verify vs direct PDL launches. Keep T=1 graphs and all-VRAM
+        // full_decode_graphs enabled.
+        let graph_t4 = false;
         let use_graphs = graph_t1 || graph_t4;
         if graph_t1 {
             if slot.decode_gdn_pre_router.len() < num_layers {
@@ -4896,7 +4897,6 @@ impl Engine {
         let df = self.dflash.as_mut().unwrap();
 
         if n_kept < verify_t {
-            slot.decode_gdn_pre_router.clear();
             for kv in slot.kv_caches_gpu.iter_mut().flatten() {
                 kv.seq_len = new_len;
             }
