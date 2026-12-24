@@ -3886,7 +3886,7 @@ impl Engine {
             && !hooks.is_enabled()
             && chain.cuda_graphs_enabled
             && pool.can_tiered_device_plan()
-            && std::env::var("PHONON_GRAPH_T4").ok().as_deref() != Some("0");
+            && std::env::var("PHONON_GRAPH_T4").ok().as_deref() == Some("1");
         let use_graphs = graph_t1 || graph_t4;
         if graph_t1 {
             if slot.decode_gdn_pre_router.len() < num_layers {
@@ -3926,6 +3926,9 @@ impl Engine {
             && !hooks.is_enabled()
             && pool.can_tiered_device_plan()
             && moe_ws.can_use_tiered_nosync(t);
+        // Run the GPU hit planner on a side stream so it overlaps the shared expert.
+        let plan_side = use_tiered_nosync
+            && std::env::var("PHONON_PLAN_SIDE").ok().as_deref() != Some("0");
         if use_tiered_nosync {
             pool.flush_vram_ptr_patches(&chain.stream)?;
         }
@@ -4450,6 +4453,9 @@ impl Engine {
                     .map_err(map_err)?;
                     // GPU-side hit planner writes VRAM hit descriptors + mapped host status (seq)
                     // WITHOUT stopping the GPU; immediately enqueue shared_expert + hit MoE!
+                    if plan_side {
+                        moe_ws.fork_tiered_hit_plan(pool, li, &chain.routed_ids_dev, t, &chain.stream)?;
+                    } else {
                     moe_ws.launch_tiered_hit_plan_dev(
                         pool,
                         li,
@@ -4457,6 +4463,7 @@ impl Engine {
                         t,
                         &chain.stream,
                     )?;
+                    }
                     if t <= 16 && (h & 7) == 0 {
                         shared_expert_gate_up_silu_sgate_mat_dev(
                             &chain.block_in_dev,
@@ -4519,6 +4526,9 @@ impl Engine {
                             h,
                             &chain.stream,
                         )?;
+                    }
+                    if plan_side {
+                        moe_ws.join_tiered_hit_plan(&chain.stream)?;
                     }
                     moe_ws.launch_tiered_hit_moe_dev(&chain.block_in_dev, pool.all_gate_up_same_in_scale(), t, &chain.stream)?;
                 } else {

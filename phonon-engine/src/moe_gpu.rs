@@ -316,6 +316,11 @@ pub struct MoeWorkspace {
     h2d_done: [CudaEvent; 2],
     lru_h2d_done: CudaEvent,
     compute_done: [CudaEvent; 2],
+    // Side stream for the tiered hit planner so it overlaps the shared expert
+    // instead of delaying it on the compute stream.
+    plan_stream: CudaStream,
+    plan_fork_ev: CudaEvent,
+    plan_done_ev: CudaEvent,
 
     // Persistent VRAM activation / intermediate / output / metadata scratch
     x_tok_dev: DeviceBuf,
@@ -499,6 +504,9 @@ impl MoeWorkspace {
             create_event().map_err(map_err)?,
         ];
         let lru_h2d_done = create_event().map_err(map_err)?;
+        let plan_stream = create_stream().map_err(map_err)?;
+        let plan_fork_ev = create_event().map_err(map_err)?;
+        let plan_done_ev = create_event().map_err(map_err)?;
         let compute_done = [
             create_event().map_err(map_err)?,
             create_event().map_err(map_err)?,
@@ -566,6 +574,9 @@ impl MoeWorkspace {
             h2d_done,
             lru_h2d_done,
             compute_done,
+            plan_stream,
+            plan_fork_ev,
+            plan_done_ev,
             x_tok_dev,
             mlp_out_dev,
             pair_tok_idx_dev,
@@ -1955,6 +1966,22 @@ impl MoeWorkspace {
             && self.hidden.is_multiple_of(32)
             && (self.hidden / 16).is_multiple_of(4)
             && (self.inter / 16).is_multiple_of(4)
+    }
+
+    /// Fork the tiered hit planner onto plan_stream: plan_stream waits for everything queued on
+    /// `stream` so far (router output, earlier vram_ptrs patches), then runs the planner.
+    pub fn fork_tiered_hit_plan(&mut self, pool: &ExpertPool, li: usize, routed_ids_dev: &DeviceBuf, t: usize, stream: &CudaStream) -> EngineResult<()> {
+        phonon_kernels::event_record(&self.plan_fork_ev, stream).map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+        phonon_kernels::stream_wait_event(&self.plan_stream, &self.plan_fork_ev).map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+        let ps = &self.plan_stream as *const CudaStream;
+        // SAFETY: plan_stream is owned by self and not mutably borrowed elsewhere here.
+        self.launch_tiered_hit_plan_dev(pool, li, routed_ids_dev, t, unsafe { &*ps })?;
+        phonon_kernels::event_record(&self.plan_done_ev, &self.plan_stream).map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))
+    }
+
+    /// Make `stream` wait until the forked hit planner has written its descriptors.
+    pub fn join_tiered_hit_plan(&self, stream: &CudaStream) -> EngineResult<()> {
+        phonon_kernels::stream_wait_event(stream, &self.plan_done_ev).map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))
     }
 
     /// Launch GPU-side tiered hit planner right after router_topk_softmax_dev (zero CPU sync).
