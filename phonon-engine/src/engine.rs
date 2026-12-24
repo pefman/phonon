@@ -896,6 +896,31 @@ impl Engine {
 
         let initial_profile: Option<ExpertProfile> = if let Some(ref p) = opts.tier.expert_profile {
             Some(ExpertProfile::load(p)?)
+        } else if !opts.tier.calibrate && std::env::var_os("PHONON_NO_SIDECAR_PROFILE").is_none() {
+            let mut sidecar = pack_path.as_os_str().to_os_string();
+            sidecar.push(".profile.json");
+            let sidecar_path = std::path::PathBuf::from(sidecar);
+            if sidecar_path.is_file() {
+                match ExpertProfile::load(&sidecar_path) {
+                    Ok(prof) => {
+                        eprintln!(
+                            "tiering: loaded sidecar expert profile {} ({} hits)",
+                            sidecar_path.display(),
+                            prof.total_count()
+                        );
+                        Some(prof)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "tiering warning: ignoring invalid sidecar profile {}: {e}",
+                            sidecar_path.display()
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
         } else {
             None
         };

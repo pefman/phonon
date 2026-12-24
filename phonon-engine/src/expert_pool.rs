@@ -776,6 +776,15 @@ impl ExpertPool {
                 .map_err(|e| EngineError::Cuda(format!("expert_pool final h2d sync: {e}")))?;
         }
 
+        // Seed initial LRU recency from plan.vram_order (hottest first) so early misses evict
+        // the coldest initial VRAM experts rather than low-index hot experts.
+        let vram_order_len = plan.vram_order.len();
+        let mut initial_rank: Vec<Vec<u64>> =
+            vec![vec![0u64; plan.experts_per_layer]; plan.num_layers];
+        for (idx, &(l, e)) in plan.vram_order.iter().enumerate() {
+            initial_rank[l][e] = (vram_order_len - idx) as u64;
+        }
+
         // Build per-layer LRU slot tables from VRAM-resident experts that have a PinnedRam backing.
         let mut lru_slots: Vec<Vec<LruSlot>> = vec![Vec::new(); plan.num_layers];
         let mut slot_of_expert: Vec<Vec<u16>> =
@@ -796,7 +805,7 @@ impl ExpertPool {
                         byte_off,
                         ptr: ptr as usize,
                         expert: e,
-                        last_used: 0,
+                        last_used: initial_rank[l][e],
                     });
                     total_lru_slots += 1;
                 }
@@ -886,7 +895,7 @@ impl ExpertPool {
                 min_slots_per_layer: ((stats.n_vram / plan.num_layers.max(1)) / 2).clamp(16, 48),
                 rebalance_clock: 0,
                 rebalance_steals: 0,
-                clock: 0,
+                clock: (vram_order_len as u64).saturating_add(1),
                 hits: 0,
                 misses: 0,
             }),
