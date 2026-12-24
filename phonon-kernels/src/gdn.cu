@@ -262,12 +262,12 @@ __global__ void gdn_recurrence_gated_norm_kernel_128(
 
 // ---------------------------------------------------------------------------
 // Kernel 2b (Decode T == 1): Multi-CTA split-column GDN recurrence (zero spills).
-// Grid: dim3(num_v_heads, 8) = 256 CTAs on 84 SMs, 256 threads/CTA.
-// Each CTA handles 16 contiguous columns (64B = 2 full 32B L2 sectors, 100% coalesced).
-// Each thread holds only 8 floats of S in registers (0 bytes stack frame / 0 spills).
+// Grid: dim3(num_v_heads, 4) = 128 CTAs, 128 threads/CTA (4 warps).
+// Each CTA handles 32 contiguous columns (8 float4s = 128B full cache line, 100% coalesced).
+// Preserves the exact (rg=0..15, r=0..7, i=rg+r*16) FP32 accumulation order bit-for-bit.
 // 100% stateless & CUDA Graph capture safe.
 // ---------------------------------------------------------------------------
-__global__ void gdn_decode_split_kernel_128(
+__global__ void __launch_bounds__(128) gdn_decode_split_kernel_128(
     const float* __restrict__ qkv_act,  // [1, qkv_dim]
     const float* __restrict__ a_in,     // [num_v_heads]
     const float* __restrict__ b_in,     // [num_v_heads]
@@ -279,24 +279,24 @@ __global__ void gdn_decode_split_kernel_128(
     int num_v_heads
 ) {
     const int hv = blockIdx.x;
-    const int split = blockIdx.y; // 0..7
-    const int tid = threadIdx.x;  // 0..255
+    const int split = blockIdx.y; // 0..3
+    const int tid = threadIdx.x;  // 0..127
     if (hv >= num_v_heads) return;
 
-    const int col_local = tid & 15; // 0..15
-    const int rg = tid >> 4;        // 0..15 (row group)
-    const int j = split * 16 + col_local;
+    const int col4 = tid & 7;     // 0..7 (8 float4s = 32 cols = 128B)
+    const int rg = tid >> 3;      // 0..15 (exact 16 row groups)
+    const int j4_off = split * 8 + col4;
 
     const int heads_per_k = num_v_heads / num_k_heads;
     const int hk = hv / heads_per_k;
     const int q_size = num_k_heads * 128;
 
-    float* s_base = ssm_state + (size_t)hv * (128 * 128);
-    float s_raw[8];
+    float4* s_base4 = reinterpret_cast<float4*>(ssm_state + (size_t)hv * (128 * 128));
+    float4 s_raw[8];
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         int i = rg + r * 16;
-        s_raw[r] = s_base[i * 128 + j];
+        s_raw[r] = s_base4[i * 32 + j4_off];
     }
     pdl_wait();
 
@@ -304,12 +304,12 @@ __global__ void gdn_decode_split_kernel_128(
     __shared__ float sh_k[128];
     __shared__ float sh_qss[4];
     __shared__ float sh_kss[4];
-    __shared__ float sh_red[16][17];
-    __shared__ float sh_delta[16];
+    __shared__ float4 sh_red4[16][9];
+    __shared__ float4 sh_delta4[8];
     __shared__ float sh_decay;
     __shared__ float sh_beta;
 
-    if (tid < 128) {
+    {
         float qv = qkv_act[hk * 128 + tid];
         float kv = qkv_act[q_size + hk * 128 + tid];
         float q2 = qv * qv;
@@ -334,7 +334,7 @@ __global__ void gdn_decode_split_kernel_128(
     }
     __syncthreads();
 
-    if (tid < 128) {
+    {
         float q_ss = sh_qss[0] + sh_qss[1] + sh_qss[2] + sh_qss[3];
         float k_ss = sh_kss[0] + sh_kss[1] + sh_kss[2] + sh_kss[3];
         float q_inv = (1.0f / sqrtf(q_ss + 1e-6f)) * (1.0f / sqrtf(128.0f));
@@ -346,48 +346,79 @@ __global__ void gdn_decode_split_kernel_128(
 
     const float decay = sh_decay;
 
-    float s_reg[8];
-    float v_pred_part = 0.0f;
+    float4 v_pred_part = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         int i = rg + r * 16;
-        float s = s_raw[r] * decay;
-        s_reg[r] = s;
-        v_pred_part += s * sh_k[i];
+        float ki = sh_k[i];
+        s_raw[r].x *= decay;
+        s_raw[r].y *= decay;
+        s_raw[r].z *= decay;
+        s_raw[r].w *= decay;
+        v_pred_part.x += s_raw[r].x * ki;
+        v_pred_part.y += s_raw[r].y * ki;
+        v_pred_part.z += s_raw[r].z * ki;
+        v_pred_part.w += s_raw[r].w * ki;
     }
-    sh_red[rg][col_local] = v_pred_part;
+    sh_red4[rg][col4] = v_pred_part;
     __syncthreads();
 
     if (rg == 0) {
-        float v_pred = 0.0f;
+        float4 v_pred = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
-            v_pred += sh_red[r][col_local];
+            float4 t = sh_red4[r][col4];
+            v_pred.x += t.x;
+            v_pred.y += t.y;
+            v_pred.z += t.z;
+            v_pred.w += t.w;
         }
-        float vj = qkv_act[2 * q_size + hv * 128 + j];
-        sh_delta[col_local] = sh_beta * (vj - v_pred);
+        const float4* v4 = reinterpret_cast<const float4*>(qkv_act + 2 * q_size + hv * 128);
+        float4 vj = v4[j4_off];
+        float beta = sh_beta;
+        sh_delta4[col4] = make_float4(
+            beta * (vj.x - v_pred.x),
+            beta * (vj.y - v_pred.y),
+            beta * (vj.z - v_pred.z),
+            beta * (vj.w - v_pred.w)
+        );
     }
     __syncthreads();
 
-    const float delta = sh_delta[col_local];
-    float o_part = 0.0f;
+    const float4 delta = sh_delta4[col4];
+    float4 o_part = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         int i = rg + r * 16;
-        float s = s_reg[r] + sh_k[i] * delta;
-        s_base[i * 128 + j] = s;
-        o_part += s * sh_q[i];
+        float ki = sh_k[i];
+        float qi = sh_q[i];
+        float4 s = make_float4(
+            s_raw[r].x + ki * delta.x,
+            s_raw[r].y + ki * delta.y,
+            s_raw[r].z + ki * delta.z,
+            s_raw[r].w + ki * delta.w
+        );
+        s_base4[i * 32 + j4_off] = s;
+        o_part.x += s.x * qi;
+        o_part.y += s.y * qi;
+        o_part.z += s.z * qi;
+        o_part.w += s.w * qi;
     }
-    sh_red[rg][col_local] = o_part;
+    sh_red4[rg][col4] = o_part;
     __syncthreads();
 
     if (rg == 0) {
-        float o_j = 0.0f;
+        float4 o_j = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
-            o_j += sh_red[r][col_local];
+            float4 t = sh_red4[r][col4];
+            o_j.x += t.x;
+            o_j.y += t.y;
+            o_j.z += t.z;
+            o_j.w += t.w;
         }
-        out[hv * 128 + j] = o_j;
+        float4* out4 = reinterpret_cast<float4*>(out + hv * 128);
+        out4[j4_off] = o_j;
     }
     pdl_trigger();
 }
@@ -396,7 +427,7 @@ __global__ void gdn_decode_split_kernel_128(
 // gdn_decode_split_kernel_128. Loads ssm_state once into 8 regs/thread; optionally skips
 // writeback (write_state == 0) for zero-snapshot speculative verify, or skips out write
 // (out == nullptr) for fast prefix commit.
-__global__ void gdn_decode_split_seq_kernel_128(
+__global__ void __launch_bounds__(128) gdn_decode_split_seq_kernel_128(
     const float* __restrict__ qkv_act,  // [T, qkv_dim]
     const float* __restrict__ a_in,     // [T, num_v_heads]
     const float* __restrict__ b_in,     // [T, num_v_heads]
@@ -410,13 +441,13 @@ __global__ void gdn_decode_split_seq_kernel_128(
     int write_state
 ) {
     const int hv = blockIdx.x;
-    const int split = blockIdx.y;
-    const int tid = threadIdx.x;
+    const int split = blockIdx.y; // 0..3
+    const int tid = threadIdx.x;  // 0..127
     if (hv >= num_v_heads) return;
 
-    const int col_local = tid & 15;
-    const int rg = tid >> 4;
-    const int j = split * 16 + col_local;
+    const int col4 = tid & 7;
+    const int rg = tid >> 3;
+    const int j4_off = split * 8 + col4;
 
     const int heads_per_k = num_v_heads / num_k_heads;
     const int hk = hv / heads_per_k;
@@ -428,25 +459,26 @@ __global__ void gdn_decode_split_seq_kernel_128(
     __shared__ float sh_k[128];
     __shared__ float sh_qss[4];
     __shared__ float sh_kss[4];
-    __shared__ float sh_red[16][17];
-    __shared__ float sh_delta[16];
+    __shared__ float4 sh_red4[16][9];
+    __shared__ float4 sh_delta4[8];
     __shared__ float sh_decay;
     __shared__ float sh_beta;
 
-    float* s_base = ssm_state + (size_t)hv * (128 * 128);
-    float s_reg[8];
+    float4* s_base4 = reinterpret_cast<float4*>(ssm_state + (size_t)hv * (128 * 128));
+    float4 s_reg[8];
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         int i = rg + r * 16;
-        s_reg[r] = s_base[i * 128 + j];
+        s_reg[r] = s_base4[i * 32 + j4_off];
     }
+    pdl_wait();
 
     const float neg_exp_alog = (tid == 0) ? -(float)exp((double)a_log[hv]) : 0.0f;
     const float dt_b = (tid == 0) ? dt_bias[hv] : 0.0f;
 
     for (int tok = 0; tok < T; ++tok) {
         const float* row = qkv_act + static_cast<size_t>(tok) * qkv_dim;
-        if (tid < 128) {
+        {
             float qv = row[hk * 128 + tid];
             float kv = row[q_size + hk * 128 + tid];
             float q2 = qv * qv;
@@ -470,7 +502,7 @@ __global__ void gdn_decode_split_seq_kernel_128(
         }
         __syncthreads();
 
-        if (tid < 128) {
+        {
             float q_ss = sh_qss[0] + sh_qss[1] + sh_qss[2] + sh_qss[3];
             float k_ss = sh_kss[0] + sh_kss[1] + sh_kss[2] + sh_kss[3];
             float q_inv = (1.0f / sqrtf(q_ss + 1e-6f)) * (1.0f / sqrtf(128.0f));
@@ -481,47 +513,76 @@ __global__ void gdn_decode_split_seq_kernel_128(
         __syncthreads();
 
         const float decay = sh_decay;
-        float v_pred_part = 0.0f;
+        float4 v_pred_part = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             int i = rg + r * 16;
-            float s = s_reg[r] * decay;
-            s_reg[r] = s;
-            v_pred_part += s * sh_k[i];
+            float ki = sh_k[i];
+            s_reg[r].x *= decay;
+            s_reg[r].y *= decay;
+            s_reg[r].z *= decay;
+            s_reg[r].w *= decay;
+            v_pred_part.x += s_reg[r].x * ki;
+            v_pred_part.y += s_reg[r].y * ki;
+            v_pred_part.z += s_reg[r].z * ki;
+            v_pred_part.w += s_reg[r].w * ki;
         }
-        sh_red[rg][col_local] = v_pred_part;
+        sh_red4[rg][col4] = v_pred_part;
         __syncthreads();
 
         if (rg == 0) {
-            float v_pred = 0.0f;
+            float4 v_pred = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             #pragma unroll
             for (int r = 0; r < 16; ++r) {
-                v_pred += sh_red[r][col_local];
+                float4 t = sh_red4[r][col4];
+                v_pred.x += t.x;
+                v_pred.y += t.y;
+                v_pred.z += t.z;
+                v_pred.w += t.w;
             }
-            float vj = row[2 * q_size + hv * 128 + j];
-            sh_delta[col_local] = sh_beta * (vj - v_pred);
+            const float4* v4 = reinterpret_cast<const float4*>(row + 2 * q_size + hv * 128);
+            float4 vj = v4[j4_off];
+            float beta = sh_beta;
+            sh_delta4[col4] = make_float4(
+                beta * (vj.x - v_pred.x),
+                beta * (vj.y - v_pred.y),
+                beta * (vj.z - v_pred.z),
+                beta * (vj.w - v_pred.w)
+            );
         }
         __syncthreads();
 
-        const float delta = sh_delta[col_local];
-        float o_part = 0.0f;
+        const float4 delta = sh_delta4[col4];
+        float4 o_part = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             int i = rg + r * 16;
-            float s = s_reg[r] + sh_k[i] * delta;
-            s_reg[r] = s;
-            o_part += s * sh_q[i];
+            float ki = sh_k[i];
+            float qi = sh_q[i];
+            s_reg[r].x += ki * delta.x;
+            s_reg[r].y += ki * delta.y;
+            s_reg[r].z += ki * delta.z;
+            s_reg[r].w += ki * delta.w;
+            o_part.x += s_reg[r].x * qi;
+            o_part.y += s_reg[r].y * qi;
+            o_part.z += s_reg[r].z * qi;
+            o_part.w += s_reg[r].w * qi;
         }
         if (out != nullptr) {
-            sh_red[rg][col_local] = o_part;
+            sh_red4[rg][col4] = o_part;
             __syncthreads();
             if (rg == 0) {
-                float o_j = 0.0f;
+                float4 o_j = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 #pragma unroll
                 for (int r = 0; r < 16; ++r) {
-                    o_j += sh_red[r][col_local];
+                    float4 t = sh_red4[r][col4];
+                    o_j.x += t.x;
+                    o_j.y += t.y;
+                    o_j.z += t.z;
+                    o_j.w += t.w;
                 }
-                out[static_cast<size_t>(tok) * v_dim + hv * 128 + j] = o_j;
+                float4* out4 = reinterpret_cast<float4*>(out + static_cast<size_t>(tok) * v_dim + hv * 128);
+                out4[j4_off] = o_j;
             }
         }
         __syncthreads();
@@ -531,9 +592,10 @@ __global__ void gdn_decode_split_seq_kernel_128(
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             int i = rg + r * 16;
-            s_base[i * 128 + j] = s_reg[r];
+            s_base4[i * 32 + j4_off] = s_reg[r];
         }
     }
+    pdl_trigger();
 }
 
 // Companion gated RMSNorm for T == 1 decode (in-place on out[num_v_heads * 128]).
@@ -1578,9 +1640,9 @@ extern "C" int phonon_gdn_recurrence_gated_norm_dev(
     cudaStream_t st = static_cast<cudaStream_t>(stream);
 
     if (T == 1) {
-        dim3 grid(num_v_heads, 8);
+        dim3 grid(num_v_heads, 4);
         launch_pdl(
-            gdn_decode_split_kernel_128, grid, dim3(256), 0, st,
+            gdn_decode_split_kernel_128, grid, dim3(128), 0, st,
             qkv_act, a_in, b_in, a_log, dt_bias, ssm_state, out,
             num_k_heads, num_v_heads
         );
@@ -1658,11 +1720,11 @@ extern "C" int phonon_gdn_recurrence_gated_norm_exact_dev(
     if (T <= 0) return 0;
     if (head_k_dim != 128 || head_v_dim != 128) return 1;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    dim3 grid(num_v_heads, 8);
+    dim3 grid(num_v_heads, 4);
     const size_t qkv_dim = static_cast<size_t>(2 * num_k_heads + num_v_heads) * 128;
     const size_t v_dim = static_cast<size_t>(num_v_heads) * 128;
     for (int tok = 0; tok < T; ++tok) {
-        gdn_decode_split_kernel_128<<<grid, 256, 0, st>>>(
+        gdn_decode_split_kernel_128<<<grid, 128, 0, st>>>(
             qkv_act + static_cast<size_t>(tok) * qkv_dim,
             a_in + static_cast<size_t>(tok) * num_v_heads,
             b_in + static_cast<size_t>(tok) * num_v_heads,
@@ -1720,9 +1782,10 @@ extern "C" int phonon_gdn_recurrence_gated_norm_verify_ro_dev(
     if (T <= 0) return 0;
     if (head_k_dim != 128 || head_v_dim != 128) return 1;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    dim3 grid(num_v_heads, 8);
+    dim3 grid(num_v_heads, 4);
     const size_t v_dim = static_cast<size_t>(num_v_heads) * 128;
-    gdn_decode_split_seq_kernel_128<<<grid, 256, 0, st>>>(
+    launch_pdl(
+        gdn_decode_split_seq_kernel_128, grid, dim3(128), 0, st,
         qkv_act, a_in, b_in, a_log, dt_bias, const_cast<float*>(ssm_state), out,
         T, num_k_heads, num_v_heads, 0
     );
@@ -1751,8 +1814,8 @@ extern "C" int phonon_gdn_recurrence_commit_dev(
     if (T <= 0) return 0;
     if (head_k_dim != 128 || head_v_dim != 128) return 1;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    dim3 grid(num_v_heads, 8);
-    gdn_decode_split_seq_kernel_128<<<grid, 256, 0, st>>>(
+    dim3 grid(num_v_heads, 4);
+    gdn_decode_split_seq_kernel_128<<<grid, 128, 0, st>>>(
         qkv_act, a_in, b_in, a_log, dt_bias, ssm_state, nullptr,
         T, num_k_heads, num_v_heads, 1
     );
