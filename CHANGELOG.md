@@ -4,39 +4,59 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
-## [2.1.0] - 2026-12-23
+## [2.1.0] - 2026-12-24
 
 ### Added
-- Standard quality evaluation harnesses (`cargo xtask eval` for fixed GSM8K-500 and MMLU-1140 subsets; `cargo xtask golden-g24` and `scripts/capture_golden_g24.py` for 24-prompt × 128-token top-20 logprob golden grading) with pre-registered thresholds in `docs/TESTING.md`.
+- **Prompt-prefix cache across requests and conversations:** recurrent KV, GDN and PLE state of prompt prefixes is cached and reused by later requests, including across multiple conversations, with LRU eviction. Controlled by `--prefix-cache fast|exact|off`: `fast` (the default) snapshots at chunk boundaries, prompt ends and after each reply; `exact` restores only chunk-aligned snapshots for bit-identical parity with cold prefill; `off` disables reuse. Optional junction and post-reply snapshots and a prefix trace are available for debugging.
+- **Quality evaluation harness:** `cargo xtask eval` for fixed GSM8K-500 and MMLU-1140 subsets, and `cargo xtask golden-g24` with `scripts/capture_golden_g24.py` for 24-prompt x 128-token top-20 logprob golden grading, with pre-registered thresholds in `docs/TESTING.md`.
 - CI now runs `cargo clippy`, verifies embedded `sm_120` cubins via `cuobjdump`, compiles all GPU crate tests (`--no-run`), and runs host-only pure-logic tests inside `phonon-engine` and `phonon-server`.
 - **Community benchmark submissions** (`scripts/bench.py --submit`, profile `community-1`, schema `phonon-community-bench/1`): runs the fixed standard + batching benchmark profile plus three output-correctness checks (30 Q2 tasks, 3/3 DFlash on/off identity, and 6-prompt reference prefix check), prints the allowlisted JSON for review, and writes a submission under `benchmarks/community/<gpu-slug>/`.
 - Configuration-aware community reference-prefix verification (comparing `all-vram` and `offloaded` expert placements separately), automated PR validation (`.github/workflows/community-bench.yml`), validator (`scripts/community_validate.py`), aggregated table generator (`scripts/community_table.py` -> `benchmarks/community/README.md`), contributor guide (`CONTRIBUTING.md`), and initial community submissions for RTX 5080 16 GB and RTX 5090 32 GB.
+- `scripts/bench.py` reports warm (prefix-cached) time to first token for agent-style follow-up turns next to the cold rows, and adds a multi-turn agent TTFT benchmark. Cold rows are measured with prompt-prefix reuse disabled.
 - Separate timestamped server logs under `logs/server/` for test and benchmark runs (`scripts/logrun.sh`, `scripts/bench.py`, `tests/harness/run_harness.py`), keeping server output out of `logs/test-runs.log`.
 
 ### Changed
-- **Decode and DFlash 2 performance optimizations** (DFlash 2 remains on by default):
-  - High-occupancy PDL-chained FP8 hyper-connection decode kernels, 128-bit vectorized loads with Split-K=2 `gate_up` and PDL for NVFP4 MoE decode, fused GDN/QSA INT8 projections, multi-row shared expert, and shared-KV multi-query GQA (`T=1..8`) with device-scalar `start_pos`.
-  - Overlapped ready VRAM expert execution with LRU PCIe H2D transfers during multi-token decode, plus scan-resistant fast-decay 2-bit LFU-LRU expert residency in `ExpertPool`.
-  - Fused INT8 `lm_head` + online-softmax `argmax_top5`, bounded `stream_sync_poll` spin, and CUDA-graphed `draft_block` with mapped device parameters.
-  - Device-side zero-sync MoE decode planner and full-model CUDA graphs (`T=1..8`) when all experts fit in VRAM, alongside full-layer `T=1..8` verify CUDA graphs (including QSA) on offloaded tiers.
-  - Confidence-based adaptive DFlash 2 verify window (`T=1..8`, dynamic block `4 -> 6 -> 8` with `b=4` floor), adaptive 64K draft vocab shortlist, overlapped drafter tap KV commit on a dedicated early CUDA stream, and immediate safety abort on catastrophic first verify step (`>1.75x` `T=1` cost).
-  - Reduced DFlash 2 VRAM overhead via out-of-place split-column GDN verify with in-place commit (`-62 MiB`) and capped prefill tap capture buffer at 64 tokens (`-17.5 MiB`).
-- Faster cold and warm model startup (`phonon serve` / engine loader): expert weights now stream in sequential file order with `posix_fadvise` into a single THP-backed pinned host arena (`MADV_HUGEPAGE` + `cudaHostRegister`) overlapped with GPU uploads, cutting major page faults ~67x (11,800 -> 175), warm startup from 7.01 s to 5.86 s (-16%), and cold startup after page-cache drop from 10.54 s to 9.71 s (-8%) with unchanged decode speed.
-- Documented installation now uses `cargo install --path phonon-cli --root .` (installing `./bin/phonon`), and README, docs, and benchmark scripts reference `bin/phonon` instead of `target/release/phonon`.
-- `--tokenizer` is optional across CLI subcommands and `xtask` tools (defaulting to `tokenizer.json` next to `--model`).
 - `phonon convert` now defaults to the Format v2 (`--profile compact`) profile instead of `--profile v1` (`--profile v1` remains available for legacy packs).
 - `phonon verify` now recomputes and checks `pack_id` (BLAKE3-128 over the canonical header JSON) in addition to section dual hashes, bounds, and canonical header serialization.
-- Clarified Format v2 spec (`docs/spec/phonon-format-v2.md`) on drafter codebook host-RAM pinning by tensor name (preserving v2.0.0 pack compatibility) and the explicit `1.0` default for `output_multiplier`.
-
-### Fixed
-- Lossless Leviathan rejection sampling (`min(1, p/q)`) for DFlash 2 when `temperature > 0`, preserving the exact target distribution under stochastic sampling.
-- `dflash2_e2e` integration test now honors `PHONON_TOKENIZER` and `PHONON_PACK` environment variables.
+- Clarified Format v2 spec (`docs/spec/phonon-format-v2.md`) on drafter codebook host-RAM pinning by tensor name (preserving v2.0.0 pack compatibility) and the explicit `1.0` default for `output_multiplier`. The spec is now self-contained.
+- Documented installation now uses `cargo install --path phonon-cli --root .` (installing `./bin/phonon`), and README, docs, and benchmark scripts reference `bin/phonon` instead of `target/release/phonon`.
+- `--tokenizer` is optional across CLI subcommands and `xtask` tools (defaulting to `tokenizer.json` next to `--model`).
+- Faster cold and warm model startup (`phonon serve` / engine loader): expert weights stream in sequential file order with `posix_fadvise` into a single THP-backed pinned host arena (`MADV_HUGEPAGE` + `cudaHostRegister`) overlapped with GPU uploads.
 
 ### Performance
-Reference machine: RTX 5080 16 GB, 64 GB DDR4, default flags, standard suite ([log](docs/benchmarks/v2.1.0-standard-2026-12-23.md)). Compared with 2.0.0:
-- Decode (`tg128`): 121.5 -> 152.7 tok/s (+26%). Decode at 8K depth (`tg128@d8192`): 104.7 -> 126.6 tok/s (+21%). Chat 1K/256: 109.1 -> 141.3 tok/s (+29%).
-- Prefill: `pp512` 1,678 -> 1,804 tok/s, `pp2048` 3,340 -> 3,498 tok/s, `pp8192` 3,319 -> 3,433 tok/s. Time to first token for a 1K prompt: 388.5 -> 371.3 ms.
-- Load to first token: 8.22 -> 6.68 s (-19%).
+**Faster prefill**
+- Large-tile 64x64/128x64 `sm_120a` NVFP4 grouped MoE prefill GEMMs, with counting-sort expert bucketing for prefill chunks.
+- Expert-amortized macro-batching with deterministic MoE accumulation; the macro-batch workspace is allocated only while needed so VRAM expert residency is preserved.
+- Fused prefill hyper-connection (HC) mix/combine and removal of macro-batch hidden-state copies.
+- Native FP8 E4M3 cuBLASLt for the HC mix and dense FP8 projections, with a BF16 normed buffer, a cached cuBLASLt plan cache, and shared-input INT8 activation quantization.
+- 2D-tiled causal conv1d and TF32 Tensor Core chunkwise GDN prefill.
+- Native GPU QSA sparse-attention indexer (budget 2048, top-512 blocks) for long-context prefill and decode.
+
+**Faster decode**
+- Device-side MoE decode planner with zero per-layer synchronization, and full-model CUDA graphs (`T=1..8`).
+- Faster decode kernels: PDL-chained FP8 hyper-connection kernels, 128-bit loads and Split-K=2 `gate_up` for NVFP4 MoE decode, fused GDN/QSA INT8 projections, multi-row shared expert, shared-KV multi-query GQA, streaming weight loads, PDL across decode GEMVs, and exact-order float4 state access in the GDN decode and verify kernels.
+- Expert caching: partial final VRAM slab, O(1) LRU index, dynamic cross-layer slot rebalancing, zero-allocation hot path, scan-resistant fast-decay LFU-LRU eviction, and overlap of ready VRAM experts with LRU PCIe transfers during multi-token decode.
+- Fused INT8 `lm_head` with online-softmax `argmax_top5`, bounded stream-sync polling, and reuse of recurrent snapshot buffers.
+
+**DFlash 2** (on by default)
+- Confidence-based adaptive verify window (`T=1..8`) with dynamic block size `4 -> 6 -> 8` and a `b=4` floor, and full verify CUDA graphs.
+- CUDA-graphed `draft_block` with mapped device parameters, adaptive 64K draft vocab shortlist, overlapped drafter tap KV commit, and immediate abort on a catastrophic first verify step.
+- Lower DFlash 2 VRAM overhead: out-of-place split-column GDN verify with in-place commit (-62 MiB) and prefill tap capture capped at 64 tokens (-17.5 MiB).
+- Tiered-path fix: per-layer verify CUDA graphs are disabled on the tiered (offloaded) path, and T=1 decode graphs are kept across rollback.
+
+Measured on the reference machine (RTX 5080 16 GB, 64 GB DDR4), default flags, standard suite ([log](docs/benchmarks/v2.1.0-standard-2026-12-24.md)). Compared with 2.0.0:
+- Decode (`tg128`): 121.5 -> 161.9 tok/s (+33%). Decode at 8K depth (`tg128@d8192`): 104.7 -> 154.3 tok/s (+47%). Chat 1K/256: 109.1 -> 162.7 tok/s (+49%).
+- Prefill: `pp512` 1,678 -> 1,984 tok/s (+18%), `pp2048` 3,340 -> 4,790 tok/s (+43%), `pp8192` 3,319 -> 7,061 tok/s (+113%). Time to first token for a 1K prompt: 388.5 -> 295.8 ms (-24%).
+- Warm (prefix-cached) follow-up turns: TTFT p50 410 ms after an 8K shared prefix and 414 ms after a 28K shared prefix (3.0x and 10.3x faster than the cold first turn).
+
+### Fixed
+- Deterministic QSA top-k: warp-ballot top-512 block selection no longer depends on tie-breaking order, and the raw indexer tail is included in snapshots.
+- GDN batching race: the GDN decode and verify kernels now wait for their programmatic dependency before loading the recurrent state, fixing intermittent bitwise divergence in batched decoding.
+- Router top-k softmax preserves the exact binary-tree FP32 summation order.
+- DFlash verify regression caused by uint2 scale loads in NVFP4 MoE decode.
+- Lossless Leviathan rejection sampling (`min(1, p/q)`) for DFlash 2 when `temperature > 0`, preserving the exact target distribution under stochastic sampling.
+- `dflash2_e2e` integration test now honors `PHONON_TOKENIZER` and `PHONON_PACK` environment variables.
+- Removed broken links to internal documents from BENCHMARKING and RELEASING.
 
 ## [2.0.0] - 2026-12-22
 
