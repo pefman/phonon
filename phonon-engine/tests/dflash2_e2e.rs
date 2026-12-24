@@ -353,3 +353,52 @@ fn dflash2_block_sweep_workloads() {
         }
     }
 }
+
+#[test]
+#[ignore = "measures verify step latency at T=1,2,4,8 on code prompt"]
+fn verify_t_sweep_profile() {
+    let pack = v2_pack_path().expect("v2 pack not found");
+    let tok = tok_dir_path().expect("tokenizer dir not found");
+    let prompt = "<|im_start|>user
+Implement a complete, self-contained thread-safe LRU cache in Rust using std::collections::HashMap and std::sync::Mutex, with get, put, len, and unit tests.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+";
+    let gen_opts = GenerateOpts {
+        max_tokens: 96,
+        stop_on_eos: true,
+        record_routed_experts: false,
+        sampling: None,
+    };
+    let t1_ms;
+    {
+        let mut eng = Engine::load(&pack, Some(&tok), make_opts(Some(false), 4, 1)).expect("load OFF");
+        let ids = eng.tokenizer().expect("tok").encode_ids(prompt).expect("encode");
+        let mut hooks = HookBus::disabled();
+        // warmup
+        let _ = eng.generate(&ids, GenerateOpts { max_tokens: 16, ..gen_opts.clone() }, &mut hooks).expect("warm");
+        let g = eng.generate(&ids, gen_opts.clone(), &mut hooks).expect("gen OFF");
+        let n = g.token_ids.len().saturating_sub(1).max(1);
+        t1_ms = g.decode_ms / n as f64;
+        println!("[SWEEP T=1] toks={} decode={:.1}ms t1={:.3}ms ({:.1} tok/s)", g.token_ids.len(), g.decode_ms, t1_ms, n as f64 / (g.decode_ms / 1000.0));
+    }
+    for blk in [2usize, 4, 8] {
+        let mut eng = Engine::load(&pack, Some(&tok), make_opts(Some(true), blk, 1)).expect("load DFlash");
+        let ids = eng.tokenizer().expect("tok").encode_ids(prompt).expect("encode");
+        let mut hooks = HookBus::disabled();
+        let _ = eng.generate(&ids, GenerateOpts { max_tokens: 16, ..gen_opts.clone() }, &mut hooks).expect("warm");
+        let g = eng.generate(&ids, gen_opts.clone(), &mut hooks).expect("gen");
+        let n = g.token_ids.len().saturating_sub(1).max(1);
+        let st = g.dflash_stats.expect("stats");
+        let steps = st.draft_steps.max(1) as f64;
+        let v_ms = st.verify_ms / steps;
+        let d_ms = st.draft_ms / steps;
+        println!(
+            "[SWEEP T={}] toks={} steps={} AL={:.2}/{} verify={:.3}ms ({:.2}x T1) draft={:.3}ms decode={:.1}ms ({:.1} tok/s)",
+            blk, g.token_ids.len(), st.draft_steps, st.mean_accept_len(), blk, v_ms, v_ms / t1_ms, d_ms, g.decode_ms, n as f64 / (g.decode_ms / 1000.0)
+        );
+    }
+}

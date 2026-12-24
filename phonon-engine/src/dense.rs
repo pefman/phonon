@@ -1079,7 +1079,7 @@ impl ChainWorkspace {
             batch_logits_dev: None,
             batch_ids_dev: None,
             batch_lps_dev: None,
-            argmax_scratch_dev: phonon_kernels::alloc_bytes(65536).map_err(map_err)?,
+            argmax_scratch_dev: phonon_kernels::alloc_bytes(131072).map_err(map_err)?,
             argmax_ids_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
             argmax_lps_dev: phonon_kernels::alloc_bytes(5 * 4).map_err(map_err)?,
             pinned_io: phonon_kernels::alloc_pinned_bytes(io_bytes).map_err(map_err)?,

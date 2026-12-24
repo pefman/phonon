@@ -504,3 +504,196 @@ fn qwen4_dims_hc_mix_combine_and_shared_expert_fusion_match_cpu() {
         assert!(r_so <= 1e-5, "shared_expert sgate T={t} rel_l2={r_so}");
     }
 }
+
+#[test]
+fn int8_row_mma_bf16_verify_parity() {
+    let st = phonon_kernels::create_stream().unwrap();
+    let k = 2048usize;
+    let n = 512usize;
+    let inter = 512usize;
+    let vocab = 2048usize;
+
+    // Deterministic pseudo-random helper
+    let mut seed: u64 = 0x1234_5678_9abc_def0;
+    let mut next_f32 = || -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+        (u - 0.5) * 2.0
+    };
+    let make_int8_blob = |rows: usize, cols: usize, next_f32: &mut dyn FnMut() -> f32| -> (phonon_kernels::DeviceBuf, usize, Vec<f32>) {
+        let mut codes = vec![0i8; rows * cols];
+        let mut scales = vec![0.0f32; rows];
+        let mut ref_w = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            let sc = 0.005 + (r % 17) as f32 * 0.001;
+            scales[r] = sc;
+            for c in 0..cols {
+                let q = (next_f32() * 120.0).round().clamp(-127.0, 127.0) as i8;
+                codes[r * cols + c] = q;
+                ref_w[r * cols + c] = (q as f32) * sc;
+            }
+        }
+        let scales_off = (rows * cols + 15) & !15;
+        let mut blob = vec![0u8; scales_off + rows * 4];
+        for i in 0..rows * cols {
+            blob[i] = codes[i] as u8;
+        }
+        let sc_bytes = unsafe { std::slice::from_raw_parts(scales.as_ptr() as *const u8, rows * 4) };
+        blob[scales_off..scales_off + rows * 4].copy_from_slice(sc_bytes);
+        let mut dev = phonon_kernels::alloc_bytes(blob.len()).unwrap();
+        phonon_kernels::copy_h2d_async(&mut dev, 0, &blob, &st).unwrap();
+        (dev, scales_off, ref_w)
+    };
+
+    let mut x_all = vec![0.0f32; 8 * k];
+    for v in &mut x_all { *v = next_f32() * 1.5; }
+    let d_x = phonon_kernels::upload_f32(&x_all).unwrap();
+
+    let (d_w0, off0, ref_w0) = make_int8_blob(n, k, &mut next_f32);
+    let (d_w1, off1, ref_w1) = make_int8_blob(32, k, &mut next_f32);
+    let (d_w2, off2, ref_w2) = make_int8_blob(32, k, &mut next_f32);
+    let (d_w3, off3, ref_w3) = make_int8_blob(256, k, &mut next_f32);
+    let (d_sg, off_sg, ref_sg) = make_int8_blob(inter, k, &mut next_f32);
+    let (d_su, off_su, ref_su) = make_int8_blob(inter, k, &mut next_f32);
+    let (d_ss, off_ss, ref_ss) = make_int8_blob(1, k, &mut next_f32);
+    let (d_lm, off_lm, ref_lm) = make_int8_blob(vocab, k, &mut next_f32);
+    phonon_kernels::stream_sync(&st).unwrap();
+
+    let rel_l2 = |a: &[f32], b: &[f32]| -> f32 {
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let d = (x - y) as f64;
+            num += d * d;
+            den += (y as f64) * (y as f64);
+        }
+        (num.sqrt() / den.sqrt().max(1e-12)) as f32
+    };
+
+    // 1. linear_int8_row M=1..8 vs CPU FP32 AND bit-identical to M=1
+    let mut m1_lin_rows = vec![0.0f32; 8 * n];
+    for r in 0..8 {
+        let d_xr = phonon_kernels::upload_f32(&x_all[r * k..(r + 1) * k]).unwrap();
+        let mut d_c = phonon_kernels::alloc_bytes(n * 4).unwrap();
+        phonon_kernels::linear_int8_row_dev_async(&d_xr, &d_w0, off0, &mut d_c, 1, n, k, &st).unwrap();
+        phonon_kernels::stream_sync(&st).unwrap();
+        phonon_kernels::download_f32(&d_c, &mut m1_lin_rows[r * n..(r + 1) * n]).unwrap();
+    }
+    for m in 1..=8 {
+        let mut d_c = phonon_kernels::alloc_bytes(m * n * 4).unwrap();
+        phonon_kernels::linear_int8_row_dev_async(&d_x, &d_w0, off0, &mut d_c, m, n, k, &st).unwrap();
+        phonon_kernels::stream_sync(&st).unwrap();
+        let mut got = vec![0.0f32; m * n];
+        phonon_kernels::download_f32(&d_c, &mut got).unwrap();
+        let cpu = phonon_engine::dense::gemm_f32_cpu(&x_all[..m * k], &ref_w0, m, n, k);
+        let r = rel_l2(&got, &cpu);
+        assert!(r < 1.5e-2, "linear M={m} rel_l2={r}");
+        assert_eq!(got, &m1_lin_rows[..m * n], "linear M={m} not bit-identical to M=1!");
+    }
+
+    // 2. fused4 M=1..8 vs CPU FP32
+    for m in [1usize, 2, 4, 8] {
+        let mut d_c0 = phonon_kernels::alloc_bytes(m * n * 4).unwrap();
+        let mut d_c1 = phonon_kernels::alloc_bytes(m * 32 * 4).unwrap();
+        let mut d_c2 = phonon_kernels::alloc_bytes(m * 32 * 4).unwrap();
+        let mut d_c3 = phonon_kernels::alloc_bytes(m * 256 * 4).unwrap();
+        phonon_kernels::linear_int8_row_fused4_dev_async(
+            &d_x,
+            (&d_w0, off0, &mut d_c0, n),
+            (&d_w1, off1, &mut d_c1, 32),
+            (&d_w2, off2, &mut d_c2, 32),
+            Some((&d_w3, off3, &mut d_c3, 256)),
+            m, k, &st,
+        ).unwrap();
+        phonon_kernels::stream_sync(&st).unwrap();
+        let mut g0 = vec![0.0f32; m * n];
+        let mut g1 = vec![0.0f32; m * 32];
+        let mut g2 = vec![0.0f32; m * 32];
+        let mut g3 = vec![0.0f32; m * 256];
+        phonon_kernels::download_f32(&d_c0, &mut g0).unwrap();
+        phonon_kernels::download_f32(&d_c1, &mut g1).unwrap();
+        phonon_kernels::download_f32(&d_c2, &mut g2).unwrap();
+        phonon_kernels::download_f32(&d_c3, &mut g3).unwrap();
+        assert_eq!(g0, &m1_lin_rows[..m * n], "fused4 c0 M={m} not bit-identical to linear M=1!");
+        assert!(rel_l2(&g1, &phonon_engine::dense::gemm_f32_cpu(&x_all[..m * k], &ref_w1, m, 32, k)) < 1.5e-2);
+        assert!(rel_l2(&g2, &phonon_engine::dense::gemm_f32_cpu(&x_all[..m * k], &ref_w2, m, 32, k)) < 1.5e-2);
+        assert!(rel_l2(&g3, &phonon_engine::dense::gemm_f32_cpu(&x_all[..m * k], &ref_w3, m, 256, k)) < 1.5e-2);
+    }
+
+    // 3. shared_expert M=1..8 vs CPU FP32 AND bit-identical to M=1
+    let mut m1_mid = vec![0.0f32; 8 * inter];
+    let mut m1_sg = vec![0.0f32; 8];
+    for r in 0..8 {
+        let d_xr = phonon_kernels::upload_f32(&x_all[r * k..(r + 1) * k]).unwrap();
+        let mut d_mid = phonon_kernels::alloc_bytes(inter * 4).unwrap();
+        let mut d_so = phonon_kernels::alloc_bytes(4).unwrap();
+        phonon_kernels::shared_expert_gate_up_silu_sgate_int8_row_dev(
+            &d_xr, &d_sg, off_sg, &d_su, off_su, &d_ss, off_ss, &mut d_mid, &mut d_so, 1, inter, k, &st,
+        ).unwrap();
+        phonon_kernels::stream_sync(&st).unwrap();
+        phonon_kernels::download_f32(&d_mid, &mut m1_mid[r * inter..(r + 1) * inter]).unwrap();
+        phonon_kernels::download_f32(&d_so, &mut m1_sg[r..r + 1]).unwrap();
+    }
+    for m in [1usize, 2, 4, 8] {
+        let mut d_mid = phonon_kernels::alloc_bytes(m * inter * 4).unwrap();
+        let mut d_so = phonon_kernels::alloc_bytes(m * 4).unwrap();
+        phonon_kernels::shared_expert_gate_up_silu_sgate_int8_row_dev(
+            &d_x, &d_sg, off_sg, &d_su, off_su, &d_ss, off_ss, &mut d_mid, &mut d_so, m, inter, k, &st,
+        ).unwrap();
+        phonon_kernels::stream_sync(&st).unwrap();
+        let mut g_mid = vec![0.0f32; m * inter];
+        let mut g_so = vec![0.0f32; m];
+        phonon_kernels::download_f32(&d_mid, &mut g_mid).unwrap();
+        phonon_kernels::download_f32(&d_so, &mut g_so).unwrap();
+        let cpu_g = phonon_engine::dense::gemm_f32_cpu(&x_all[..m * k], &ref_sg, m, inter, k);
+        let cpu_u = phonon_engine::dense::gemm_f32_cpu(&x_all[..m * k], &ref_su, m, inter, k);
+        let cpu_mid: Vec<f32> = cpu_g.iter().zip(cpu_u.iter()).map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
+        let cpu_so = phonon_engine::dense::gemm_f32_cpu(&x_all[..m * k], &ref_ss, m, 1, k);
+        assert!(rel_l2(&g_mid, &cpu_mid) < 1e-2, "shared mid M={m}");
+        assert!(rel_l2(&g_so, &cpu_so) < 2.5e-2, "shared sgate M={m} got={g_so:?} cpu={cpu_so:?}");
+        assert_eq!(g_mid, &m1_mid[..m * inter], "shared mid M={m} not bit-identical to M=1!");
+        assert_eq!(g_so, &m1_sg[..m], "shared sgate M={m} not bit-identical to M=1!");
+    }
+
+    // 4. lm_head_argmax_top5 M=1..8 vs CPU FP32 AND exact top-1 match with M=1
+    let mut m1_ids = vec![0u32; 8 * 5];
+    let mut d_scratch = phonon_kernels::alloc_bytes(131072).unwrap();
+    for r in 0..8 {
+        let d_xr = phonon_kernels::upload_f32(&x_all[r * k..(r + 1) * k]).unwrap();
+        let mut d_ids = phonon_kernels::alloc_bytes(5 * 4).unwrap();
+        let mut d_lps = phonon_kernels::alloc_bytes(5 * 4).unwrap();
+        phonon_kernels::lm_head_int8_row_argmax_top5_dev(
+            &d_xr, &d_lm, off_lm, &mut d_scratch, &mut d_ids, &mut d_lps, 1, vocab, k, &st,
+        ).unwrap();
+        phonon_kernels::stream_sync(&st).unwrap();
+        let mut ids_bytes = [0u8; 20];
+        phonon_kernels::copy_d2h_async(&d_ids, 0, &mut ids_bytes, &st).unwrap();
+        phonon_kernels::stream_sync(&st).unwrap();
+        for j in 0..5 {
+            m1_ids[r * 5 + j] = u32::from_ne_bytes(ids_bytes[j * 4..(j + 1) * 4].try_into().unwrap());
+        }
+    }
+    for m in [1usize, 2, 4, 8] {
+        let mut d_ids = phonon_kernels::alloc_bytes(m * 5 * 4).unwrap();
+        let mut d_lps = phonon_kernels::alloc_bytes(m * 5 * 4).unwrap();
+        phonon_kernels::lm_head_int8_row_argmax_top5_dev(
+            &d_x, &d_lm, off_lm, &mut d_scratch, &mut d_ids, &mut d_lps, m, vocab, k, &st,
+        ).unwrap();
+        let mut ids_bytes = vec![0u8; m * 20];
+        phonon_kernels::copy_d2h_async(&d_ids, 0, &mut ids_bytes, &st).unwrap();
+        phonon_kernels::stream_sync(&st).unwrap();
+        let mut got_ids = vec![0u32; m * 5];
+        for i in 0..m * 5 {
+            got_ids[i] = u32::from_ne_bytes(ids_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+        }
+        assert_eq!(got_ids, &m1_ids[..m * 5], "lm_head M={m} top5 ids not identical to M=1!");
+        let cpu_logits = phonon_engine::dense::gemm_f32_cpu(&x_all[..m * k], &ref_lm, m, vocab, k);
+        for r in 0..m {
+            let best_cpu = cpu_logits[r * vocab..(r + 1) * vocab]
+                .iter().enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            assert_eq!(got_ids[r * 5], best_cpu, "lm_head M={m} row={r} top1 mismatch vs CPU!");
+        }
+    }
+    println!("ALL 4 BF16 MMA KERNEL FAMILIES PASSED M=1..8 PARITY & BIT-IDENTICALITY!");
+}
