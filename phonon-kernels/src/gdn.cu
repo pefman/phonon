@@ -282,6 +282,7 @@ __global__ void __launch_bounds__(128) gdn_decode_split_kernel_128(
     const int split = blockIdx.y; // 0..3
     const int tid = threadIdx.x;  // 0..127
     if (hv >= num_v_heads) return;
+    pdl_wait();
 
     const int col4 = tid & 7;     // 0..7 (8 float4s = 32 cols = 128B)
     const int rg = tid >> 3;      // 0..15 (exact 16 row groups)
@@ -298,7 +299,6 @@ __global__ void __launch_bounds__(128) gdn_decode_split_kernel_128(
         int i = rg + r * 16;
         s_raw[r] = s_base4[i * 32 + j4_off];
     }
-    pdl_wait();
 
     __shared__ float sh_q[128];
     __shared__ float sh_k[128];
@@ -444,6 +444,7 @@ __global__ void __launch_bounds__(128) gdn_decode_split_seq_kernel_128(
     const int split = blockIdx.y; // 0..3
     const int tid = threadIdx.x;  // 0..127
     if (hv >= num_v_heads) return;
+    pdl_wait();
 
     const int col4 = tid & 7;
     const int rg = tid >> 3;
@@ -471,7 +472,6 @@ __global__ void __launch_bounds__(128) gdn_decode_split_seq_kernel_128(
         int i = rg + r * 16;
         s_reg[r] = s_base4[i * 32 + j4_off];
     }
-    pdl_wait();
 
     const float neg_exp_alog = (tid == 0) ? -(float)exp((double)a_log[hv]) : 0.0f;
     const float dt_b = (tid == 0) ? dt_bias[hv] : 0.0f;
