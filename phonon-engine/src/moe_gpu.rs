@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use phonon_kernels::{
     CudaEvent, CudaStream, DeviceBuf, MappedPinnedBuf, Nvfp4GateUpDesc, Nvfp4GroupDesc,
-    Nvfp4TileWork, PinnedBuf, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes,
+    Nvfp4TileWork, PinnedBuf, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes, alloc_pinned_mapped_cached_bytes, Nvfp4ExpertMeta, Nvfp4SlotOffsets, TieredPlanStatus,
     alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, copy_mapped_to_dev, create_event, create_stream,
     event_record, moe_weighted_reduce_dev, moe_weighted_reduce_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
@@ -352,6 +352,10 @@ pub struct MoeWorkspace {
     plan_num_groups_dev: DeviceBuf,
     plan_num_pairs_dev: DeviceBuf,
     plan_gate_up_descs_dev: DeviceBuf,
+    // Tiered zero-sync per-layer sequence counter (VRAM) + cached mapped host status [64].
+    tiered_seq_dev: DeviceBuf,
+    pinned_tiered_status: MappedPinnedBuf,
+    tiered_host_seq: [u32; 64],
     /// Cross-layer prefill prefetch state: (target_layer, vram_slot_idx, vec of (expert_id, sub_idx)).
     prefetched: Option<(usize, usize, Vec<(u32, usize)>)>,
     /// Reusable decode/verify scratch buffers (zero per-layer heap allocs on hot path).
@@ -592,6 +596,19 @@ impl MoeWorkspace {
             plan_num_pairs_dev: alloc_bytes(4).map_err(map_err)?,
             plan_gate_up_descs_dev: alloc_bytes(64 * std::mem::size_of::<Nvfp4GateUpDesc>())
                 .map_err(map_err)?,
+            tiered_seq_dev: {
+                let zeros = [0u8; 64 * 4];
+                phonon_kernels::upload_bytes(&zeros).map_err(map_err)?
+            },
+            pinned_tiered_status: {
+                let mut buf = alloc_pinned_mapped_cached_bytes(
+                    64 * std::mem::size_of::<TieredPlanStatus>(),
+                )
+                .map_err(map_err)?;
+                buf.as_mut_slice().fill(0);
+                buf
+            },
+            tiered_host_seq: [0u32; 64],
             prefetched: None,
             decode_transfers: Vec::with_capacity(64),
             decode_locs: Vec::with_capacity(64),
@@ -1927,6 +1944,346 @@ impl MoeWorkspace {
         .map_err(map_err)?;
 
         Ok(())
+    }
+
+    #[inline]
+    pub fn can_use_tiered_nosync(&self, t: usize) -> bool {
+        t > 0
+            && t <= 8
+            && t * self.top_k <= 64
+            && self.inter.is_multiple_of(16)
+            && self.hidden.is_multiple_of(32)
+            && (self.hidden / 16).is_multiple_of(4)
+            && (self.inter / 16).is_multiple_of(4)
+    }
+
+    /// Launch GPU-side tiered hit planner right after router_topk_softmax_dev (zero CPU sync).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_tiered_hit_plan_dev(
+        &mut self,
+        pool: &ExpertPool,
+        layer_idx: usize,
+        routed_ids_dev: &DeviceBuf,
+        t: usize,
+        compute_stream: &CudaStream,
+    ) -> EngineResult<()> {
+        let (vram_ptrs_dev, meta_dev) = pool.tiered_plan_tables().ok_or_else(|| {
+            EngineError::Invalid("ExpertPool missing tiered_plan_tables".into())
+        })?;
+        let n_exp = pool.experts_per_layer();
+        let ptrs_byte_off = layer_idx * n_exp * std::mem::size_of::<u64>();
+        let meta_byte_off = layer_idx * n_exp * std::mem::size_of::<Nvfp4ExpertMeta>();
+        let offs = Nvfp4SlotOffsets {
+            gate_codes_off: self.layout.gate_codes_off as u32,
+            gate_scales_off: self.layout.gate_scales_off as u32,
+            up_codes_off: self.layout.up_codes_off as u32,
+            up_scales_off: self.layout.up_scales_off as u32,
+            down_codes_off: self.layout.down_codes_off as u32,
+            down_scales_off: self.layout.down_scales_off as u32,
+        };
+        let seq_byte_off = layer_idx * std::mem::size_of::<u32>();
+        let status_byte_off = layer_idx * std::mem::size_of::<TieredPlanStatus>();
+        phonon_kernels::moe_plan_tiered_hits_dev(
+            routed_ids_dev,
+            vram_ptrs_dev,
+            ptrs_byte_off,
+            meta_dev,
+            meta_byte_off,
+            &offs,
+            &mut self.tiered_seq_dev,
+            seq_byte_off,
+            &mut self.pinned_tiered_status,
+            status_byte_off,
+            &mut self.plan_num_groups_dev,
+            &mut self.plan_num_pairs_dev,
+            &mut self.plan_gate_up_descs_dev,
+            &mut self.groups_down_dev,
+            &mut self.pair_tok_idx_dev,
+            &mut self.pair_gate_scale_dev,
+            &mut self.pair_up_scale_dev,
+            &mut self.pair_down_scale_dev,
+            &mut self.tok_pair_slots_dev,
+            t,
+            self.top_k,
+            n_exp,
+            compute_stream,
+        )
+        .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))
+    }
+
+    /// Launch indirect VRAM-hit MoE (act_quant + fused gate_up + down) with zero CPU sync.
+    pub fn launch_tiered_hit_moe_dev(
+        &mut self,
+        mlp_in_dev: &DeviceBuf,
+        t: usize,
+        compute_stream: &CudaStream,
+    ) -> EngineResult<()> {
+        let max_pairs = t * self.top_k;
+        let k16_in = self.hidden / 16;
+        let k16_mid = self.inter / 16;
+        let out_cols_in = k16_in.div_ceil(4) * 4;
+        let out_cols_mid = k16_mid.div_ceil(4) * 4;
+
+        phonon_kernels::nvfp4_quant_grouped_act_pair_indirect_dev(
+            mlp_in_dev,
+            &self.pair_tok_idx_dev,
+            &self.pair_gate_scale_dev,
+            &self.pair_up_scale_dev,
+            &self.plan_num_pairs_dev,
+            &mut self.act_gate_codes_dev,
+            &mut self.act_gate_scales_dev,
+            &mut self.act_up_codes_dev,
+            &mut self.act_up_scales_dev,
+            max_pairs,
+            k16_in,
+            compute_stream,
+        )
+        .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+
+        phonon_kernels::nvfp4_fused_gate_up_silu_quant_decode_indirect_dev(
+            &self.act_gate_codes_dev,
+            &self.act_gate_scales_dev,
+            &self.act_up_codes_dev,
+            &self.act_up_scales_dev,
+            &self.plan_gate_up_descs_dev,
+            &self.plan_num_groups_dev,
+            &self.pair_down_scale_dev,
+            &mut self.mid_codes_dev,
+            &mut self.mid_scales_dev,
+            max_pairs,
+            self.inter,
+            k16_in,
+            out_cols_in,
+            compute_stream,
+        )
+        .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+
+        phonon_kernels::nvfp4_grouped_gemm_decode_direct_indirect_dev(
+            &self.mid_codes_dev,
+            &self.mid_scales_dev,
+            &self.groups_down_dev,
+            &self.plan_num_groups_dev,
+            &mut self.down_out_dev,
+            max_pairs,
+            self.hidden,
+            k16_mid,
+            out_cols_mid,
+            compute_stream,
+        )
+        .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))
+    }
+
+    /// Spin-poll cached mapped pinned TieredPlanStatus[layer_idx].seq in host RAM (zero CUDA calls).
+    pub fn wait_tiered_plan_status(
+        &mut self,
+        layer_idx: usize,
+        t: usize,
+        compute_stream: &CudaStream,
+    ) -> EngineResult<(u32, u32, [u32; 64])> {
+        let expected = self.tiered_host_seq[layer_idx].wrapping_add(1);
+        self.tiered_host_seq[layer_idx] = expected;
+        let status_ptr = unsafe {
+            (self.pinned_tiered_status.as_ptr() as *const TieredPlanStatus).add(layer_idx)
+        };
+        let mut spins: u64 = 0;
+        loop {
+            let cur = unsafe { std::ptr::read_volatile(&(*status_ptr).seq) };
+            if cur == expected {
+                break;
+            }
+            spins += 1;
+            if spins == 50_000_000 {
+                phonon_kernels::stream_sync(compute_stream).map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+                let cur2 = unsafe { std::ptr::read_volatile(&(*status_ptr).seq) };
+                if cur2 == expected {
+                    break;
+                }
+                return Err(EngineError::Invalid(format!(
+                    "tiered plan status seq mismatch on layer {layer_idx}: got {cur2}, expected {expected}"
+                )));
+            }
+            std::hint::spin_loop();
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        let num_misses = unsafe { std::ptr::read_volatile(&(*status_ptr).num_misses) };
+        let num_hit_pairs = unsafe { std::ptr::read_volatile(&(*status_ptr).num_hit_pairs) };
+        let n_pairs = t * self.top_k;
+        let mut routed_ids = [0u32; 64];
+        unsafe {
+            let src = (*status_ptr).routed_ids.as_ptr();
+            std::ptr::copy_nonoverlapping(src, routed_ids.as_mut_ptr(), n_pairs);
+        }
+        Ok((num_misses, num_hit_pairs, routed_ids))
+    }
+
+    /// Handle RAM misses for a layer: promote into VRAM LRU, H2D on copy_stream, patch vram_ptrs_dev,
+    /// plan & execute miss-only indirect GEMMs into down_out_dev[num_hit_pairs..].
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_tiered_miss_pass_dev(
+        &mut self,
+        pool: &ExpertPool,
+        layer_idx: usize,
+        mlp_in_dev: &DeviceBuf,
+        routed_ids_dev: &DeviceBuf,
+        routed_ids: &[u32],
+        num_hit_pairs: u32,
+        num_misses: u32,
+        t: usize,
+        compute_stream: &CudaStream,
+    ) -> EngineResult<()> {
+        let n_exp = pool.experts_per_layer();
+        self.decode_active_ids.clear();
+        let mut seen = [0u64; 8];
+        let use_mask = n_exp <= 512;
+        for &eid_u32 in routed_ids {
+            let e = eid_u32 as usize;
+            if e >= n_exp {
+                continue;
+            }
+            if use_mask {
+                let word = e >> 6;
+                let bit = 1u64 << (e & 63);
+                if (seen[word] & bit) != 0 {
+                    continue;
+                }
+                seen[word] |= bit;
+            } else if self.decode_active_ids.contains(&e) {
+                continue;
+            }
+            self.decode_active_ids.push(e);
+        }
+
+        pool.promote_decode_experts_into(
+            layer_idx,
+            &self.decode_active_ids,
+            &mut self.decode_transfers,
+            &mut self.decode_locs,
+        );
+        if !self.decode_transfers.is_empty() {
+            pool.copy_lru_transfers_async(&self.decode_transfers, &self.copy_stream)?;
+            event_record(&self.lru_h2d_done, &self.copy_stream).map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+        }
+
+        pool.flush_vram_ptr_patches(compute_stream)?;
+        if !self.decode_transfers.is_empty() {
+            stream_wait_event(compute_stream, &self.lru_h2d_done).map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+        }
+
+        let (vram_ptrs_dev, meta_dev) = pool.tiered_plan_tables().ok_or_else(|| {
+            EngineError::Invalid("ExpertPool missing tiered_plan_tables".into())
+        })?;
+        let ptrs_byte_off = layer_idx * n_exp * std::mem::size_of::<u64>();
+        let meta_byte_off = layer_idx * n_exp * std::mem::size_of::<Nvfp4ExpertMeta>();
+        let offs = Nvfp4SlotOffsets {
+            gate_codes_off: self.layout.gate_codes_off as u32,
+            gate_scales_off: self.layout.gate_scales_off as u32,
+            up_codes_off: self.layout.up_codes_off as u32,
+            up_scales_off: self.layout.up_scales_off as u32,
+            down_codes_off: self.layout.down_codes_off as u32,
+            down_scales_off: self.layout.down_scales_off as u32,
+        };
+
+        phonon_kernels::moe_plan_tiered_misses_dev(
+            routed_ids_dev,
+            vram_ptrs_dev,
+            ptrs_byte_off,
+            meta_dev,
+            meta_byte_off,
+            &offs,
+            num_hit_pairs as usize,
+            &mut self.plan_num_groups_dev,
+            &mut self.plan_num_pairs_dev,
+            &mut self.plan_gate_up_descs_dev,
+            &mut self.groups_down_dev,
+            &mut self.pair_tok_idx_dev,
+            &mut self.pair_gate_scale_dev,
+            &mut self.pair_up_scale_dev,
+            &mut self.pair_down_scale_dev,
+            &mut self.tok_pair_slots_dev,
+            t,
+            self.top_k,
+            n_exp,
+            compute_stream,
+        )
+        .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+
+        let max_miss_pairs = (t * self.top_k).saturating_sub(num_hit_pairs as usize).max(1);
+        let max_miss_groups = (num_misses as usize).max(1);
+        let k16_in = self.hidden / 16;
+        let k16_mid = self.inter / 16;
+        let out_cols_in = k16_in.div_ceil(4) * 4;
+        let out_cols_mid = k16_mid.div_ceil(4) * 4;
+
+        phonon_kernels::nvfp4_quant_grouped_act_pair_indirect_dev(
+            mlp_in_dev,
+            &self.pair_tok_idx_dev,
+            &self.pair_gate_scale_dev,
+            &self.pair_up_scale_dev,
+            &self.plan_num_pairs_dev,
+            &mut self.act_gate_codes_dev,
+            &mut self.act_gate_scales_dev,
+            &mut self.act_up_codes_dev,
+            &mut self.act_up_scales_dev,
+            max_miss_pairs,
+            k16_in,
+            compute_stream,
+        )
+        .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+
+        phonon_kernels::nvfp4_fused_gate_up_silu_quant_decode_indirect_dev(
+            &self.act_gate_codes_dev,
+            &self.act_gate_scales_dev,
+            &self.act_up_codes_dev,
+            &self.act_up_scales_dev,
+            &self.plan_gate_up_descs_dev,
+            &self.plan_num_groups_dev,
+            &self.pair_down_scale_dev,
+            &mut self.mid_codes_dev,
+            &mut self.mid_scales_dev,
+            max_miss_groups,
+            self.inter,
+            k16_in,
+            out_cols_in,
+            compute_stream,
+        )
+        .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+
+        phonon_kernels::nvfp4_grouped_gemm_decode_direct_indirect_off_dev(
+            &self.mid_codes_dev,
+            &self.mid_scales_dev,
+            &self.groups_down_dev,
+            &self.plan_num_groups_dev,
+            &mut self.down_out_dev,
+            (num_hit_pairs as usize) * self.hidden,
+            max_miss_groups,
+            self.hidden,
+            k16_mid,
+            out_cols_mid,
+            compute_stream,
+        )
+        .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))
+    }
+
+    /// Launch indirect weighted reduction across all hit + miss down_out slots into mlp_out_dev.
+    pub fn launch_tiered_reduce_dev(
+        &mut self,
+        routed_weights_dev: &DeviceBuf,
+        mlp_out_dev: &mut DeviceBuf,
+        t: usize,
+        compute_stream: &CudaStream,
+    ) -> EngineResult<()> {
+        phonon_kernels::moe_weighted_reduce_indirect_dev(
+            &self.down_out_dev,
+            &self.tok_pair_slots_dev,
+            routed_weights_dev,
+            std::ptr::null(),
+            mlp_out_dev,
+            t,
+            self.top_k,
+            self.hidden,
+            compute_stream,
+        )
+        .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))
     }
 
     pub fn forward_layer_tiered_dev(

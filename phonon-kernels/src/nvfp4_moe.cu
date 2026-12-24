@@ -2340,8 +2340,7 @@ __global__ void __launch_bounds__(128) nvfp4_fused_gate_up_silu_quant_decode_ind
         }
     }
 
-    const float alpha = (is_up == 0) ? desc.alpha_gate : desc.alpha_up;
-    d0 *= alpha; d1 *= alpha; d2 *= alpha; d3 *= alpha;
+
 
     __shared__ float smem[2][2][8][16];
     const int n0 = group_id;
@@ -2362,8 +2361,8 @@ __global__ void __launch_bounds__(128) nvfp4_fused_gate_up_silu_quant_decode_ind
         const int row = tid >> 4;
         const int col = tid & 15;
         if (row < m_valid) {
-            const float gv = smem[0][0][row][col] + smem[0][1][row][col];
-            const float uv = smem[1][0][row][col] + smem[1][1][row][col];
+            const float gv = (smem[0][0][row][col] + smem[0][1][row][col]) * desc.alpha_gate;
+            const float uv = (smem[1][0][row][col] + smem[1][1][row][col]) * desc.alpha_up;
             const size_t pair_idx = static_cast<size_t>(desc.x_offset) + row;
             const int k16_mid = inter >> 4;
             const size_t grp_off = pair_idx * k16_mid + n_tile;
@@ -2678,6 +2677,394 @@ extern "C" int phonon_nvfp4_grouped_gemm_decode_direct_indirect_dev(
         dim3(blocks), dim3(64), 0, stream,
         act_codes, act_scales, static_cast<const Nvfp4GroupDesc*>(groups), num_groups_dev,
         out, n, k16, out_cols, n_tiles
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+
+struct VramPtrPatchBatch {
+    uint32_t count;
+    uint32_t _pad;
+    uint32_t idx[32];
+    uint64_t val[32];
+};
+
+struct TieredPlanStatus {
+    uint32_t seq;
+    uint32_t num_misses;
+    uint32_t num_hit_pairs;
+    uint32_t num_pairs;
+    uint32_t routed_ids[64];
+    uint32_t miss_eids[64];
+    uint32_t _pad[12];
+};
+
+namespace {
+
+__global__ void vram_ptrs_patch_kernel(
+    uint64_t* __restrict__ vram_ptrs_dev,
+    VramPtrPatchBatch batch
+) {
+    const uint32_t i = threadIdx.x;
+    if (i < batch.count) {
+        vram_ptrs_dev[batch.idx[i]] = batch.val[i];
+    }
+}
+
+__global__ void moe_plan_tiered_hits_kernel(
+    const uint32_t* __restrict__ routed_ids,         // [num_tokens, top_k]
+    const uint64_t* __restrict__ vram_ptrs,          // [num_experts] (0 = RAM miss)
+    const Nvfp4ExpertMeta* __restrict__ expert_meta, // [num_experts]
+    Nvfp4SlotOffsets offs,
+    uint32_t* __restrict__ seq_dev,                  // [1] monotonic per-layer counter in VRAM
+    TieredPlanStatus* __restrict__ status_mapped,    // [1] mapped pinned host status
+    uint32_t* __restrict__ num_groups_out,           // [1]
+    uint32_t* __restrict__ num_pairs_out,            // [1]
+    Nvfp4GateUpDesc* __restrict__ gate_up_descs,     // [max_pairs]
+    Nvfp4GroupDesc* __restrict__ down_descs,         // [max_pairs]
+    uint32_t* __restrict__ pair_tok_idx,             // [max_pairs]
+    float* __restrict__ pair_gate_in_scale,          // [max_pairs]
+    float* __restrict__ pair_up_in_scale,            // [max_pairs]
+    float* __restrict__ pair_down_in_scale,          // [max_pairs]
+    uint32_t* __restrict__ tok_pair_slots,           // [num_tokens * top_k]
+    int num_tokens,
+    int top_k,
+    int num_experts
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+
+    const int total_pairs = num_tokens * top_k;
+    int group_eid[64];
+    int group_count[64];
+    int pair_group[64];
+    int pair_pos_in_group[64];
+    uint32_t miss_eids[64];
+    int n_groups = 0;
+    int n_misses = 0;
+
+    for (int p = 0; p < total_pairs; ++p) {
+        const uint32_t eid = routed_ids[p];
+        status_mapped->routed_ids[p] = eid;
+        const uint64_t base_u64 = (eid < static_cast<uint32_t>(num_experts)) ? vram_ptrs[eid] : 0ull;
+        if (base_u64 == 0ull) {
+            pair_group[p] = -1;
+            tok_pair_slots[p] = 0xFFFFFFFFu;
+            bool seen = false;
+            for (int m = 0; m < n_misses; ++m) {
+                if (miss_eids[m] == eid) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen && n_misses < 64) {
+                miss_eids[n_misses] = eid;
+                status_mapped->miss_eids[n_misses] = eid;
+                ++n_misses;
+            }
+            continue;
+        }
+        int g = -1;
+        for (int i = 0; i < n_groups; ++i) {
+            if (group_eid[i] == static_cast<int>(eid)) {
+                g = i;
+                break;
+            }
+        }
+        if (g < 0) {
+            g = n_groups++;
+            group_eid[g] = static_cast<int>(eid);
+            group_count[g] = 0;
+        }
+        pair_group[p] = g;
+        pair_pos_in_group[p] = group_count[g]++;
+    }
+
+    int group_off[64];
+    int cur = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        group_off[g] = cur;
+        const int eid = group_eid[g];
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(vram_ptrs[eid]));
+        const Nvfp4ExpertMeta m = expert_meta[eid];
+
+        Nvfp4GateUpDesc gd;
+        gd.gate_codes  = base + offs.gate_codes_off;
+        gd.gate_scales = base + offs.gate_scales_off;
+        gd.up_codes    = base + offs.up_codes_off;
+        gd.up_scales   = base + offs.up_scales_off;
+        gd.x_offset    = static_cast<uint32_t>(cur);
+        gd.m_e         = static_cast<uint32_t>(group_count[g]);
+        gd.alpha_gate  = m.gate_alpha;
+        gd.alpha_up    = m.up_alpha;
+        gate_up_descs[g] = gd;
+
+        Nvfp4GroupDesc dd;
+        dd.w_codes  = base + offs.down_codes_off;
+        dd.w_scales = base + offs.down_scales_off;
+        dd.x_offset = static_cast<uint32_t>(cur);
+        dd.m_e      = static_cast<uint32_t>(group_count[g]);
+        dd.alpha    = m.down_alpha;
+        dd._pad     = 0;
+        down_descs[g] = dd;
+
+        cur += group_count[g];
+    }
+
+    for (int p = 0; p < total_pairs; ++p) {
+        const int g = pair_group[p];
+        if (g < 0) continue;
+        const int dst = group_off[g] + pair_pos_in_group[p];
+        const int tok = p / top_k;
+        const int eid = group_eid[g];
+        const Nvfp4ExpertMeta m = expert_meta[eid];
+        pair_tok_idx[dst] = static_cast<uint32_t>(tok);
+        pair_gate_in_scale[dst] = m.gate_in_scale;
+        pair_up_in_scale[dst]   = m.up_in_scale;
+        pair_down_in_scale[dst] = m.down_in_scale;
+        tok_pair_slots[p] = static_cast<uint32_t>(dst);
+    }
+
+    *num_groups_out = static_cast<uint32_t>(n_groups);
+    *num_pairs_out  = static_cast<uint32_t>(cur);
+
+    status_mapped->num_misses = static_cast<uint32_t>(n_misses);
+    status_mapped->num_hit_pairs = static_cast<uint32_t>(cur);
+    status_mapped->num_pairs = static_cast<uint32_t>(total_pairs);
+    const uint32_t next_seq = (*seq_dev) + 1u;
+    *seq_dev = next_seq;
+    __threadfence_system();
+    *reinterpret_cast<volatile uint32_t*>(&status_mapped->seq) = next_seq;
+}
+
+__global__ void moe_plan_tiered_misses_kernel(
+    const uint32_t* __restrict__ routed_ids,         // [num_tokens, top_k]
+    const uint64_t* __restrict__ vram_ptrs,          // [num_experts] (patched with promoted ptrs)
+    const Nvfp4ExpertMeta* __restrict__ expert_meta, // [num_experts]
+    Nvfp4SlotOffsets offs,
+    int hit_pairs_offset,
+    uint32_t* __restrict__ num_groups_out,           // [1]
+    uint32_t* __restrict__ num_pairs_out,            // [1]
+    Nvfp4GateUpDesc* __restrict__ gate_up_descs,     // [max_pairs]
+    Nvfp4GroupDesc* __restrict__ down_descs,         // [max_pairs]
+    uint32_t* __restrict__ pair_tok_idx,             // [max_pairs]
+    float* __restrict__ pair_gate_in_scale,          // [max_pairs]
+    float* __restrict__ pair_up_in_scale,            // [max_pairs]
+    float* __restrict__ pair_down_in_scale,          // [max_pairs]
+    uint32_t* __restrict__ tok_pair_slots,           // [num_tokens * top_k] (in/out)
+    int num_tokens,
+    int top_k,
+    int num_experts
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+
+    const int total_pairs = num_tokens * top_k;
+    int group_eid[64];
+    int group_count[64];
+    int pair_group[64];
+    int pair_pos_in_group[64];
+    int n_groups = 0;
+
+    for (int p = 0; p < total_pairs; ++p) {
+        if (tok_pair_slots[p] != 0xFFFFFFFFu) {
+            pair_group[p] = -1;
+            continue;
+        }
+        const uint32_t eid = routed_ids[p];
+        const uint64_t base_u64 = (eid < static_cast<uint32_t>(num_experts)) ? vram_ptrs[eid] : 0ull;
+        if (base_u64 == 0ull) {
+            pair_group[p] = -1;
+            continue;
+        }
+        int g = -1;
+        for (int i = 0; i < n_groups; ++i) {
+            if (group_eid[i] == static_cast<int>(eid)) {
+                g = i;
+                break;
+            }
+        }
+        if (g < 0) {
+            g = n_groups++;
+            group_eid[g] = static_cast<int>(eid);
+            group_count[g] = 0;
+        }
+        pair_group[p] = g;
+        pair_pos_in_group[p] = group_count[g]++;
+    }
+
+    int group_off[64];
+    int cur = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        group_off[g] = cur;
+        const int eid = group_eid[g];
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(vram_ptrs[eid]));
+        const Nvfp4ExpertMeta m = expert_meta[eid];
+
+        Nvfp4GateUpDesc gd;
+        gd.gate_codes  = base + offs.gate_codes_off;
+        gd.gate_scales = base + offs.gate_scales_off;
+        gd.up_codes    = base + offs.up_codes_off;
+        gd.up_scales   = base + offs.up_scales_off;
+        gd.x_offset    = static_cast<uint32_t>(cur);
+        gd.m_e         = static_cast<uint32_t>(group_count[g]);
+        gd.alpha_gate  = m.gate_alpha;
+        gd.alpha_up    = m.up_alpha;
+        gate_up_descs[g] = gd;
+
+        Nvfp4GroupDesc dd;
+        dd.w_codes  = base + offs.down_codes_off;
+        dd.w_scales = base + offs.down_scales_off;
+        dd.x_offset = static_cast<uint32_t>(cur);
+        dd.m_e      = static_cast<uint32_t>(group_count[g]);
+        dd.alpha    = m.down_alpha;
+        dd._pad     = 0;
+        down_descs[g] = dd;
+
+        cur += group_count[g];
+    }
+
+    for (int p = 0; p < total_pairs; ++p) {
+        const int g = pair_group[p];
+        if (g < 0) continue;
+        const int dst = group_off[g] + pair_pos_in_group[p];
+        const int tok = p / top_k;
+        const int eid = group_eid[g];
+        const Nvfp4ExpertMeta m = expert_meta[eid];
+        pair_tok_idx[dst] = static_cast<uint32_t>(tok);
+        pair_gate_in_scale[dst] = m.gate_in_scale;
+        pair_up_in_scale[dst]   = m.up_in_scale;
+        pair_down_in_scale[dst] = m.down_in_scale;
+        tok_pair_slots[p] = static_cast<uint32_t>(hit_pairs_offset + dst);
+    }
+
+    *num_groups_out = static_cast<uint32_t>(n_groups);
+    *num_pairs_out  = static_cast<uint32_t>(cur);
+}
+
+} // namespace
+
+extern "C" int phonon_vram_ptrs_patch_dev(
+    uint64_t* vram_ptrs_dev,
+    const VramPtrPatchBatch* batch,
+    void* stream_raw
+) {
+    if (batch == nullptr || batch->count == 0) return 0;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    vram_ptrs_patch_kernel<<<1, 32, 0, stream>>>(vram_ptrs_dev, *batch);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_moe_plan_tiered_hits_dev(
+    const uint32_t* routed_ids,
+    const uint64_t* vram_ptrs,
+    const void* expert_meta,
+    const Nvfp4SlotOffsets* offs,
+    uint32_t* seq_dev,
+    void* status_mapped,
+    uint32_t* num_groups_out,
+    uint32_t* num_pairs_out,
+    void* gate_up_descs,
+    void* down_descs,
+    uint32_t* pair_tok_idx,
+    float* pair_gate_in_scale,
+    float* pair_up_in_scale,
+    float* pair_down_in_scale,
+    uint32_t* tok_pair_slots,
+    int num_tokens,
+    int top_k,
+    int num_experts,
+    void* stream_raw
+) {
+    if (num_tokens <= 0 || top_k <= 0) return 0;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    moe_plan_tiered_hits_kernel<<<1, 32, 0, stream>>>(
+        routed_ids,
+        vram_ptrs,
+        static_cast<const Nvfp4ExpertMeta*>(expert_meta),
+        *offs,
+        seq_dev,
+        static_cast<TieredPlanStatus*>(status_mapped),
+        num_groups_out,
+        num_pairs_out,
+        static_cast<Nvfp4GateUpDesc*>(gate_up_descs),
+        static_cast<Nvfp4GroupDesc*>(down_descs),
+        pair_tok_idx,
+        pair_gate_in_scale,
+        pair_up_in_scale,
+        pair_down_in_scale,
+        tok_pair_slots,
+        num_tokens,
+        top_k,
+        num_experts
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_moe_plan_tiered_misses_dev(
+    const uint32_t* routed_ids,
+    const uint64_t* vram_ptrs,
+    const void* expert_meta,
+    const Nvfp4SlotOffsets* offs,
+    int hit_pairs_offset,
+    uint32_t* num_groups_out,
+    uint32_t* num_pairs_out,
+    void* gate_up_descs,
+    void* down_descs,
+    uint32_t* pair_tok_idx,
+    float* pair_gate_in_scale,
+    float* pair_up_in_scale,
+    float* pair_down_in_scale,
+    uint32_t* tok_pair_slots,
+    int num_tokens,
+    int top_k,
+    int num_experts,
+    void* stream_raw
+) {
+    if (num_tokens <= 0 || top_k <= 0) return 0;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    moe_plan_tiered_misses_kernel<<<1, 32, 0, stream>>>(
+        routed_ids,
+        vram_ptrs,
+        static_cast<const Nvfp4ExpertMeta*>(expert_meta),
+        *offs,
+        hit_pairs_offset,
+        num_groups_out,
+        num_pairs_out,
+        static_cast<Nvfp4GateUpDesc*>(gate_up_descs),
+        static_cast<Nvfp4GroupDesc*>(down_descs),
+        pair_tok_idx,
+        pair_gate_in_scale,
+        pair_up_in_scale,
+        pair_down_in_scale,
+        tok_pair_slots,
+        num_tokens,
+        top_k,
+        num_experts
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int phonon_nvfp4_grouped_gemm_decode_direct_indirect_off_dev(
+    const uint8_t* act_codes,
+    const uint8_t* act_scales,
+    const void* groups,
+    const uint32_t* num_groups_dev,
+    float* out,
+    size_t out_elem_offset,
+    int max_groups,
+    int n,
+    int k16,
+    int out_cols,
+    void* stream_raw
+) {
+    if (max_groups <= 0 || n <= 0) return 0;
+    const int n_tiles = (n + 31) / 32;
+    const int blocks = max_groups * n_tiles;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    launch_pdl(
+        nvfp4_grouped_gemm_decode_direct_indirect_kernel,
+        dim3(blocks), dim3(64), 0, stream,
+        act_codes, act_scales, static_cast<const Nvfp4GroupDesc*>(groups), num_groups_dev,
+        out + out_elem_offset, n, k16, out_cols, n_tiles
     );
     return static_cast<int>(cudaGetLastError());
 }

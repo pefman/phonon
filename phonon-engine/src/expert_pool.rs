@@ -235,6 +235,7 @@ struct LruState {
     clock: u64,
     hits: u64,
     misses: u64,
+    pending_vram_patches: Vec<(u32, u64)>,
 }
 
 /// Owned 3-tier expert weight pool.
@@ -250,6 +251,9 @@ pub struct ExpertPool {
     /// Device-side per-(layer, expert) base pointer table [num_layers * experts_per_layer] u64.
     /// Non-zero for VRAM experts (device ptr) or mapped pinned RAM experts (mapped dev ptr); 0 for SSD/CPU-routed.
     expert_ptrs_dev: Option<DeviceBuf>,
+    /// Device-side VRAM-only per-(layer, expert) base pointer table [num_layers * experts_per_layer] u64.
+    /// Non-zero ONLY for currently VRAM-resident experts (0 = RAM/SSD miss). Updated via vram_ptrs_patch_dev.
+    vram_ptrs_dev: Option<DeviceBuf>,
     /// Device-side per-(layer, expert) NVFP4 scale metadata [num_layers * experts_per_layer].
     expert_meta_dev: Option<DeviceBuf>,
     /// Device-side per-(layer, expert) routing frequency counters [num_layers * experts_per_layer] u32.
@@ -257,6 +261,7 @@ pub struct ExpertPool {
     /// Cached GPU-accessible mapped device pointers for each RAM slab.
     ram_slab_dev_ptrs: Vec<usize>,
     force_dev_moe: bool,
+    tiered_nosync_enabled: bool,
     stats: PoolStats,
     warnings: Vec<String>,
 }
@@ -306,14 +311,17 @@ impl ExpertPool {
                 clock: 0,
                 hits: 0,
                 misses: 0,
+                pending_vram_patches: Vec::new(),
             }),
             lru_active: false,
             advise_dontneed_ssd,
             expert_ptrs_dev: None,
+            vram_ptrs_dev: None,
             expert_meta_dev: None,
             hit_counts_dev: None,
             ram_slab_dev_ptrs: Vec::new(),
             force_dev_moe: std::env::var("PHONON_DEV_MOE_FORCE").as_deref() == Ok("1"),
+            tiered_nosync_enabled: std::env::var("PHONON_TIERED_NOSYNC").ok().as_deref() != Some("0"),
             stats: PoolStats {
                 n_ssd,
                 ..Default::default()
@@ -831,15 +839,20 @@ impl ExpertPool {
                 }
             }
         }
-        let (expert_ptrs_dev, expert_meta_dev, hit_counts_dev) = if all_ram_mapped {
+        let (expert_ptrs_dev, vram_ptrs_dev, expert_meta_dev, hit_counts_dev) = if all_ram_mapped {
             let total = plan.num_layers * plan.experts_per_layer;
             let mut ptrs_u64 = vec![0u64; total];
+            let mut vram_ptrs_u64 = vec![0u64; total];
             let mut metas = vec![Nvfp4ExpertMeta::default(); total];
             for l in 0..plan.num_layers {
                 for e in 0..plan.experts_per_layer {
                     let idx = l * plan.experts_per_layer + e;
                     ptrs_u64[idx] = match locs[l][e] {
-                        ExpertLoc::Vram { ptr, .. } => ptr as usize as u64,
+                        ExpertLoc::Vram { ptr, .. } => {
+                            let p = ptr as usize as u64;
+                            vram_ptrs_u64[idx] = p;
+                            p
+                        }
                         ExpertLoc::PinnedRam { slab, byte_off } => {
                             (ram_slab_dev_ptrs[slab] + byte_off) as u64
                         }
@@ -869,13 +882,21 @@ impl ExpertPool {
             let p_buf = upload_bytes(ptrs_bytes).ok();
             let m_buf = upload_bytes(metas_bytes).ok();
             let h_buf = upload_bytes(&zeros_u8).ok();
-            if p_buf.is_some() && m_buf.is_some() {
-                (p_buf, m_buf, h_buf)
+            let v_buf = if stats.n_ram > 0 && stats.n_vram > 0 {
+                let vbytes = unsafe {
+                    std::slice::from_raw_parts(vram_ptrs_u64.as_ptr() as *const u8, total * 8)
+                };
+                upload_bytes(vbytes).ok()
             } else {
-                (None, None, None)
+                None
+            };
+            if p_buf.is_some() && m_buf.is_some() {
+                (p_buf, v_buf, m_buf, h_buf)
+            } else {
+                (None, None, None, None)
             }
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
         Ok(Self {
@@ -898,14 +919,17 @@ impl ExpertPool {
                 clock: (vram_order_len as u64).saturating_add(1),
                 hits: 0,
                 misses: 0,
+                pending_vram_patches: Vec::new(),
             }),
             lru_active,
             advise_dontneed_ssd: plan.ram_capped,
             expert_ptrs_dev,
+            vram_ptrs_dev,
             expert_meta_dev,
             hit_counts_dev,
             ram_slab_dev_ptrs,
             force_dev_moe: std::env::var("PHONON_DEV_MOE_FORCE").as_deref() == Ok("1"),
+            tiered_nosync_enabled: std::env::var("PHONON_TIERED_NOSYNC").ok().as_deref() != Some("0"),
             stats,
             warnings,
         })
@@ -963,6 +987,89 @@ impl ExpertPool {
             self.expert_meta_dev.as_ref()?,
             self.hit_counts_dev.as_ref(),
         ))
+    }
+
+    #[inline]
+    pub fn can_tiered_device_plan(&self) -> bool {
+        self.tiered_nosync_enabled
+            && self.stats.n_ssd == 0
+            && self.vram_ptrs_dev.is_some()
+            && self.expert_meta_dev.is_some()
+            && !self.can_device_plan()
+    }
+
+    pub fn tiered_plan_tables(&self) -> Option<(&DeviceBuf, &DeviceBuf)> {
+        Some((
+            self.vram_ptrs_dev.as_ref()?,
+            self.expert_meta_dev.as_ref()?,
+        ))
+    }
+
+    /// Fast LRU touch for all-hit layers (zero promotions, zero transfers, zero heap allocs).
+    pub fn touch_vram_hits(&self, layer: usize, routed_ids: &[u32]) {
+        let mut st = self.lru.lock().unwrap();
+        st.clock = st.clock.wrapping_add(1);
+        let now = st.clock;
+        if st.slots[layer].is_empty() {
+            return;
+        }
+        let n_exp = self.experts_per_layer;
+        st.layer_steps[layer] = st.layer_steps[layer].wrapping_add(1);
+        if st.layer_steps[layer].is_multiple_of(64) {
+            for f in &mut st.freq[layer] {
+                *f >>= 1;
+            }
+        }
+        let mut seen = [0u64; 8];
+        let use_mask = n_exp <= 512;
+        for &eid_u32 in routed_ids {
+            let e = eid_u32 as usize;
+            if e >= n_exp {
+                continue;
+            }
+            if use_mask {
+                let word = e >> 6;
+                let bit = 1u64 << (e & 63);
+                if (seen[word] & bit) != 0 {
+                    continue;
+                }
+                seen[word] |= bit;
+            }
+            st.freq[layer][e] = st.freq[layer][e].saturating_add(1).min(4);
+            st.hits += 1;
+            let sidx = st.slot_of_expert[layer][e] as usize;
+            if sidx < st.slots[layer].len() {
+                st.slots[layer][sidx].last_used = now;
+            }
+        }
+    }
+
+    /// Flush any pending VRAM pointer table updates onto vram_ptrs_dev via a 1-warp SM kernel.
+    pub fn flush_vram_ptr_patches(
+        &self,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<()> {
+        let Some(vram_ptrs_dev) = self.vram_ptrs_dev.as_ref() else {
+            return Ok(());
+        };
+        let patches: Vec<(u32, u64)> = {
+            let mut st = self.lru.lock().unwrap();
+            if st.pending_vram_patches.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut st.pending_vram_patches)
+        };
+        for chunk in patches.chunks(32) {
+            let mut batch = phonon_kernels::VramPtrPatchBatch::default();
+            batch.count = chunk.len() as u32;
+            for (i, &(idx, val)) in chunk.iter().enumerate() {
+                batch.idx[i] = idx;
+                batch.val[i] = val;
+            }
+            phonon_kernels::vram_ptrs_patch_dev(vram_ptrs_dev, &batch, stream)
+                .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+        }
+        Ok(())
     }
 
     pub fn ram_slab_dev_ptrs(&self) -> &[usize] {
@@ -1122,6 +1229,10 @@ impl ExpertPool {
                                     byte_off: v_roff,
                                 };
                             }
+                            if self.vram_ptrs_dev.is_some() {
+                                st.pending_vram_patches
+                                    .push(((donor * n_exp + victim.expert) as u32, 0u64));
+                            }
                             st.rebalance_steals += 1;
                             stolen_slot = Some(victim);
                         }
@@ -1140,6 +1251,10 @@ impl ExpertPool {
                         byte_off: slot_obj.byte_off,
                         ptr: slot_obj.ptr as *const u8,
                     };
+                    if self.vram_ptrs_dev.is_some() {
+                        st.pending_vram_patches
+                            .push(((layer * n_exp + e) as u32, slot_obj.ptr as u64));
+                    }
                     transfers.push(LruTransfer {
                         expert: e,
                         ram_slab,
@@ -1187,6 +1302,12 @@ impl ExpertPool {
                         byte_off: victim.byte_off,
                         ptr: victim.ptr as *const u8,
                     };
+                    if self.vram_ptrs_dev.is_some() {
+                        st.pending_vram_patches
+                            .push(((layer * n_exp + victim.expert) as u32, 0u64));
+                        st.pending_vram_patches
+                            .push(((layer * n_exp + e) as u32, victim.ptr as u64));
+                    }
                     st.slots[layer][vidx].expert = e;
                     st.slots[layer][vidx].last_used = now;
                     transfers.push(LruTransfer {

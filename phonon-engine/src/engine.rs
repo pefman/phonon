@@ -3872,6 +3872,14 @@ impl Engine {
             .map_err(map_err)?;
         }
 
+        let use_tiered_nosync = t <= 8
+            && !hooks.is_enabled()
+            && pool.can_tiered_device_plan()
+            && moe_ws.can_use_tiered_nosync(t);
+        if use_tiered_nosync {
+            pool.flush_vram_ptr_patches(&chain.stream)?;
+        }
+
         // 2. 40 decoder layers — all activations stay resident on GPU
         for li in 0..num_layers {
             let layer = &self.reg.layers[li];
@@ -4378,17 +4386,104 @@ impl Engine {
                     hooks.record(&format!("router_l{li:03}"), &[t, num_experts], &rdump);
                 }
 
-                phonon_kernels::router_topk_softmax_mapped_dev(
-                    &chain.router_logits_dev,
-                    &mut chain.pinned_router_ids,
-                    &mut chain.pinned_router_weights,
-                    t,
-                    num_experts,
-                    top_k,
-                    true,
-                    &chain.stream,
-                )
-                .map_err(map_err)?;
+                if use_tiered_nosync {
+                    phonon_kernels::router_topk_softmax_dev(
+                        &chain.router_logits_dev,
+                        &mut chain.routed_ids_dev,
+                        &mut chain.routed_weights_dev,
+                        t,
+                        num_experts,
+                        top_k,
+                        true,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                    // GPU-side hit planner writes VRAM hit descriptors + mapped host status (seq)
+                    // WITHOUT stopping the GPU; immediately enqueue shared_expert + hit MoE!
+                    moe_ws.launch_tiered_hit_plan_dev(
+                        pool,
+                        li,
+                        &chain.routed_ids_dev,
+                        t,
+                        &chain.stream,
+                    )?;
+                    if t <= 16 && (h & 7) == 0 {
+                        shared_expert_gate_up_silu_sgate_mat_dev(
+                            &chain.block_in_dev,
+                            get_mat(&layer.moe_dense.shared_gate_proj)?,
+                            get_mat(&layer.moe_dense.shared_up_proj)?,
+                            get_mat(&layer.moe_dense.shared_expert_gate)?,
+                            &mut chain.shared_mid_dev,
+                            &mut chain.shared_sgate_dev,
+                            t,
+                            sh_inter,
+                            h,
+                            &chain.stream,
+                        )?;
+                        get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
+                            &chain.shared_mid_dev,
+                            &mut chain.shared_down_dev,
+                            t,
+                            h,
+                            sh_inter,
+                            &chain.stream,
+                        )?;
+                    } else {
+                        get_mat(&layer.moe_dense.shared_gate_proj)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut chain.shared_gate_dev,
+                            t,
+                            sh_inter,
+                            h,
+                            &chain.stream,
+                        )?;
+                        get_mat(&layer.moe_dense.shared_up_proj)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut chain.shared_up_dev,
+                            t,
+                            sh_inter,
+                            h,
+                            &chain.stream,
+                        )?;
+                        phonon_kernels::silu_mul_dev(
+                            &chain.shared_gate_dev,
+                            &chain.shared_up_dev,
+                            &mut chain.shared_mid_dev,
+                            t * sh_inter,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
+                            &chain.shared_mid_dev,
+                            &mut chain.shared_down_dev,
+                            t,
+                            h,
+                            sh_inter,
+                            &chain.stream,
+                        )?;
+                        get_mat(&layer.moe_dense.shared_expert_gate)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut chain.shared_sgate_dev,
+                            t,
+                            1,
+                            h,
+                            &chain.stream,
+                        )?;
+                    }
+                    moe_ws.launch_tiered_hit_moe_dev(&chain.block_in_dev, t, &chain.stream)?;
+                } else {
+                    phonon_kernels::router_topk_softmax_mapped_dev(
+                        &chain.router_logits_dev,
+                        &mut chain.pinned_router_ids,
+                        &mut chain.pinned_router_weights,
+                        t,
+                        num_experts,
+                        top_k,
+                        true,
+                        &chain.stream,
+                    )
+                    .map_err(map_err)?;
+                }
 
                 if capturing_pre {
                     let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
@@ -4411,143 +4506,175 @@ impl Engine {
                     df.launch_early_tap_commit(n_cap, slot.pos_cursor + t, &chain.stream)?;
                 }
             }
-            // Fast event-query poll for small decode/verify chunks; blocking sync for prefill (t > 4)
-            // so concurrent server/HTTP threads are not starved during multi-millisecond prefill layers.
-            if t <= 8 {
-                phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
-                    .map_err(map_err)?;
-            } else {
-                phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
-            }
 
-            let routed_ids_slice = unsafe {
-                std::slice::from_raw_parts(
-                    chain.pinned_router_ids.as_ptr() as *const u32,
-                    t * top_k,
-                )
-            };
-            let routed_weights_slice = unsafe {
-                std::slice::from_raw_parts(
-                    chain.pinned_router_weights.as_ptr() as *const f32,
-                    t * top_k,
-                )
-            };
-
-            // Immediately enqueue shared-expert BF16 projections on chain.stream so they OVERLAP
-            // with host ExpertPool bucketing and copy_stream RAM-expert H2D!
-            let sh_graph_hit = if graph_t1 {
-                chain.decode_shared[li].is_some()
-            } else if graph_t4 {
-                chain.verify_shared.get(&t).is_some_and(|v| v[li].is_some())
-            } else {
-                false
-            };
-            if sh_graph_hit {
-                let exec = if graph_t1 {
-                    chain.decode_shared[li].as_ref().unwrap()
-                } else {
-                    chain.verify_shared.get(&t).unwrap()[li].as_ref().unwrap()
-                };
-                phonon_kernels::graph_launch(exec, &chain.stream).map_err(map_err)?;
-            } else {
-                if use_graphs {
-                    phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
-                }
-                if t <= 16 && (h & 7) == 0 {
-                    shared_expert_gate_up_silu_sgate_mat_dev(
-                        &chain.block_in_dev,
-                        get_mat(&layer.moe_dense.shared_gate_proj)?,
-                        get_mat(&layer.moe_dense.shared_up_proj)?,
-                        get_mat(&layer.moe_dense.shared_expert_gate)?,
-                        &mut chain.shared_mid_dev,
-                        &mut chain.shared_sgate_dev,
-                        t,
-                        sh_inter,
-                        h,
-                        &chain.stream,
-                    )?;
-                    get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
-                        &chain.shared_mid_dev,
-                        &mut chain.shared_down_dev,
-                        t,
-                        h,
-                        sh_inter,
-                        &chain.stream,
-                    )?;
-                } else {
-                    get_mat(&layer.moe_dense.shared_gate_proj)?.linear_dev_async(
-                        &chain.block_in_dev,
-                        &mut chain.shared_gate_dev,
-                        t,
-                        sh_inter,
-                        h,
-                        &chain.stream,
-                    )?;
-                    get_mat(&layer.moe_dense.shared_up_proj)?.linear_dev_async(
-                        &chain.block_in_dev,
-                        &mut chain.shared_up_dev,
-                        t,
-                        sh_inter,
-                        h,
-                        &chain.stream,
-                    )?;
-                    phonon_kernels::silu_mul_dev(
-                        &chain.shared_gate_dev,
-                        &chain.shared_up_dev,
-                        &mut chain.shared_mid_dev,
-                        t * sh_inter,
-                        &chain.stream,
-                    )
-                    .map_err(map_err)?;
-                    get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
-                        &chain.shared_mid_dev,
-                        &mut chain.shared_down_dev,
-                        t,
-                        h,
-                        sh_inter,
-                        &chain.stream,
-                    )?;
-                    get_mat(&layer.moe_dense.shared_expert_gate)?.linear_dev_async(
-                        &chain.block_in_dev,
-                        &mut chain.shared_sgate_dev,
-                        t,
-                        1,
-                        h,
-                        &chain.stream,
-                    )?;
-                }
-                if use_graphs {
-                    let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
-                        .map_err(map_err)?;
-                    phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
-                    if graph_t1 {
-                        chain.decode_shared[li] = Some(exec);
-                    } else {
-                        chain.verify_shared.get_mut(&t).unwrap()[li] = Some(exec);
+            if use_tiered_nosync {
+                // Spin-poll mapped host status[li].seq while GPU executes shared_expert + hit MoE.
+                let (num_misses, num_hit_pairs, routed_ids_arr) =
+                    moe_ws.wait_tiered_plan_status(li, t, &chain.stream)?;
+                let routed_ids_slice = &routed_ids_arr[..t * top_k];
+                for tok in 0..t {
+                    let row_ids = &routed_ids_slice[tok * top_k..(tok + 1) * top_k];
+                    for &eid in row_ids {
+                        self.observed_profile.record(li, eid as usize, 1);
+                    }
+                    if record_routed {
+                        routed_chunk[tok][li] = row_ids.to_vec();
                     }
                 }
-            }
-
-            // Routed W4A4 experts (all on chain.stream, overlapped with copy_stream)
-            moe_ws.forward_layer_tiered_dev(
-                &self.weights,
-                pool,
-                li,
-                &chain.block_in_dev,
-                routed_ids_slice,
-                routed_weights_slice,
-                &mut chain.block_out_dev,
-                t,
-                &chain.stream,
-            )?;
-
-            for tok in 0..t {
-                let row_ids = &routed_ids_slice[tok * top_k..(tok + 1) * top_k];
-                for &eid in row_ids {
-                    self.observed_profile.record(li, eid as usize, 1);
+                if num_misses == 0 {
+                    pool.touch_vram_hits(li, routed_ids_slice);
+                } else {
+                    moe_ws.run_tiered_miss_pass_dev(
+                        pool,
+                        li,
+                        &chain.block_in_dev,
+                        &chain.routed_ids_dev,
+                        routed_ids_slice,
+                        num_hit_pairs,
+                        num_misses,
+                        t,
+                        &chain.stream,
+                    )?;
                 }
-                if record_routed {
-                    routed_chunk[tok][li] = row_ids.to_vec();
+            } else {
+                // Fast event-query poll for small decode/verify chunks; blocking sync for prefill (t > 4)
+                // so concurrent server/HTTP threads are not starved during multi-millisecond prefill layers.
+                if t <= 8 {
+                    phonon_kernels::stream_sync_poll(&chain.router_done_ev, &chain.stream)
+                        .map_err(map_err)?;
+                } else {
+                    phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
+                }
+
+                let routed_ids_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        chain.pinned_router_ids.as_ptr() as *const u32,
+                        t * top_k,
+                    )
+                };
+                let routed_weights_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        chain.pinned_router_weights.as_ptr() as *const f32,
+                        t * top_k,
+                    )
+                };
+
+                // Immediately enqueue shared-expert BF16 projections on chain.stream so they OVERLAP
+                // with host ExpertPool bucketing and copy_stream RAM-expert H2D!
+                let sh_graph_hit = if graph_t1 {
+                    chain.decode_shared[li].is_some()
+                } else if graph_t4 {
+                    chain.verify_shared.get(&t).is_some_and(|v| v[li].is_some())
+                } else {
+                    false
+                };
+                if sh_graph_hit {
+                    let exec = if graph_t1 {
+                        chain.decode_shared[li].as_ref().unwrap()
+                    } else {
+                        chain.verify_shared.get(&t).unwrap()[li].as_ref().unwrap()
+                    };
+                    phonon_kernels::graph_launch(exec, &chain.stream).map_err(map_err)?;
+                } else {
+                    if use_graphs {
+                        phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
+                    }
+                    if t <= 16 && (h & 7) == 0 {
+                        shared_expert_gate_up_silu_sgate_mat_dev(
+                            &chain.block_in_dev,
+                            get_mat(&layer.moe_dense.shared_gate_proj)?,
+                            get_mat(&layer.moe_dense.shared_up_proj)?,
+                            get_mat(&layer.moe_dense.shared_expert_gate)?,
+                            &mut chain.shared_mid_dev,
+                            &mut chain.shared_sgate_dev,
+                            t,
+                            sh_inter,
+                            h,
+                            &chain.stream,
+                        )?;
+                        get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
+                            &chain.shared_mid_dev,
+                            &mut chain.shared_down_dev,
+                            t,
+                            h,
+                            sh_inter,
+                            &chain.stream,
+                        )?;
+                    } else {
+                        get_mat(&layer.moe_dense.shared_gate_proj)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut chain.shared_gate_dev,
+                            t,
+                            sh_inter,
+                            h,
+                            &chain.stream,
+                        )?;
+                        get_mat(&layer.moe_dense.shared_up_proj)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut chain.shared_up_dev,
+                            t,
+                            sh_inter,
+                            h,
+                            &chain.stream,
+                        )?;
+                        phonon_kernels::silu_mul_dev(
+                            &chain.shared_gate_dev,
+                            &chain.shared_up_dev,
+                            &mut chain.shared_mid_dev,
+                            t * sh_inter,
+                            &chain.stream,
+                        )
+                        .map_err(map_err)?;
+                        get_mat(&layer.moe_dense.shared_down_proj)?.linear_dev_async(
+                            &chain.shared_mid_dev,
+                            &mut chain.shared_down_dev,
+                            t,
+                            h,
+                            sh_inter,
+                            &chain.stream,
+                        )?;
+                        get_mat(&layer.moe_dense.shared_expert_gate)?.linear_dev_async(
+                            &chain.block_in_dev,
+                            &mut chain.shared_sgate_dev,
+                            t,
+                            1,
+                            h,
+                            &chain.stream,
+                        )?;
+                    }
+                    if use_graphs {
+                        let exec = phonon_kernels::stream_end_capture_instantiate(&chain.stream)
+                            .map_err(map_err)?;
+                        phonon_kernels::graph_launch(&exec, &chain.stream).map_err(map_err)?;
+                        if graph_t1 {
+                            chain.decode_shared[li] = Some(exec);
+                        } else {
+                            chain.verify_shared.get_mut(&t).unwrap()[li] = Some(exec);
+                        }
+                    }
+                }
+
+                // Routed W4A4 experts (all on chain.stream, overlapped with copy_stream)
+                moe_ws.forward_layer_tiered_dev(
+                    &self.weights,
+                    pool,
+                    li,
+                    &chain.block_in_dev,
+                    routed_ids_slice,
+                    routed_weights_slice,
+                    &mut chain.block_out_dev,
+                    t,
+                    &chain.stream,
+                )?;
+
+                for tok in 0..t {
+                    let row_ids = &routed_ids_slice[tok * top_k..(tok + 1) * top_k];
+                    for &eid in row_ids {
+                        self.observed_profile.record(li, eid as usize, 1);
+                    }
+                    if record_routed {
+                        routed_chunk[tok][li] = row_ids.to_vec();
+                    }
                 }
             }
 
@@ -4573,6 +4700,14 @@ impl Engine {
                 if use_graphs {
                     phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
                     phonon_kernels::stream_begin_capture(&chain.stream).map_err(map_err)?;
+                }
+                if use_tiered_nosync {
+                    moe_ws.launch_tiered_reduce_dev(
+                        &chain.routed_weights_dev,
+                        &mut chain.block_out_dev,
+                        t,
+                        &chain.stream,
+                    )?;
                 }
                 // Fused shared_expert_add + MLP HC combine (GPU, ping-pong)
                 {
