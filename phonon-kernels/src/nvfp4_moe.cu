@@ -804,7 +804,17 @@ __global__ void __launch_bounds__(128) nvfp4_fused_gate_up_silu_quant_decode_ker
     const int tile_idx = blockIdx.x;
     if (tile_idx >= num_tiles) return;
 
-    const Nvfp4TileWork work = tiles[tile_idx];
+    Nvfp4TileWork work;
+    if (tiles != nullptr) {
+        work = tiles[tile_idx];
+    } else {
+        const int n_tiles_per_group = (inter + 15) >> 4;
+        const int gi = tile_idx / n_tiles_per_group;
+        work.group_idx = static_cast<uint16_t>(gi);
+        work.m_tile = 0;
+        work.n_tile = static_cast<uint16_t>(tile_idx - gi * n_tiles_per_group);
+        work._pad = 0;
+    }
     const Nvfp4GateUpDesc desc = groups[work.group_idx];
 
     const int n_base = static_cast<int>(work.n_tile) * 16;
@@ -960,7 +970,17 @@ __global__ void __launch_bounds__(64) nvfp4_grouped_gemm_decode_direct_kernel(
     const int tile_idx = blockIdx.x;
     if (tile_idx >= num_tiles) return;
 
-    const Nvfp4TileWork work = tiles[tile_idx];
+    Nvfp4TileWork work;
+    if (tiles != nullptr) {
+        work = tiles[tile_idx];
+    } else {
+        const int n_tiles_per_group = (n + 31) >> 5;
+        const int gi = tile_idx / n_tiles_per_group;
+        work.group_idx = static_cast<uint16_t>(gi);
+        work.m_tile = 0;
+        work.n_tile = static_cast<uint16_t>(tile_idx - gi * n_tiles_per_group);
+        work._pad = 0;
+    }
     const Nvfp4GroupDesc desc = groups[work.group_idx];
 
     const int tid = threadIdx.x;
