@@ -1071,6 +1071,25 @@ impl ExpertPool {
             }
             std::mem::take(&mut st.pending_vram_patches)
         };
+        // The patch kernel writes the batch entries in parallel (one lane per entry), so an
+        // index that appears more than once in one batch would race (e.g. an expert evicted or
+        // stolen as a donor, value 0, and later promoted again, value ptr). Keep only the last
+        // update per index, in order, so the final table matches the host LRU.
+        let mut last_pos: std::collections::HashMap<u32, usize> =
+            std::collections::HashMap::with_capacity(patches.len());
+        for (i, &(idx, _)) in patches.iter().enumerate() {
+            last_pos.insert(idx, i);
+        }
+        let patches: Vec<(u32, u64)> = if last_pos.len() == patches.len() {
+            patches
+        } else {
+            patches
+                .iter()
+                .enumerate()
+                .filter(|(i, (idx, _))| last_pos[idx] == *i)
+                .map(|(_, p)| *p)
+                .collect()
+        };
         for chunk in patches.chunks(32) {
             let mut batch = phonon_kernels::VramPtrPatchBatch::default();
             batch.count = chunk.len() as u32;
