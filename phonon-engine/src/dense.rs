@@ -1208,8 +1208,7 @@ pub fn linear_fused4_dev_async(
     k: usize,
     stream: &phonon_kernels::CudaStream,
 ) -> EngineResult<()> {
-    if m <= 16
-        && (k & 15) == 0
+    if (k & 15) == 0
         && let (
             DenseMat::VramInt8Row {
                 buf: b0,
@@ -1261,8 +1260,7 @@ pub fn linear_fused3_dev_async(
     k: usize,
     stream: &phonon_kernels::CudaStream,
 ) -> EngineResult<()> {
-    if m <= 16
-        && (k & 15) == 0
+    if (k & 15) == 0
         && let (
             DenseMat::VramInt8Row {
                 buf: b0,
