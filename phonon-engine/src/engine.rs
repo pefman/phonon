@@ -2288,28 +2288,53 @@ impl Engine {
 
                 let pt_hc2 = std::time::Instant::now();
                 // Attention HC combine -> post-attn hidden in macro_ws.hidden_f32_dev + MLP HC mix.
+                let mut fused_mlp_inj = false;
                 if zero_copy_hc {
-                    hc_ws.hc_combine_mat_offset_inplace_dev(
+                    let mlp_inj_opt = if fast_mlp_phase_c {
+                        Some((mlp_inj_mat, &mut macro_ws.mlp_inj_dev, tok_off))
+                    } else {
+                        None
+                    };
+                    let fused = hc_ws.hc_combine_and_mix_mat_offset_inplace_dev(
                         &mut macro_ws.hidden_f32_dev,
                         tok_off * hdim,
-                        &chain.normed_dev,
+                        &mut chain.normed_dev,
                         &chain.block_out_dev,
                         attn_inj_mat,
-                        t,
-                        &chain.stream,
-                    )?;
-                    hc_ws.hc_mix_mat_offset_dev(
-                        &macro_ws.hidden_f32_dev,
-                        tok_off * hdim,
                         get_mat(&layer.mlp_hc.hc_norm)?,
                         get_mat(&layer.mlp_hc.input_mix_weight_down)?,
                         get_mat(&layer.mlp_hc.input_mix_weight_up)?,
-                        &mut chain.normed_dev,
                         &mut chain.block_in_dev,
+                        mlp_inj_opt,
                         t,
                         eps,
                         &chain.stream,
                     )?;
+                    if fused {
+                        fused_mlp_inj = fast_mlp_phase_c;
+                    } else {
+                        hc_ws.hc_combine_mat_offset_inplace_dev(
+                            &mut macro_ws.hidden_f32_dev,
+                            tok_off * hdim,
+                            &chain.normed_dev,
+                            &chain.block_out_dev,
+                            attn_inj_mat,
+                            t,
+                            &chain.stream,
+                        )?;
+                        hc_ws.hc_mix_mat_offset_dev(
+                            &macro_ws.hidden_f32_dev,
+                            tok_off * hdim,
+                            get_mat(&layer.mlp_hc.hc_norm)?,
+                            get_mat(&layer.mlp_hc.input_mix_weight_down)?,
+                            get_mat(&layer.mlp_hc.input_mix_weight_up)?,
+                            &mut chain.normed_dev,
+                            &mut chain.block_in_dev,
+                            t,
+                            eps,
+                            &chain.stream,
+                        )?;
+                    }
                 } else {
                     {
                         let (h_cur, h_nxt) = if cur_is_a {
@@ -2355,7 +2380,7 @@ impl Engine {
                         &chain.stream,
                     )?;
                 }
-                if fast_mlp_phase_c {
+                if fast_mlp_phase_c && !fused_mlp_inj {
                     hc_ws.hc_compute_inj_mat_dev(
                         &chain.normed_dev,
                         mlp_inj_mat,

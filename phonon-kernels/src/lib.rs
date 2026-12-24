@@ -1167,6 +1167,32 @@ mod cuda {
             hidden: i32,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_hc_combine_and_mix_fp8_row_offset_dev(
+            hyper_io_dev: *mut f32,
+            hyper_elem_offset: usize,
+            normed_io_dev: *mut f32,
+            block_out_dev: *const f32,
+            attn_inject_blob_dev: *const c_void,
+            attn_inject_scales_off: usize,
+            next_hc_norm_bf16_dev: *const c_void,
+            mix_down_blob_dev: *const c_void,
+            mix_down_scales_off: usize,
+            mix_up_blob_dev: *const c_void,
+            mix_up_scales_off: usize,
+            gate_down_dev: *mut f32,
+            gate_up_dev: *mut f32,
+            mixed_out_dev: *mut f32,
+            mlp_inject_blob_dev: *const c_void,
+            mlp_inject_scales_off: usize,
+            mlp_inj_out_dev: *mut f32,
+            mlp_inj_tok_offset: usize,
+            t: i32,
+            hc_count: i32,
+            hidden: i32,
+            lowrank: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_hc_combine_fp8_row_offset_inplace_dev(
             hyper_io_dev: *mut f32,
             hyper_elem_offset: usize,
@@ -3972,6 +3998,64 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_and_mix_fp8_row_offset_dev(
+        hyper_io_dev: &mut DeviceBuf,
+        hyper_elem_offset: usize,
+        normed_io_dev: &mut DeviceBuf,
+        block_out_dev: &DeviceBuf,
+        attn_inject_blob_dev: &DeviceBuf,
+        attn_inject_scales_off: usize,
+        next_hc_norm_bf16_dev: &DeviceBuf,
+        mix_down_blob_dev: &DeviceBuf,
+        mix_down_scales_off: usize,
+        mix_up_blob_dev: &DeviceBuf,
+        mix_up_scales_off: usize,
+        gate_down_dev: &mut DeviceBuf,
+        gate_up_dev: &mut DeviceBuf,
+        mixed_out_dev: &mut DeviceBuf,
+        mlp_inject: Option<(&DeviceBuf, usize, &mut DeviceBuf, usize)>,
+        t: usize,
+        hc_count: usize,
+        hidden: usize,
+        lowrank: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let (mlp_ptr, mlp_off, mlp_out_ptr, mlp_tok_off) = match mlp_inject {
+            Some((b, off, out, toff)) => (b.as_ptr(), off, out.as_mut_ptr() as *mut f32, toff),
+            None => (std::ptr::null(), 0, std::ptr::null_mut(), 0),
+        };
+        check(unsafe {
+            phonon_hc_combine_and_mix_fp8_row_offset_dev(
+                hyper_io_dev.as_mut_ptr() as *mut f32,
+                hyper_elem_offset,
+                normed_io_dev.as_mut_ptr() as *mut f32,
+                block_out_dev.as_ptr() as *const f32,
+                attn_inject_blob_dev.as_ptr(),
+                attn_inject_scales_off,
+                next_hc_norm_bf16_dev.as_ptr(),
+                mix_down_blob_dev.as_ptr(),
+                mix_down_scales_off,
+                mix_up_blob_dev.as_ptr(),
+                mix_up_scales_off,
+                gate_down_dev.as_mut_ptr() as *mut f32,
+                gate_up_dev.as_mut_ptr() as *mut f32,
+                mixed_out_dev.as_mut_ptr() as *mut f32,
+                mlp_ptr,
+                mlp_off,
+                mlp_out_ptr,
+                mlp_tok_off,
+                t as i32,
+                hc_count as i32,
+                hidden as i32,
+                lowrank as i32,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn hc_combine_fp8_row_offset_inplace_dev(
         hyper_io_dev: &mut DeviceBuf,
         hyper_elem_offset: usize,
@@ -4767,6 +4851,33 @@ mod cuda {
     }
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_and_mix_fp8_row_offset_dev(
+        _hyper_io_dev: &mut DeviceBuf,
+        _hyper_elem_offset: usize,
+        _normed_io_dev: &mut DeviceBuf,
+        _block_out_dev: &DeviceBuf,
+        _attn_inject_blob_dev: &DeviceBuf,
+        _attn_inject_scales_off: usize,
+        _next_hc_norm_bf16_dev: &DeviceBuf,
+        _mix_down_blob_dev: &DeviceBuf,
+        _mix_down_scales_off: usize,
+        _mix_up_blob_dev: &DeviceBuf,
+        _mix_up_scales_off: usize,
+        _gate_down_dev: &mut DeviceBuf,
+        _gate_up_dev: &mut DeviceBuf,
+        _mixed_out_dev: &mut DeviceBuf,
+        _mlp_inject: Option<(&DeviceBuf, usize, &mut DeviceBuf, usize)>,
+        _t: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _lowrank: usize,
+        _eps: f32,
+        _stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError::Unavailable)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn hc_combine_fp8_row_offset_inplace_dev(
         _hi: &mut DeviceBuf,
         _off: usize,
@@ -5461,16 +5572,16 @@ pub use cuda::{
     gdn_conv1d_silu_row_dev, gdn_recurrence_commit_dev, gdn_recurrence_gated_norm_dev,
     gdn_recurrence_gated_norm_exact_dev, gdn_recurrence_gated_norm_row_dev,
     gdn_recurrence_gated_norm_verify_ro_dev, gemm_f32_host, gemma_rmsnorm_dev, gemma_rmsnorm_host,
-    graph_launch, grouped_gemma_rmsnorm_bf16w_dev, hc_add_broadcast_dev, hc_combine_bf16_dev,
-    hc_combine_fp8_row_dev, hc_combine_fp8_row_offset_inplace_dev,
-    hc_combine_precomp_inj_fixed_inplace_dev, hc_compute_inj_fp8_row_dev, hc_mix_bf16_dev,
-    hc_mix_bf16_offset_dev, hc_mix_fp8_row_dev, hc_mix_fp8_row_offset_dev, hello_inplace,
-    linear_bf16_w_dev, linear_bf16_w_dev_async, linear_fp8_row_dev_async,
-    linear_int8_row_dev_async, linear_int8_row_fused4_dev_async, lm_head_int8_row_argmax_top5_dev,
-    mem_get_info, memset_zero_async, moe_csr_add_pairs_meta_ptr, moe_fixed_to_f32_slice_dev,
-    moe_init_from_shared_dev, moe_plan_decode_dev, moe_scatter_add_pairs_meta_ptr,
-    moe_weighted_reduce_dev, moe_weighted_reduce_indirect_dev, moe_weighted_reduce_meta_ptr,
-    nvfp4_fused_gate_up_silu_quant_decode_indirect_dev,
+    graph_launch, grouped_gemma_rmsnorm_bf16w_dev, hc_add_broadcast_dev,
+    hc_combine_and_mix_fp8_row_offset_dev, hc_combine_bf16_dev, hc_combine_fp8_row_dev,
+    hc_combine_fp8_row_offset_inplace_dev, hc_combine_precomp_inj_fixed_inplace_dev,
+    hc_compute_inj_fp8_row_dev, hc_mix_bf16_dev, hc_mix_bf16_offset_dev, hc_mix_fp8_row_dev,
+    hc_mix_fp8_row_offset_dev, hello_inplace, linear_bf16_w_dev, linear_bf16_w_dev_async,
+    linear_fp8_row_dev_async, linear_int8_row_dev_async, linear_int8_row_fused4_dev_async,
+    lm_head_int8_row_argmax_top5_dev, mem_get_info, memset_zero_async, moe_csr_add_pairs_meta_ptr,
+    moe_fixed_to_f32_slice_dev, moe_init_from_shared_dev, moe_plan_decode_dev,
+    moe_scatter_add_pairs_meta_ptr, moe_weighted_reduce_dev, moe_weighted_reduce_indirect_dev,
+    moe_weighted_reduce_meta_ptr, nvfp4_fused_gate_up_silu_quant_decode_indirect_dev,
     nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_prefill_64x64_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_prefill_meta_ptr, nvfp4_grouped_gemm_decode_direct_indirect_dev,

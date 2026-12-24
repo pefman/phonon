@@ -1530,6 +1530,81 @@ impl HcWorkspace {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_and_mix_mat_offset_inplace_dev(
+        &mut self,
+        hyper_io_dev: &mut phonon_kernels::DeviceBuf,
+        hyper_elem_offset: usize,
+        normed_io_dev: &mut phonon_kernels::DeviceBuf,
+        block_out_dev: &phonon_kernels::DeviceBuf,
+        attn_block_inject: &DenseMat,
+        next_hc_norm: &DenseMat,
+        mix_down: &DenseMat,
+        mix_up: &DenseMat,
+        mixed_out_dev: &mut phonon_kernels::DeviceBuf,
+        mlp_inject: Option<(&DenseMat, &mut phonon_kernels::DeviceBuf, usize)>,
+        t: usize,
+        eps: f32,
+        stream: &phonon_kernels::CudaStream,
+    ) -> EngineResult<bool> {
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let hn = next_hc_norm.bf16_buf()?;
+        if let (
+            DenseMat::VramFp8Row {
+                buf: ai,
+                scales_off: ais,
+            },
+            DenseMat::VramFp8Row {
+                buf: md,
+                scales_off: mds,
+            },
+            DenseMat::VramFp8Row {
+                buf: mu,
+                scales_off: mus,
+            },
+        ) = (attn_block_inject, mix_down, mix_up)
+        {
+            let mlp_arg = match mlp_inject {
+                Some((
+                    DenseMat::VramFp8Row {
+                        buf: mi,
+                        scales_off: mis,
+                    },
+                    out_buf,
+                    toff,
+                )) => Some((mi, *mis, out_buf, toff)),
+                Some(_) => return Ok(false),
+                None => None,
+            };
+            phonon_kernels::hc_combine_and_mix_fp8_row_offset_dev(
+                hyper_io_dev,
+                hyper_elem_offset,
+                normed_io_dev,
+                block_out_dev,
+                ai,
+                *ais,
+                hn,
+                md,
+                *mds,
+                mu,
+                *mus,
+                &mut self.gate_down_dev,
+                &mut self.gate_up_dev,
+                mixed_out_dev,
+                mlp_arg,
+                t,
+                self.hc_count,
+                self.hidden,
+                self.lowrank,
+                eps,
+                stream,
+            )
+            .map_err(map_err)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn hc_combine_mat_offset_inplace_dev(
         &mut self,
         hyper_io_dev: &mut phonon_kernels::DeviceBuf,
