@@ -4528,16 +4528,6 @@ impl Engine {
                 }
             }
 
-            for tok in 0..t {
-                let row_ids = &routed_ids_slice[tok * top_k..(tok + 1) * top_k];
-                for &eid in row_ids {
-                    self.observed_profile.record(li, eid as usize, 1);
-                }
-                if record_routed {
-                    routed_chunk[tok][li] = row_ids.to_vec();
-                }
-            }
-
             // Routed W4A4 experts (all on chain.stream, overlapped with copy_stream)
             moe_ws.forward_layer_tiered_dev(
                 &self.weights,
@@ -4550,6 +4540,16 @@ impl Engine {
                 t,
                 &chain.stream,
             )?;
+
+            for tok in 0..t {
+                let row_ids = &routed_ids_slice[tok * top_k..(tok + 1) * top_k];
+                for &eid in row_ids {
+                    self.observed_profile.record(li, eid as usize, 1);
+                }
+                if record_routed {
+                    routed_chunk[tok][li] = row_ids.to_vec();
+                }
+            }
 
             let pm_graph_hit = if graph_t1 {
                 chain.decode_post_moe[li].is_some()

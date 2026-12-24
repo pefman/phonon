@@ -390,6 +390,12 @@ mod cuda {
             bytes: usize,
             stream: *mut c_void,
         ) -> i32;
+        fn phonon_copy_mapped_to_dev(
+            dst_dev: *mut c_void,
+            src_mapped_dev: *const c_void,
+            bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
         fn phonon_cuda_memcpy_d2h_async(
             dst: *mut c_void,
             src: *const c_void,
@@ -1695,6 +1701,29 @@ mod cuda {
                 dst_ptr,
                 src.as_ptr() as *const c_void,
                 src.len(),
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn copy_mapped_to_dev(
+        dst: &mut DeviceBuf,
+        src: &MappedPinnedBuf,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let aligned = (bytes + 15) & !15;
+        if aligned > dst.len_bytes() || aligned > src.len_bytes() {
+            return Err(CudaError(1));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        check(unsafe {
+            phonon_copy_mapped_to_dev(
+                dst.as_mut_ptr() as *mut c_void,
+                src.dev_ptr_at(0),
+                bytes,
                 stream.raw(),
             )
         })
@@ -4309,6 +4338,15 @@ mod cuda {
     ) -> Result<(), CudaError> {
         Err(CudaError(-1))
     }
+    pub fn copy_mapped_to_dev(
+        _dst: &mut DeviceBuf,
+        _src: &MappedPinnedBuf,
+        _bytes: usize,
+        _stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
     pub fn copy_d2h_async(
         _src: &DeviceBuf,
         _src_offset: usize,
@@ -5567,7 +5605,7 @@ pub use cuda::{
     CudaGraphExec, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes,
     alloc_pinned_mapped_cached_bytes, alloc_pinned_thp_bytes, alloc_pinned_wc_bytes,
     argmax_top5_dev, argmax_top5_row_dev, bf16_to_f32_slice_dev, copy_d2d_async, copy_d2h_async,
-    copy_h2d_async, create_event, create_stream, download_bytes, download_f32, embed_repeat_hc_dev,
+    copy_h2d_async, copy_mapped_to_dev, create_event, create_stream, download_bytes, download_f32, embed_repeat_hc_dev,
     event_query, event_record, f32_to_bf16_slice_dev, gdn_conv1d_silu_dev, gdn_conv1d_silu_ro_dev,
     gdn_conv1d_silu_row_dev, gdn_recurrence_commit_dev, gdn_recurrence_gated_norm_dev,
     gdn_recurrence_gated_norm_exact_dev, gdn_recurrence_gated_norm_row_dev,

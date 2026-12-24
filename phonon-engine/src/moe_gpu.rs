@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use phonon_kernels::{
     CudaEvent, CudaStream, DeviceBuf, MappedPinnedBuf, Nvfp4GateUpDesc, Nvfp4GroupDesc,
     Nvfp4TileWork, PinnedBuf, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes,
-    alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, create_event, create_stream,
+    alloc_pinned_wc_bytes, copy_d2h_async, copy_h2d_async, copy_mapped_to_dev, create_event, create_stream,
     event_record, moe_weighted_reduce_dev, moe_weighted_reduce_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_decode_meta_ptr,
     nvfp4_fused_gate_up_silu_quant_prefill_64x64_meta_ptr,
@@ -603,7 +603,7 @@ impl MoeWorkspace {
             scratch_gu_descs: Vec::with_capacity(64),
             scratch_tiles_gu: Vec::with_capacity(2048),
             scratch_tiles_down: Vec::with_capacity(4096),
-            split_t1_overlap: std::env::var("PHONON_SPLIT_T1").ok().as_deref() == Some("1"),
+            split_t1_overlap: std::env::var("PHONON_SPLIT_T1").ok().as_deref() != Some("0"),
             stats_enabled: std::env::var("PHONON_MOE_STATS").ok().as_deref() == Some("1"),
             stats: MoeResidencyStats::default(),
             last_stream_experts: 0,
@@ -1912,6 +1912,39 @@ impl MoeWorkspace {
         let total_pairs = t * self.top_k;
         let k16_in = self.hidden / 16;
 
+        // For decode/verify with LRU active, deduplicate active experts and launch copy_stream
+        // H2D IMMEDIATELY before building buckets/descriptors so PCIe DMA overlaps with
+        // shared_expert, moe.prep, act_quant, and ready VRAM expert GEMMs.
+        let mut lru_waited = false;
+        let fast_lru = t <= 16 && pool.lru_active();
+        if fast_lru {
+            self.decode_active_ids.clear();
+            let mut seen_mask = [0u64; 8];
+            for &eid in &routed_ids[..total_pairs] {
+                let e = eid as usize;
+                if e < 512 {
+                    let bit = 1u64 << (e & 63);
+                    if (seen_mask[e >> 6] & bit) == 0 {
+                        seen_mask[e >> 6] |= bit;
+                        self.decode_active_ids.push(e);
+                    }
+                } else if !self.decode_active_ids.contains(&e) {
+                    self.decode_active_ids.push(e);
+                }
+            }
+            pool.promote_decode_experts_into(
+                layer_idx,
+                &self.decode_active_ids,
+                &mut self.decode_transfers,
+                &mut self.decode_locs,
+            );
+            if !self.decode_transfers.is_empty() {
+                lru_waited = true;
+                pool.copy_lru_transfers_async(&self.decode_transfers, &self.copy_stream)?;
+                event_record(&self.lru_h2d_done, &self.copy_stream).map_err(map_err)?;
+            }
+        }
+
         // Fast grouping: flat linear scan for decode/verify (t <= 16), counting-sort buckets
         // indexed by expert id (ascending, same order as a sorted map) for larger chunks.
         let mut entries_flat: Vec<(u32, Vec<(usize, usize)>)> =
@@ -1959,24 +1992,10 @@ impl MoeWorkspace {
             );
         }
 
-        let mut lru_waited = false;
         let mut ready_vram_entries: Vec<(u32, *const u8, Vec<(usize, usize)>)> = Vec::new();
         let mut promoted_lru_entries: Vec<(u32, *const u8, Vec<(usize, usize)>)> = Vec::new();
         let mut stream_entries: Vec<(u32, ExpertLoc, Vec<(usize, usize)>)> = Vec::new();
-        if t <= 16 && pool.lru_active() {
-            self.decode_active_ids.clear();
-            for &(eid, _) in &entries_flat {
-                self.decode_active_ids.push(eid as usize);
-            }
-            pool.promote_decode_experts_into(
-                layer_idx,
-                &self.decode_active_ids,
-                &mut self.decode_transfers,
-                &mut self.decode_locs,
-            );
-            if !self.decode_transfers.is_empty() {
-                lru_waited = true;
-            }
+        if fast_lru {
             // Overlap ready VRAM experts with in-flight copy_stream H2D whenever >= 1 expert is transferring.
             let split_overlap =
                 !self.decode_transfers.is_empty() && (t > 1 || self.split_t1_overlap);
@@ -2280,18 +2299,11 @@ impl MoeWorkspace {
                 off_p_dn = Self::stage_pinned_offset(&mut self.pinned_meta, &mut meta_off, as_bytes_desc(&dd))?;
             }
 
-            // Single tiny H2D copy (~2-4 KB) to meta_dev BEFORE starting copy_stream DMA!
-            copy_h2d_async(
-                &mut self.meta_dev,
-                0,
-                &self.pinned_meta.as_mut_slice()[..meta_off],
-                compute_stream,
-            )
-            .map_err(map_err)?;
-            if lru_waited {
-                pool.copy_lru_transfers_async(&self.decode_transfers, &self.copy_stream)?;
-                event_record(&self.lru_h2d_done, &self.copy_stream).map_err(map_err)?;
-            }
+            // Copy tiny metadata (~2-4 KB) from mapped pinned_meta to meta_dev using a 1-block SM
+            // kernel on compute_stream so it NEVER stalls behind copy_stream on the H2D Copy Engine!
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            copy_mapped_to_dev(&mut self.meta_dev, &self.pinned_meta, meta_off, compute_stream)
+                .map_err(map_err)?;
 
             let base = self.meta_dev.as_ptr() as *const u8;
             unsafe {
@@ -2309,10 +2321,6 @@ impl MoeWorkspace {
                 )
             }
         } else {
-            if lru_waited {
-                pool.copy_lru_transfers_async(&self.decode_transfers, &self.copy_stream)?;
-                event_record(&self.lru_h2d_done, &self.copy_stream).map_err(map_err)?;
-            }
             let p_tok = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_u32(&pair_tok_idx))? as *const u32;
             let p_gs = Self::stage_mapped_meta(&mut self.pinned_meta, &mut meta_off, as_bytes_f32(&gate_in_scales))? as *const f32;
             let p_us = if !all_gate_up_same {

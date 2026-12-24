@@ -240,3 +240,22 @@ extern "C" int phonon_cuda_host_get_device_pointer(void** dev_ptr, void* host_pt
     *dev_ptr = nullptr;
     return static_cast<int>(cudaHostGetDevicePointer(dev_ptr, host_ptr, 0));
 }
+
+__global__ void copy_mapped_to_dev_kernel(
+    uint4* __restrict__ dst, const uint4* __restrict__ src, size_t n_vec16) {
+    for (size_t i = threadIdx.x; i < n_vec16; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+extern "C" int phonon_copy_mapped_to_dev(
+    void* dst_dev, const void* src_mapped_dev, size_t bytes, void* stream) {
+    if (bytes == 0) return 0;
+    if (dst_dev == nullptr || src_mapped_dev == nullptr) return 1;
+    size_t n_vec16 = (bytes + 15) >> 4;
+    copy_mapped_to_dev_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<uint4*>(dst_dev),
+        static_cast<const uint4*>(src_mapped_dev),
+        n_vec16);
+    return static_cast<int>(cudaGetLastError());
+}
