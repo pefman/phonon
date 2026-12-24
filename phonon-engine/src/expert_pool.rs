@@ -262,6 +262,7 @@ pub struct ExpertPool {
     ram_slab_dev_ptrs: Vec<usize>,
     force_dev_moe: bool,
     tiered_nosync_enabled: bool,
+    all_gate_up_same_in_scale: bool,
     stats: PoolStats,
     warnings: Vec<String>,
 }
@@ -322,6 +323,7 @@ impl ExpertPool {
             ram_slab_dev_ptrs: Vec::new(),
             force_dev_moe: std::env::var("PHONON_DEV_MOE_FORCE").as_deref() == Ok("1"),
             tiered_nosync_enabled: std::env::var("PHONON_TIERED_NOSYNC").ok().as_deref() != Some("0"),
+            all_gate_up_same_in_scale: false,
             stats: PoolStats {
                 n_ssd,
                 ..Default::default()
@@ -839,11 +841,12 @@ impl ExpertPool {
                 }
             }
         }
-        let (expert_ptrs_dev, vram_ptrs_dev, expert_meta_dev, hit_counts_dev) = if all_ram_mapped {
+        let (expert_ptrs_dev, vram_ptrs_dev, expert_meta_dev, hit_counts_dev, all_gate_up_same_in_scale) = if all_ram_mapped {
             let total = plan.num_layers * plan.experts_per_layer;
             let mut ptrs_u64 = vec![0u64; total];
             let mut vram_ptrs_u64 = vec![0u64; total];
             let mut metas = vec![Nvfp4ExpertMeta::default(); total];
+            let mut all_gu_same = true;
             for l in 0..plan.num_layers {
                 for e in 0..plan.experts_per_layer {
                     let idx = l * plan.experts_per_layer + e;
@@ -867,6 +870,9 @@ impl ExpertPool {
                             down_in_scale: erec.down.input_scale,
                             down_alpha: erec.down.input_scale * erec.down.scale2,
                         };
+                        if erec.gate.input_scale != erec.up.input_scale {
+                            all_gu_same = false;
+                        }
                     }
                 }
             }
@@ -891,12 +897,12 @@ impl ExpertPool {
                 None
             };
             if p_buf.is_some() && m_buf.is_some() {
-                (p_buf, v_buf, m_buf, h_buf)
+                (p_buf, v_buf, m_buf, h_buf, all_gu_same)
             } else {
-                (None, None, None, None)
+                (None, None, None, None, false)
             }
         } else {
-            (None, None, None, None)
+            (None, None, None, None, false)
         };
 
         Ok(Self {
@@ -930,6 +936,7 @@ impl ExpertPool {
             ram_slab_dev_ptrs,
             force_dev_moe: std::env::var("PHONON_DEV_MOE_FORCE").as_deref() == Ok("1"),
             tiered_nosync_enabled: std::env::var("PHONON_TIERED_NOSYNC").ok().as_deref() != Some("0"),
+            all_gate_up_same_in_scale,
             stats,
             warnings,
         })
@@ -996,6 +1003,11 @@ impl ExpertPool {
             && self.vram_ptrs_dev.is_some()
             && self.expert_meta_dev.is_some()
             && !self.can_device_plan()
+    }
+
+    #[inline]
+    pub fn all_gate_up_same_in_scale(&self) -> bool {
+        self.all_gate_up_same_in_scale
     }
 
     pub fn tiered_plan_tables(&self) -> Option<(&DeviceBuf, &DeviceBuf)> {

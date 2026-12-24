@@ -1650,6 +1650,36 @@ mod cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_quant_grouped_act_single_indirect_dev(
+        x_tok: &DeviceBuf,
+        pair_tok_idx: &DeviceBuf,
+        pair_gate_in_scale: &DeviceBuf,
+        num_pairs_dev: &DeviceBuf,
+        gate_codes: &mut DeviceBuf,
+        gate_scales: &mut DeviceBuf,
+        max_pairs: usize,
+        k16: usize,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        check(unsafe {
+            phonon_nvfp4_quant_grouped_act_pair_indirect_dev(
+                x_tok.as_ptr() as *const f32,
+                pair_tok_idx.as_ptr() as *const u32,
+                pair_gate_in_scale.as_ptr() as *const f32,
+                pair_gate_in_scale.as_ptr() as *const f32,
+                num_pairs_dev.as_ptr() as *const u32,
+                gate_codes.as_mut_ptr() as *mut u8,
+                gate_scales.as_mut_ptr() as *mut u8,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                max_pairs as i32,
+                k16 as i32,
+                stream.raw,
+            )
+        })
+    }
+
     pub fn nvfp4_quant_grouped_act_pair_indirect_dev(
         x_tok: &DeviceBuf,
         pair_tok_idx: &DeviceBuf,
@@ -5762,6 +5792,21 @@ mod cuda {
         Err(CudaError(-1))
     }
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_quant_grouped_act_single_indirect_dev(
+        _x_tok: &DeviceBuf,
+        _pair_tok_idx: &DeviceBuf,
+        _pair_gate_in_scale: &DeviceBuf,
+        _num_pairs_dev: &DeviceBuf,
+        _gate_codes: &mut DeviceBuf,
+        _gate_scales: &mut DeviceBuf,
+        _max_pairs: usize,
+        _k16: usize,
+        _stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        Err(CudaError(-1))
+    }
+
     pub fn nvfp4_quant_grouped_act_pair_indirect_dev(
         _x_tok: &DeviceBuf,
         _pair_tok_idx: &DeviceBuf,
@@ -5945,7 +5990,7 @@ pub use cuda::{
     nvfp4_grouped_gemm_decode_direct_meta_ptr, nvfp4_grouped_gemm_dev, nvfp4_grouped_gemm_meta_ptr,
     nvfp4_grouped_gemm_prefill_128x64_meta_ptr, nvfp4_grouped_gemm_prefill_bm32_meta_ptr,
     nvfp4_mma_tile_test_host, nvfp4_quant_grouped_act_dev, nvfp4_quant_grouped_act_meta_ptr,
-    nvfp4_quant_grouped_act_pair_indirect_dev, nvfp4_silu_mul_quant_dev,
+    nvfp4_quant_grouped_act_pair_indirect_dev, nvfp4_quant_grouped_act_single_indirect_dev, nvfp4_silu_mul_quant_dev,
     nvfp4_silu_mul_quant_range_dev, nvfp4_silu_mul_quant_range_meta_ptr, pinned_host_device_ptr,
     ple_dilated_conv_dev, ple_dilated_conv_row_dev, ple_dilated_conv_step_dev, ple_gate_dev,
     qsa_gqa_dev, qsa_gqa_pos_dev, qsa_gqa_row_dev, qsa_gqa_sparse_prefill_dev,

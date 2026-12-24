@@ -3836,7 +3836,11 @@ impl Engine {
         // 121 tiny per-layer graphs per T cost VRAM (evicting resident experts) and capture/launch
         // overhead, regressing DFlash verify vs direct PDL launches. Keep T=1 graphs and all-VRAM
         // full_decode_graphs enabled.
-        let graph_t4 = false;
+        let graph_t4 = t == 4
+            && !hooks.is_enabled()
+            && chain.cuda_graphs_enabled
+            && pool.can_tiered_device_plan()
+            && std::env::var("PHONON_GRAPH_T4").ok().as_deref() != Some("0");
         let use_graphs = graph_t1 || graph_t4;
         if graph_t1 {
             if slot.decode_gdn_pre_router.len() < num_layers {
@@ -4470,7 +4474,7 @@ impl Engine {
                             &chain.stream,
                         )?;
                     }
-                    moe_ws.launch_tiered_hit_moe_dev(&chain.block_in_dev, t, &chain.stream)?;
+                    moe_ws.launch_tiered_hit_moe_dev(&chain.block_in_dev, pool.all_gate_up_same_in_scale(), t, &chain.stream)?;
                 } else {
                     phonon_kernels::router_topk_softmax_mapped_dev(
                         &chain.router_logits_dev,

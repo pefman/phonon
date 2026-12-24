@@ -2015,6 +2015,7 @@ impl MoeWorkspace {
     pub fn launch_tiered_hit_moe_dev(
         &mut self,
         mlp_in_dev: &DeviceBuf,
+        all_gate_up_same: bool,
         t: usize,
         compute_stream: &CudaStream,
     ) -> EngineResult<()> {
@@ -2024,27 +2025,47 @@ impl MoeWorkspace {
         let out_cols_in = k16_in.div_ceil(4) * 4;
         let out_cols_mid = k16_mid.div_ceil(4) * 4;
 
-        phonon_kernels::nvfp4_quant_grouped_act_pair_indirect_dev(
-            mlp_in_dev,
-            &self.pair_tok_idx_dev,
-            &self.pair_gate_scale_dev,
-            &self.pair_up_scale_dev,
-            &self.plan_num_pairs_dev,
-            &mut self.act_gate_codes_dev,
-            &mut self.act_gate_scales_dev,
-            &mut self.act_up_codes_dev,
-            &mut self.act_up_scales_dev,
-            max_pairs,
-            k16_in,
-            compute_stream,
-        )
-        .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+        if all_gate_up_same {
+            phonon_kernels::nvfp4_quant_grouped_act_single_indirect_dev(
+                mlp_in_dev,
+                &self.pair_tok_idx_dev,
+                &self.pair_gate_scale_dev,
+                &self.plan_num_pairs_dev,
+                &mut self.act_gate_codes_dev,
+                &mut self.act_gate_scales_dev,
+                max_pairs,
+                k16_in,
+                compute_stream,
+            )
+            .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+        } else {
+            phonon_kernels::nvfp4_quant_grouped_act_pair_indirect_dev(
+                mlp_in_dev,
+                &self.pair_tok_idx_dev,
+                &self.pair_gate_scale_dev,
+                &self.pair_up_scale_dev,
+                &self.plan_num_pairs_dev,
+                &mut self.act_gate_codes_dev,
+                &mut self.act_gate_scales_dev,
+                &mut self.act_up_codes_dev,
+                &mut self.act_up_scales_dev,
+                max_pairs,
+                k16_in,
+                compute_stream,
+            )
+            .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+        }
 
+        let (up_c, up_s) = if all_gate_up_same {
+            (&self.act_gate_codes_dev, &self.act_gate_scales_dev)
+        } else {
+            (&self.act_up_codes_dev, &self.act_up_scales_dev)
+        };
         phonon_kernels::nvfp4_fused_gate_up_silu_quant_decode_indirect_dev(
             &self.act_gate_codes_dev,
             &self.act_gate_scales_dev,
-            &self.act_up_codes_dev,
-            &self.act_up_scales_dev,
+            up_c,
+            up_s,
             &self.plan_gate_up_descs_dev,
             &self.plan_num_groups_dev,
             &self.pair_down_scale_dev,
@@ -2214,27 +2235,48 @@ impl MoeWorkspace {
         let out_cols_in = k16_in.div_ceil(4) * 4;
         let out_cols_mid = k16_mid.div_ceil(4) * 4;
 
-        phonon_kernels::nvfp4_quant_grouped_act_pair_indirect_dev(
-            mlp_in_dev,
-            &self.pair_tok_idx_dev,
-            &self.pair_gate_scale_dev,
-            &self.pair_up_scale_dev,
-            &self.plan_num_pairs_dev,
-            &mut self.act_gate_codes_dev,
-            &mut self.act_gate_scales_dev,
-            &mut self.act_up_codes_dev,
-            &mut self.act_up_scales_dev,
-            max_miss_pairs,
-            k16_in,
-            compute_stream,
-        )
-        .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+        let all_gate_up_same = pool.all_gate_up_same_in_scale();
+        if all_gate_up_same {
+            phonon_kernels::nvfp4_quant_grouped_act_single_indirect_dev(
+                mlp_in_dev,
+                &self.pair_tok_idx_dev,
+                &self.pair_gate_scale_dev,
+                &self.plan_num_pairs_dev,
+                &mut self.act_gate_codes_dev,
+                &mut self.act_gate_scales_dev,
+                max_miss_pairs,
+                k16_in,
+                compute_stream,
+            )
+            .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+        } else {
+            phonon_kernels::nvfp4_quant_grouped_act_pair_indirect_dev(
+                mlp_in_dev,
+                &self.pair_tok_idx_dev,
+                &self.pair_gate_scale_dev,
+                &self.pair_up_scale_dev,
+                &self.plan_num_pairs_dev,
+                &mut self.act_gate_codes_dev,
+                &mut self.act_gate_scales_dev,
+                &mut self.act_up_codes_dev,
+                &mut self.act_up_scales_dev,
+                max_miss_pairs,
+                k16_in,
+                compute_stream,
+            )
+            .map_err(|e| EngineError::Invalid(format!("CUDA error: {e}")))?;
+        }
 
+        let (up_c, up_s) = if all_gate_up_same {
+            (&self.act_gate_codes_dev, &self.act_gate_scales_dev)
+        } else {
+            (&self.act_up_codes_dev, &self.act_up_scales_dev)
+        };
         phonon_kernels::nvfp4_fused_gate_up_silu_quant_decode_indirect_dev(
             &self.act_gate_codes_dev,
             &self.act_gate_scales_dev,
-            &self.act_up_codes_dev,
-            &self.act_up_scales_dev,
+            up_c,
+            up_s,
             &self.plan_gate_up_descs_dev,
             &self.plan_num_groups_dev,
             &self.pair_down_scale_dev,

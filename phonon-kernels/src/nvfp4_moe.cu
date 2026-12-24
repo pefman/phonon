@@ -2201,7 +2201,8 @@ __global__ void nvfp4_quant_grouped_act_pair_indirect_kernel(
             | (static_cast<uint32_t>(gp[6]) << 16) | (static_cast<uint32_t>(gp[7]) << 24);
     *reinterpret_cast<uint2*>(gate_codes + dst_off * 8) = gout8;
 
-    // Up quantization (fast-path reuse when input scales match)
+    // Up quantization (skip redundant write when caller aliases up_codes == gate_codes)
+    if (up_codes != nullptr && up_codes != gate_codes) {
     const float u_in_scale = pair_up_in_scale[pair];
     if (u_in_scale == g_in_scale) {
         up_scales[dst_off] = gs_byte;
@@ -2228,6 +2229,8 @@ __global__ void nvfp4_quant_grouped_act_pair_indirect_kernel(
                 | (static_cast<uint32_t>(up[6]) << 16) | (static_cast<uint32_t>(up[7]) << 24);
         *reinterpret_cast<uint2*>(up_codes + dst_off * 8) = uout8;
     }
+    }
+    pdl_trigger();
 }
 
 __global__ void __launch_bounds__(128) nvfp4_fused_gate_up_silu_quant_decode_indirect_kernel(
@@ -2516,6 +2519,7 @@ __global__ void moe_weighted_reduce_indirect_kernel(
     int top_k,
     int hidden
 ) {
+    pdl_wait();
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if ((hidden & 3) == 0) {
         const int h4 = hidden >> 2;
@@ -2619,7 +2623,9 @@ extern "C" int phonon_nvfp4_quant_grouped_act_pair_indirect_dev(
     const int threads = 256;
     const int blocks = (max_pairs * k16 + threads - 1) / threads;
     cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
-    nvfp4_quant_grouped_act_pair_indirect_kernel<<<blocks, threads, 0, stream>>>(
+    launch_pdl(
+        nvfp4_quant_grouped_act_pair_indirect_kernel,
+        dim3(blocks), dim3(threads), 0, stream,
         x_tok, pair_tok_idx, pair_gate_in_scale, pair_up_in_scale, num_pairs_dev,
         gate_codes, gate_scales, up_codes, up_scales, k16
     );
@@ -2731,69 +2737,92 @@ __global__ void moe_plan_tiered_hits_kernel(
     int top_k,
     int num_experts
 ) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-
+    const int lane = threadIdx.x;
     const int total_pairs = num_tokens * top_k;
-    int group_eid[64];
-    int group_count[64];
-    int pair_group[64];
-    int pair_pos_in_group[64];
-    uint32_t miss_eids[64];
-    int n_groups = 0;
-    int n_misses = 0;
 
-    for (int p = 0; p < total_pairs; ++p) {
+    __shared__ uint32_t s_rids[64];
+    __shared__ uint64_t s_ptrs[64];
+    __shared__ int s_group_eid[64];
+    __shared__ int s_group_count[64];
+    __shared__ int s_group_off[64];
+    __shared__ int s_pair_group[64];
+    __shared__ int s_pair_pos[64];
+    __shared__ int s_n_groups;
+    __shared__ int s_n_pairs;
+
+    // Coalesced load of routed_ids + vram_ptrs AND coalesced PCIe write of status_mapped->routed_ids
+    for (int p = lane; p < total_pairs; p += 32) {
         const uint32_t eid = routed_ids[p];
+        s_rids[p] = eid;
+        s_ptrs[p] = (eid < static_cast<uint32_t>(num_experts)) ? vram_ptrs[eid] : 0ull;
         status_mapped->routed_ids[p] = eid;
-        const uint64_t base_u64 = (eid < static_cast<uint32_t>(num_experts)) ? vram_ptrs[eid] : 0ull;
-        if (base_u64 == 0ull) {
-            pair_group[p] = -1;
-            tok_pair_slots[p] = 0xFFFFFFFFu;
-            bool seen = false;
-            for (int m = 0; m < n_misses; ++m) {
-                if (miss_eids[m] == eid) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen && n_misses < 64) {
-                miss_eids[n_misses] = eid;
-                status_mapped->miss_eids[n_misses] = eid;
-                ++n_misses;
-            }
-            continue;
-        }
-        int g = -1;
-        for (int i = 0; i < n_groups; ++i) {
-            if (group_eid[i] == static_cast<int>(eid)) {
-                g = i;
-                break;
-            }
-        }
-        if (g < 0) {
-            g = n_groups++;
-            group_eid[g] = static_cast<int>(eid);
-            group_count[g] = 0;
-        }
-        pair_group[p] = g;
-        pair_pos_in_group[p] = group_count[g]++;
     }
+    __syncwarp();
 
-    int group_off[64];
-    int cur = 0;
-    for (int g = 0; g < n_groups; ++g) {
-        group_off[g] = cur;
-        const int eid = group_eid[g];
+    if (lane == 0) {
+        uint32_t miss_eids[64];
+        int n_groups = 0;
+        int n_misses = 0;
+        for (int p = 0; p < total_pairs; ++p) {
+            const uint32_t eid = s_rids[p];
+            if (s_ptrs[p] == 0ull) {
+                s_pair_group[p] = -1;
+                bool seen = false;
+                for (int m = 0; m < n_misses; ++m) {
+                    if (miss_eids[m] == eid) { seen = true; break; }
+                }
+                if (!seen && n_misses < 64) miss_eids[n_misses++] = eid;
+                continue;
+            }
+            int g = -1;
+            for (int i = 0; i < n_groups; ++i) {
+                if (s_group_eid[i] == static_cast<int>(eid)) { g = i; break; }
+            }
+            if (g < 0) {
+                g = n_groups++;
+                s_group_eid[g] = static_cast<int>(eid);
+                s_group_count[g] = 0;
+            }
+            s_pair_group[p] = g;
+            s_pair_pos[p] = s_group_count[g]++;
+        }
+        int cur = 0;
+        for (int g = 0; g < n_groups; ++g) {
+            s_group_off[g] = cur;
+            cur += s_group_count[g];
+        }
+        s_n_groups = n_groups;
+        s_n_pairs = cur;
+        *num_groups_out = static_cast<uint32_t>(n_groups);
+        *num_pairs_out  = static_cast<uint32_t>(cur);
+
+        // Signal host ASAP (before parallel descriptor writes complete; host only reads status_mapped!)
+        status_mapped->num_misses = static_cast<uint32_t>(n_misses);
+        status_mapped->num_hit_pairs = static_cast<uint32_t>(cur);
+        status_mapped->num_pairs = static_cast<uint32_t>(total_pairs);
+        const uint32_t next_seq = (*seq_dev) + 1u;
+        *seq_dev = next_seq;
+        __threadfence_system();
+        *reinterpret_cast<volatile uint32_t*>(&status_mapped->seq) = next_seq;
+    }
+    __syncwarp();
+
+    // Warp-parallel descriptor construction in VRAM
+    const int n_groups = s_n_groups;
+    for (int g = lane; g < n_groups; g += 32) {
+        const int eid = s_group_eid[g];
         const uint8_t* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(vram_ptrs[eid]));
         const Nvfp4ExpertMeta m = expert_meta[eid];
+        const uint32_t x_off = static_cast<uint32_t>(s_group_off[g]);
+        const uint32_t m_e   = static_cast<uint32_t>(s_group_count[g]);
 
         Nvfp4GateUpDesc gd;
         gd.gate_codes  = base + offs.gate_codes_off;
         gd.gate_scales = base + offs.gate_scales_off;
         gd.up_codes    = base + offs.up_codes_off;
         gd.up_scales   = base + offs.up_scales_off;
-        gd.x_offset    = static_cast<uint32_t>(cur);
-        gd.m_e         = static_cast<uint32_t>(group_count[g]);
+        gd.x_offset    = x_off;
+        gd.m_e         = m_e;
         gd.alpha_gate  = m.gate_alpha;
         gd.alpha_up    = m.up_alpha;
         gate_up_descs[g] = gd;
@@ -2801,39 +2830,29 @@ __global__ void moe_plan_tiered_hits_kernel(
         Nvfp4GroupDesc dd;
         dd.w_codes  = base + offs.down_codes_off;
         dd.w_scales = base + offs.down_scales_off;
-        dd.x_offset = static_cast<uint32_t>(cur);
-        dd.m_e      = static_cast<uint32_t>(group_count[g]);
+        dd.x_offset = x_off;
+        dd.m_e      = m_e;
         dd.alpha    = m.down_alpha;
         dd._pad     = 0;
         down_descs[g] = dd;
-
-        cur += group_count[g];
     }
 
-    for (int p = 0; p < total_pairs; ++p) {
-        const int g = pair_group[p];
-        if (g < 0) continue;
-        const int dst = group_off[g] + pair_pos_in_group[p];
-        const int tok = p / top_k;
-        const int eid = group_eid[g];
-        const Nvfp4ExpertMeta m = expert_meta[eid];
-        pair_tok_idx[dst] = static_cast<uint32_t>(tok);
-        pair_gate_in_scale[dst] = m.gate_in_scale;
-        pair_up_in_scale[dst]   = m.up_in_scale;
-        pair_down_in_scale[dst] = m.down_in_scale;
-        tok_pair_slots[p] = static_cast<uint32_t>(dst);
+    for (int p = lane; p < total_pairs; p += 32) {
+        const int g = s_pair_group[p];
+        if (g < 0) {
+            tok_pair_slots[p] = 0xFFFFFFFFu;
+        } else {
+            const int dst = s_group_off[g] + s_pair_pos[p];
+            const int tok = p / top_k;
+            const int eid = s_group_eid[g];
+            const Nvfp4ExpertMeta m = expert_meta[eid];
+            pair_tok_idx[dst] = static_cast<uint32_t>(tok);
+            pair_gate_in_scale[dst] = m.gate_in_scale;
+            pair_up_in_scale[dst]   = m.up_in_scale;
+            pair_down_in_scale[dst] = m.down_in_scale;
+            tok_pair_slots[p] = static_cast<uint32_t>(dst);
+        }
     }
-
-    *num_groups_out = static_cast<uint32_t>(n_groups);
-    *num_pairs_out  = static_cast<uint32_t>(cur);
-
-    status_mapped->num_misses = static_cast<uint32_t>(n_misses);
-    status_mapped->num_hit_pairs = static_cast<uint32_t>(cur);
-    status_mapped->num_pairs = static_cast<uint32_t>(total_pairs);
-    const uint32_t next_seq = (*seq_dev) + 1u;
-    *seq_dev = next_seq;
-    __threadfence_system();
-    *reinterpret_cast<volatile uint32_t*>(&status_mapped->seq) = next_seq;
 }
 
 __global__ void moe_plan_tiered_misses_kernel(
@@ -3085,7 +3104,9 @@ extern "C" int phonon_moe_weighted_reduce_indirect_dev(
     const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
     cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
-    moe_weighted_reduce_indirect_kernel<<<blocks, threads, 0, stream>>>(
+    launch_pdl(
+        moe_weighted_reduce_indirect_kernel,
+        dim3(blocks), dim3(threads), 0, stream,
         down_out, tok_pair_slots, tok_weights, cpu_y_miss, mlp_out, num_tokens, top_k, hidden
     );
     return static_cast<int>(cudaGetLastError());
