@@ -1066,6 +1066,10 @@ impl Engine {
         engine
             .prefix_cache
             .configure_budgets(engine.tier_plan.vram_reserve_bytes);
+        if engine.prefix_cache_mode.is_enabled() && engine.chain_ws.is_some() {
+            let rec_bytes = engine.prefix_state_bytes();
+            engine.prefix_cache.prewarm_recurrent(rec_bytes);
+        }
         Ok(engine)
     }
 
@@ -1212,10 +1216,35 @@ impl Engine {
             .collect()
     }
 
+    /// Capture every deferred KV edge from slot 0's live KV cache (no-op when none pending).
+    fn prefix_flush_kv(&mut self) -> EngineResult<()> {
+        if !self.prefix_cache.has_pending_kv() {
+            return Ok(());
+        }
+        let Some(chain) = self.chain_ws.as_ref() else {
+            return Ok(());
+        };
+        let stream = &chain.stream;
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let specs = self.prefix_kv_specs();
+        let kv_caches = &self.slots[0].kv_caches_gpu;
+        self.prefix_cache.flush_pending_kv(
+            &specs,
+            self.prefill_chunk,
+            Some(stream),
+            |start, end, dst| {
+                capture_kv_slice_async(kv_caches, start, end, dst, stream)?;
+                phonon_kernels::stream_sync(stream).map_err(map_err)
+            },
+        )
+    }
+
     /// Reset slot 0 for a new prompt and restore the deepest cached snapshot whose boundary
     /// lies within the matched radix prefix (and strictly before the prompt end). Returns the
     /// number of prompt tokens that no longer need prefill.
     fn prefix_begin(&mut self, prompt: &[u32], usable: bool) -> EngineResult<usize> {
+        // Materialize deferred KV edges while slot 0 still holds the previous request's KV.
+        self.prefix_flush_kv()?;
         let prev_slot0 = std::mem::take(&mut self.prefix_cache.slot0_tokens);
         self.reset_state_keep_prefix();
         let mut start = 0usize;
@@ -1351,7 +1380,7 @@ impl Engine {
             return Ok(());
         }
         let bytes = self.prefix_state_bytes();
-        let mut rec_buf = match self.prefix_cache.alloc_cache_buf(bytes) {
+        let mut rec_buf = match self.prefix_cache.alloc_recurrent_buf(bytes) {
             Some(b) => b,
             None => match self.prefix_cache.alloc_recurrent_pinned(bytes) {
                 Some(pb) => CacheBuf::Pinned(pb),
@@ -1479,6 +1508,7 @@ impl Engine {
             let (out, _) = self
                 .prefill_chunks_chained(&chunks, start, usable, false, &mut hooks, false, false)?
                 .expect("uncancellable prefill");
+            self.prefix_flush_kv()?;
             return match out {
                 ForwardOut::Logits(l) => Ok(l),
                 _ => unreachable!(),
@@ -5325,6 +5355,13 @@ impl Engine {
                 self.prefix_cache.active_tokens = toks;
                 self.prefix_snapshot(pos)?;
             }
+        }
+        // Deferred KV capture and recurrent-buffer replenishment run after the response,
+        // off the TTFT critical path.
+        self.prefix_flush_kv()?;
+        if self.prefix_cache_mode.is_enabled() {
+            let rec_bytes = self.prefix_state_bytes();
+            self.prefix_cache.replenish_recurrent(rec_bytes);
         }
         Ok(g)
     }

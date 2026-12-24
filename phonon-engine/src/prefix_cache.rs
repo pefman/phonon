@@ -22,7 +22,8 @@ const VRAM_WORKSPACE_HEADROOM: usize = 512 * MIB;
 const MIN_HOST_RAM_BUDGET: usize = 512 * MIB;
 const MAX_HOST_RAM_BUDGET: usize = 4 * GIB;
 const FALLBACK_HOST_RAM_BUDGET: usize = 2 * GIB;
-const MAX_FREE_REC_BUFS: usize = 2;
+const MAX_FREE_REC_BUFS: usize = 3;
+const MAX_FREE_KV_BUFS: usize = 8;
 
 pub type NodeId = usize;
 const ROOT: NodeId = 0;
@@ -588,6 +589,11 @@ pub struct RadixPrefixCache {
     vram_budget_bytes: usize,
     max_snaps_override: Option<usize>,
     evictions: usize,
+    /// Nodes whose KV edge slice has not been captured yet (capture is deferred until
+    /// after the response, or before the slot's KV is overwritten / the edge is split).
+    pending_kv: Vec<NodeId>,
+    /// KV slice buffers released by eviction, kept for reuse (bounded).
+    free_kv_pinned: Vec<PinnedBuf>,
     /// Exact token prefix currently resident in slot 0's VRAM KV cache.
     pub slot0_tokens: Vec<u32>,
     /// Token sequence for the active request being prefilled/decoded.
@@ -617,6 +623,8 @@ impl RadixPrefixCache {
             vram_budget_bytes,
             max_snaps_override,
             evictions: 0,
+            pending_kv: Vec::new(),
+            free_kv_pinned: Vec::new(),
             slot0_tokens: Vec::new(),
             active_tokens: Vec::new(),
         }
@@ -681,6 +689,7 @@ impl RadixPrefixCache {
             root.children.clear();
         }
         self.free_ids.clear();
+        self.pending_kv.clear();
         self.ram_bytes = 0;
         self.vram_bytes = 0;
         self.slot0_tokens.clear();
@@ -689,6 +698,7 @@ impl RadixPrefixCache {
 
     pub fn clear_free_pool(&mut self) {
         self.free_rec_pinned.clear();
+        self.free_kv_pinned.clear();
     }
 
     /// Allocate a pinned host buffer for recurrent state (reusing from free list if available).
@@ -706,6 +716,60 @@ impl RadixPrefixCache {
         if self.free_rec_pinned.len() < MAX_FREE_REC_BUFS {
             self.free_rec_pinned.push(buf);
         }
+    }
+
+    /// Allocate a recurrent-checkpoint buffer: a recycled pinned buffer first (cudaMallocHost
+    /// of a fresh ~63 MiB buffer costs ~11 ms), then spare VRAM, then a fresh pinned buffer.
+    pub fn alloc_recurrent_buf(&mut self, bytes: usize) -> Option<CacheBuf> {
+        if let Some(b) = self.free_rec_pinned.pop()
+            && b.len_bytes() >= bytes
+        {
+            return Some(CacheBuf::Pinned(b));
+        }
+        self.alloc_cache_buf(bytes)
+    }
+
+    /// Pre-allocate recurrent checkpoint buffers at load time so the first request's
+    /// prompt-end snapshot does not pay cudaMallocHost on the critical path.
+    pub fn prewarm_recurrent(&mut self, bytes: usize) {
+        while self.free_rec_pinned.len() < MAX_FREE_REC_BUFS {
+            match phonon_kernels::alloc_pinned_bytes(bytes) {
+                Ok(b) => self.free_rec_pinned.push(b),
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Refill the recurrent-buffer free list (call off the TTFT path, e.g. after a response).
+    pub fn replenish_recurrent(&mut self, bytes: usize) {
+        self.prewarm_recurrent(bytes);
+    }
+
+    pub fn free_recurrent_len(&self) -> usize {
+        self.free_rec_pinned.len()
+    }
+
+    pub fn has_pending_kv(&self) -> bool {
+        !self.pending_kv.is_empty()
+    }
+
+    fn alloc_kv_buf(&mut self, bytes: usize) -> Option<CacheBuf> {
+        if bytes > 0
+            && self.vram_bytes.saturating_add(bytes) <= self.vram_budget_bytes
+            && let Ok(dev) = phonon_kernels::alloc_bytes(bytes)
+        {
+            return Some(CacheBuf::Vram(dev));
+        }
+        if let Some(i) = self
+            .free_kv_pinned
+            .iter()
+            .position(|b| b.len_bytes() >= bytes && b.len_bytes() <= bytes.saturating_mul(2))
+        {
+            return Some(CacheBuf::Pinned(self.free_kv_pinned.swap_remove(i)));
+        }
+        phonon_kernels::alloc_pinned_bytes(bytes)
+            .ok()
+            .map(CacheBuf::Pinned)
     }
 
     /// Allocate a `CacheBuf` preferring VRAM if spare VRAM budget allows, else pinned RAM.
@@ -753,6 +817,11 @@ impl RadixPrefixCache {
     fn account_remove_node(&mut self, node: RadixNode) {
         if let Some(kv) = node.kv {
             self.account_sub_buf(&kv.buf);
+            if let CacheBuf::Pinned(pb) = kv.buf
+                && self.free_kv_pinned.len() < MAX_FREE_KV_BUFS
+            {
+                self.free_kv_pinned.push(pb);
+            }
         }
         if let Some(rec) = node.recurrent {
             self.account_sub_buf(&rec.buf);
@@ -760,6 +829,74 @@ impl RadixPrefixCache {
                 self.recycle_recurrent_pinned(pb);
             }
         }
+    }
+
+    /// Capture the KV edge of one node with deferred capture from the slot's live KV cache.
+    fn capture_node_kv<F>(
+        &mut self,
+        id: NodeId,
+        specs: &[KvLayerSpec],
+        stream: Option<&CudaStream>,
+        capture_kv: &mut F,
+    ) -> EngineResult<()>
+    where
+        F: FnMut(usize, usize, &mut CacheBuf) -> EngineResult<()>,
+    {
+        self.pending_kv.retain(|&p| p != id);
+        let Some(node) = self.nodes.get(id).and_then(|n| n.as_ref()) else {
+            return Ok(());
+        };
+        if node.kv.is_some() {
+            return Ok(());
+        }
+        let end = node.boundary;
+        let start = node
+            .parent
+            .and_then(|pid| self.nodes[pid].as_ref())
+            .map_or(0, |p| p.boundary);
+        let bytes = kv_slice_total_bytes(specs, start, end);
+        if bytes == 0 {
+            return Ok(());
+        }
+        let Some(mut buf) = self.alloc_kv_buf(bytes) else {
+            return Ok(());
+        };
+        capture_kv(start, end, &mut buf)?;
+        let _ = stream;
+        self.account_add_buf(&buf);
+        if let Some(n) = self.nodes[id].as_mut() {
+            n.kv = Some(KvSlice { start, end, buf });
+        }
+        Ok(())
+    }
+
+    /// Materialize every deferred KV edge from the slot's live KV cache. The caller must
+    /// guarantee the slot still holds the KV of each pending node's token path (true until
+    /// the next request starts on slot 0).
+    pub fn flush_pending_kv<F>(
+        &mut self,
+        specs: &[KvLayerSpec],
+        chunk: usize,
+        stream: Option<&CudaStream>,
+        mut capture_kv: F,
+    ) -> EngineResult<()>
+    where
+        F: FnMut(usize, usize, &mut CacheBuf) -> EngineResult<()>,
+    {
+        let pending = std::mem::take(&mut self.pending_kv);
+        let last = pending.last().copied();
+        for id in pending {
+            self.capture_node_kv(id, specs, stream, &mut capture_kv)?;
+        }
+        if let Some(tid) = last
+            && self.nodes.get(tid).and_then(|n| n.as_ref()).is_some()
+        {
+            let protected = self.path_to(tid);
+            self.evict_to_budget(&protected, chunk);
+        } else {
+            self.evict_to_budget(&[], chunk);
+        }
+        Ok(())
     }
 
     /// Find the deepest restorable node whose token sequence is a strict prefix of `prompt`.
@@ -930,6 +1067,9 @@ impl RadixPrefixCache {
             }
             // Diverged mid-edge (or `boundary` falls strictly inside `cid`'s edge): split `cid` at `pos + lcp`.
             let split_boundary = pos + lcp;
+            if self.pending_kv.contains(&cid) {
+                self.capture_node_kv(cid, specs, stream, &mut capture_kv)?;
+            }
             let (left_kv, right_kv) = {
                 let child = self.nodes[cid].as_ref().unwrap();
                 match child.kv.as_ref() {
@@ -999,41 +1139,24 @@ impl RadixPrefixCache {
             cur
         } else {
             // Create new leaf covering `[pos .. boundary]`.
-            let kv_bytes = kv_slice_total_bytes(specs, pos, boundary);
-            let kv_opt = if kv_bytes > 0 {
-                match self.alloc_cache_buf(kv_bytes) {
-                    Some(mut kv_buf) => {
-                        capture_kv(pos, boundary, &mut kv_buf)?;
-                        self.account_add_buf(&kv_buf);
-                        Some(KvSlice {
-                            start: pos,
-                            end: boundary,
-                            buf: kv_buf,
-                        })
-                    }
-                    None => {
-                        // OOM allocating KV slice: skip inserting this snapshot cleanly.
-                        if let CacheBuf::Pinned(pb) = rec.buf {
-                            self.recycle_recurrent_pinned(pb);
-                        }
-                        return Ok(());
-                    }
-                }
-            } else {
-                None
-            };
+            // KV edge capture is deferred (see `flush_pending_kv`): the slot keeps this KV
+            // resident until the next request, so the copy can run after the response.
+            let _ = (&specs, &capture_kv);
             self.account_add_buf(&rec.buf);
             let leaf = RadixNode {
                 parent: Some(cur),
                 children: Vec::new(),
                 edge_tokens: target[pos..boundary].to_vec(),
                 boundary,
-                kv: kv_opt,
+                kv: None,
                 recurrent: Some(rec),
                 last_used: 0,
             };
             let leaf_id = self.alloc_node_id(leaf);
             self.nodes[cur].as_mut().unwrap().children.push(leaf_id);
+            if boundary > pos && kv_slice_total_bytes(specs, pos, boundary) > 0 {
+                self.pending_kv.push(leaf_id);
+            }
             leaf_id
         };
 
@@ -1126,6 +1249,7 @@ impl RadixPrefixCache {
             };
             let parent_id = node.parent.unwrap_or(ROOT);
             self.account_remove_node(node);
+            self.pending_kv.retain(|&p| p != id);
             self.free_ids.push(id);
 
             let prune_parent = if let Some(parent) = self.nodes[parent_id].as_mut() {
@@ -1218,6 +1342,9 @@ mod tests {
                 |_, _, _| Ok(()),
             )
             .unwrap();
+        cache
+            .flush_pending_kv(&specs, 100, None, |_, _, _| Ok(()))
+            .unwrap();
 
         // Both A and B hit when interleaved.
         let mut a_follow = sess_a.clone();
@@ -1297,6 +1424,9 @@ mod tests {
                 None,
                 |_, _, _| Ok(()),
             )
+            .unwrap();
+        cache
+            .flush_pending_kv(&specs, 100, None, |_, _, _| Ok(()))
             .unwrap();
 
         // Shared 100 tokens stored once: total KV bytes == 100 + 100 + 120 = 320 tokens, not 420!
