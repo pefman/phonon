@@ -58,6 +58,9 @@ Measured on the reference machine (RTX 5080 16 GB, 64 GB DDR4), default flags, s
 - `dflash2_e2e` integration test now honors `PHONON_TOKENIZER` and `PHONON_PACK` environment variables.
 - Removed broken links to internal documents from BENCHMARKING and RELEASING.
 
+### Known issues
+- On GPUs with enough VRAM to hold every expert (for example 32 GB cards such as the RTX 5090), the server can hang during startup after DFlash initialization. 16 GB cards, where experts are split between VRAM and system RAM, are not affected. A fix is planned for a future release.
+
 ## [2.0.0] - 2026-12-22
 
 ### Breaking
