@@ -376,6 +376,9 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
     };
 
     engine.set_prefix_cache_mode(prefix_cache);
+    if let Err(e) = engine.warmup_startup() {
+        eprintln!("phonon-server: startup warm-up skipped: {e}");
+    }
 
     let progress =
         crate::progress::Progress::new(progress_mode.unwrap_or_else(crate::progress::auto_enabled));

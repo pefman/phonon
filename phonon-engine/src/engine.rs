@@ -1503,6 +1503,52 @@ impl Engine {
         slot.pos_cursor = 0;
     }
 
+    /// Startup warm-up: run one short greedy generation (prefill + DFlash decode/verify steps) so
+    /// lazily captured CUDA graphs, kernel first-touch and tiered planner setup happen before the
+    /// first client request instead of slowing its decode. Sequence state is reset afterwards;
+    /// CUDA graphs and expert residency stay warm. Disable with PHONON_STARTUP_WARMUP=0.
+    pub fn warmup_startup(&mut self) -> EngineResult<()> {
+        if std::env::var("PHONON_STARTUP_WARMUP").ok().as_deref() == Some("0") {
+            return Ok(());
+        }
+        if self.chain_ws.is_none() {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let text = "Explain how a GPU memory controller schedules DRAM bank activations to maximize bandwidth.";
+        let ids: Vec<u32> = match self.tok.as_ref() {
+            Some(t) => t
+                .encode_ids(text)
+                .unwrap_or_else(|_| vec![785, 6722, 315, 11432, 374, 30]),
+            None => vec![785, 6722, 315, 11432, 374, 30],
+        };
+        let opts = GenerateOpts {
+            max_tokens: 48,
+            stop_on_eos: false,
+            record_routed_experts: false,
+            sampling: None,
+        };
+        let mut hooks = HookBus::disabled();
+        let res = self.generate(&ids, opts, &mut hooks);
+        self.reset_state();
+        // Leave the adaptive DFlash timing model as it is at a fresh start, so the warm-up
+        // does not change drafting/pausing decisions of the first client request.
+        self.dflash_t1_ms_ema = 0.0;
+        self.dflash_t1_samples = 0;
+        if let Some(df) = self.dflash.as_mut() {
+            df.verify_ms_ema.fill(0.0);
+            df.verify_ms_samples.fill(0);
+            df.draft_ms_ema = 2.5;
+            df.draft_ms_samples = 0;
+        }
+        res?;
+        eprintln!(
+            "warmup: decode/verify graphs primed in {:.0} ms",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(())
+    }
+
     /// Zero recurrent GDN, KV, and PLE states for a single sequence slot.
     pub fn reset_slot(&mut self, slot_id: usize) {
         self.reset_slot_inner(slot_id, true);
