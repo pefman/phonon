@@ -2810,7 +2810,7 @@ impl Engine {
             let total_toks: usize = chunks.iter().map(|c| c.len()).sum();
             let desired = self.macro_max_tokens.min(total_toks);
             let free_vram = phonon_kernels::mem_get_info().map(|(f, _)| f).unwrap_or(0);
-            let headroom = 256 * MIB;
+            let headroom = 192 * MIB;
             let budget = free_vram.saturating_sub(headroom);
             let bytes_per_tok = MacroPrefillWorkspace::bytes_for(1, hc, h);
             let max_fit = budget.checked_div(bytes_per_tok).unwrap_or(0).min(desired);
