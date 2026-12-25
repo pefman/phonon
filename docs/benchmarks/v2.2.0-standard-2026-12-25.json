@@ -1,0 +1,2140 @@
+{
+  "schema_version": 1,
+  "label": "v2.2.0-standard-2026-12-25",
+  "suite": "standard",
+  "cli_style": "unified",
+  "kv_cache": "nvfp4",
+  "context": 16384,
+  "max_running": 1,
+  "seed": 42,
+  "wall_time_s": 99.24,
+  "hardware": {
+    "recorded_utc": "2026-12-25 09:36 UTC",
+    "gpu": "NVIDIA GeForce RTX 5080",
+    "vram_mib": 16303,
+    "driver": "620.85.02",
+    "cuda": "13.5",
+    "pcie_max": "Gen5 x16",
+    "cpu": "Intel(R) Core(TM) i7-14700K",
+    "cpu_threads": 28,
+    "ram_gib": 62.5,
+    "ram_type": "DDR4 (3200 MT/s)",
+    "details": {
+      "gpu": {
+        "compute_capability": "12.0",
+        "max_sm_clock_mhz": 3090,
+        "max_memory_clock_mhz": 15001,
+        "power_limit_w": 360.0,
+        "pcie_link_in_use": "Gen5 x16"
+      },
+      "cpu": {
+        "physical_cores": 20,
+        "threads": 28,
+        "max_boost_mhz": 5600,
+        "l3_cache": "33 MiB",
+        "avx2": true,
+        "avx512": false
+      },
+      "ram": {
+        "type": "DDR4",
+        "speed_mt_s": 3200
+      },
+      "bandwidth": {
+        "ram_copy_gb_s": 17.63,
+        "ram_read_gb_s": 22.78,
+        "ram_test_threads": 28,
+        "ram_test_buffer_mib": 256,
+        "pcie_h2d_pinned_gb_s": 22.78,
+        "pcie_d2h_pinned_gb_s": 21.41,
+        "pcie_link_during_transfer": "Gen5 x16"
+      },
+      "system": {
+        "phonon_version": "2.1.0",
+        "git_commit": "74f3a5892",
+        "cuda_driver": "13.5",
+        "cuda_runtime": "13.5",
+        "model_storage": "NVMe"
+      },
+      "gpu_telemetry": {
+        "samples": 88,
+        "interval_s": 1.0,
+        "power_avg_w": 169.5,
+        "power_peak_w": 201.7,
+        "temp_max_c": 58.5,
+        "sm_clock_median_mhz": 2880,
+        "memory_clock_median_mhz": 14801,
+        "throttle_reasons_other_than_idle": [
+          "reliability"
+        ],
+        "pcie_link_under_load": "Gen5 x16"
+      }
+    }
+  },
+  "workloads": {
+    "pp512": {
+      "name": "pp512",
+      "prompt_tokens": 512,
+      "completion_tokens_median": 1,
+      "warmups": 2,
+      "runs": 5,
+      "prefill_tok_s": {
+        "median": 2143.464,
+        "mean": 2133.135,
+        "min": 2072.496,
+        "max": 2164.478,
+        "stddev": 35.179,
+        "cv_pct": 1.65,
+        "median_of_rounds": 2114.4,
+        "round_medians": [
+          2085.171,
+          2143.464
+        ]
+      },
+      "decode_tok_s": {
+        "median": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "stddev": 0.0,
+        "cv_pct": 0.0,
+        "median_of_rounds": 0.0,
+        "round_medians": [
+          0.0,
+          0.0
+        ]
+      },
+      "ttft_ms": {
+        "p50": 238.866,
+        "p90": 243.875,
+        "p99": 246.728,
+        "mean": 240.075,
+        "min": 236.547,
+        "max": 247.045,
+        "median_of_rounds_p50": 242.204,
+        "round_p50": [
+          245.543,
+          238.866
+        ]
+      },
+      "tpot_ms": {
+        "p50": 0.0,
+        "p90": 0.0,
+        "p99": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "itl_ms": {
+        "p50": 0.0,
+        "p90": 0.0,
+        "p99": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "e2e_ms": {
+        "p50": 238.9,
+        "p90": 243.902,
+        "p99": 246.755,
+        "mean": 240.105,
+        "min": 236.578,
+        "max": 247.071
+      },
+      "raw_prefill_tok_s": [
+        2072.496,
+        2141.179,
+        2164.478,
+        2143.464,
+        2144.059
+      ],
+      "raw_decode_tok_s": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "raw_ttft_ms": [
+        247.045,
+        239.121,
+        236.547,
+        238.866,
+        238.799
+      ]
+    },
+    "tg128": {
+      "name": "tg128",
+      "prompt_tokens": 62,
+      "completion_tokens_median": 128,
+      "warmups": 2,
+      "runs": 5,
+      "prefill_tok_s": {
+        "median": 710.208,
+        "mean": 709.273,
+        "min": 704.941,
+        "max": 711.243,
+        "stddev": 2.518,
+        "cv_pct": 0.36,
+        "median_of_rounds": 709.7,
+        "round_medians": [
+          709.155,
+          710.208
+        ]
+      },
+      "decode_tok_s": {
+        "median": 172.581,
+        "mean": 171.203,
+        "min": 168.039,
+        "max": 172.718,
+        "stddev": 2.09,
+        "cv_pct": 1.22,
+        "median_of_rounds": 172.92,
+        "round_medians": [
+          173.255,
+          172.581
+        ]
+      },
+      "ttft_ms": {
+        "p50": 87.298,
+        "p90": 87.732,
+        "p99": 87.929,
+        "mean": 87.414,
+        "min": 87.171,
+        "max": 87.951,
+        "median_of_rounds_p50": 87.363,
+        "round_p50": [
+          87.428,
+          87.298
+        ]
+      },
+      "tpot_ms": {
+        "p50": 5.794,
+        "p90": 5.923,
+        "p99": 5.948,
+        "mean": 5.842,
+        "min": 5.79,
+        "max": 5.951
+      },
+      "itl_ms": {
+        "p50": 5.636,
+        "p90": 5.936,
+        "p99": 10.105,
+        "mean": 5.841,
+        "min": 0.01,
+        "max": 20.168
+      },
+      "e2e_ms": {
+        "p50": 823.253,
+        "p90": 839.453,
+        "p99": 842.713,
+        "mean": 829.314,
+        "min": 823.058,
+        "max": 843.075
+      },
+      "raw_prefill_tok_s": [
+        710.208,
+        711.243,
+        710.629,
+        709.345,
+        704.941
+      ],
+      "raw_decode_tok_s": [
+        168.039,
+        172.581,
+        170.065,
+        172.61,
+        172.718
+      ],
+      "raw_ttft_ms": [
+        87.298,
+        87.171,
+        87.247,
+        87.405,
+        87.951
+      ]
+    },
+    "pp2048": {
+      "name": "pp2048",
+      "prompt_tokens": 2048,
+      "completion_tokens_median": 1,
+      "warmups": 1,
+      "runs": 5,
+      "prefill_tok_s": {
+        "median": 4836.469,
+        "mean": 4825.602,
+        "min": 4781.661,
+        "max": 4858.234,
+        "stddev": 30.585,
+        "cv_pct": 0.63,
+        "median_of_rounds": 4821.0,
+        "round_medians": [
+          4805.454,
+          4836.469
+        ]
+      },
+      "decode_tok_s": {
+        "median": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "stddev": 0.0,
+        "cv_pct": 0.0,
+        "median_of_rounds": 0.0,
+        "round_medians": [
+          0.0,
+          0.0
+        ]
+      },
+      "ttft_ms": {
+        "p50": 423.449,
+        "p90": 427.361,
+        "p99": 428.209,
+        "mean": 424.417,
+        "min": 421.552,
+        "max": 428.303,
+        "median_of_rounds_p50": 424.816,
+        "round_p50": [
+          426.182,
+          423.449
+        ]
+      },
+      "tpot_ms": {
+        "p50": 0.0,
+        "p90": 0.0,
+        "p99": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "itl_ms": {
+        "p50": 0.0,
+        "p90": 0.0,
+        "p99": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "e2e_ms": {
+        "p50": 423.481,
+        "p90": 427.392,
+        "p99": 428.239,
+        "mean": 424.453,
+        "min": 421.61,
+        "max": 428.333
+      },
+      "raw_prefill_tok_s": [
+        4808.105,
+        4836.469,
+        4843.54,
+        4858.234,
+        4781.661
+      ],
+      "raw_decode_tok_s": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "raw_ttft_ms": [
+        425.947,
+        423.449,
+        422.831,
+        421.552,
+        428.303
+      ]
+    },
+    "pp8192": {
+      "name": "pp8192",
+      "prompt_tokens": 8192,
+      "completion_tokens_median": 1,
+      "warmups": 1,
+      "runs": 3,
+      "prefill_tok_s": {
+        "median": 7186.651,
+        "mean": 7186.031,
+        "min": 7158.201,
+        "max": 7213.24,
+        "stddev": 27.525,
+        "cv_pct": 0.38,
+        "median_of_rounds": 7155.1,
+        "round_medians": [
+          7123.401,
+          7186.651
+        ]
+      },
+      "decode_tok_s": {
+        "median": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "stddev": 0.0,
+        "cv_pct": 0.0,
+        "median_of_rounds": 0.0,
+        "round_medians": [
+          0.0,
+          0.0
+        ]
+      },
+      "ttft_ms": {
+        "p50": 1139.891,
+        "p90": 1143.515,
+        "p99": 1144.331,
+        "mean": 1140.001,
+        "min": 1135.689,
+        "max": 1144.422,
+        "median_of_rounds_p50": 1144.952,
+        "round_p50": [
+          1150.012,
+          1139.891
+        ]
+      },
+      "tpot_ms": {
+        "p50": 0.0,
+        "p90": 0.0,
+        "p99": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "itl_ms": {
+        "p50": 0.0,
+        "p90": 0.0,
+        "p99": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "e2e_ms": {
+        "p50": 1139.921,
+        "p90": 1143.546,
+        "p99": 1144.362,
+        "mean": 1140.03,
+        "min": 1135.717,
+        "max": 1144.452
+      },
+      "raw_prefill_tok_s": [
+        7158.201,
+        7213.24,
+        7186.651
+      ],
+      "raw_decode_tok_s": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "raw_ttft_ms": [
+        1144.422,
+        1135.689,
+        1139.891
+      ]
+    },
+    "tg128@d8192": {
+      "name": "tg128@d8192",
+      "prompt_tokens": 8192,
+      "completion_tokens_median": 128,
+      "warmups": 1,
+      "runs": 3,
+      "prefill_tok_s": {
+        "median": 7183.361,
+        "mean": 7133.982,
+        "min": 7031.076,
+        "max": 7187.509,
+        "stddev": 89.143,
+        "cv_pct": 1.25,
+        "median_of_rounds": 7149.6,
+        "round_medians": [
+          7115.781,
+          7183.361
+        ]
+      },
+      "decode_tok_s": {
+        "median": 160.796,
+        "mean": 159.851,
+        "min": 157.786,
+        "max": 160.972,
+        "stddev": 1.791,
+        "cv_pct": 1.12,
+        "median_of_rounds": 160.89,
+        "round_medians": [
+          160.967,
+          160.796
+        ]
+      },
+      "ttft_ms": {
+        "p50": 1140.413,
+        "p90": 1160.173,
+        "p99": 1164.619,
+        "mean": 1148.427,
+        "min": 1139.755,
+        "max": 1165.113,
+        "median_of_rounds_p50": 1145.829,
+        "round_p50": [
+          1151.244,
+          1140.413
+        ]
+      },
+      "tpot_ms": {
+        "p50": 6.219,
+        "p90": 6.314,
+        "p99": 6.335,
+        "mean": 6.256,
+        "min": 6.212,
+        "max": 6.338
+      },
+      "itl_ms": {
+        "p50": 6.049,
+        "p90": 6.372,
+        "p99": 11.166,
+        "mean": 6.256,
+        "min": 0.005,
+        "max": 18.756
+      },
+      "e2e_ms": {
+        "p50": 1944.645,
+        "p90": 1952.875,
+        "p99": 1954.727,
+        "mean": 1942.982,
+        "min": 1929.368,
+        "max": 1954.933
+      },
+      "raw_prefill_tok_s": [
+        7187.509,
+        7031.076,
+        7183.361
+      ],
+      "raw_decode_tok_s": [
+        157.786,
+        160.796,
+        160.972
+      ],
+      "raw_ttft_ms": [
+        1139.755,
+        1165.113,
+        1140.413
+      ]
+    },
+    "chat-1k/256": {
+      "name": "chat-1k/256",
+      "prompt_tokens": 1024,
+      "completion_tokens_median": 256,
+      "warmups": 1,
+      "runs": 10,
+      "prefill_tok_s": {
+        "median": 3436.154,
+        "mean": 3434.142,
+        "min": 3370.695,
+        "max": 3472.914,
+        "stddev": 28.034,
+        "cv_pct": 0.82,
+        "median_of_rounds": 3447.3,
+        "round_medians": [
+          3458.299,
+          3436.154
+        ]
+      },
+      "decode_tok_s": {
+        "median": 174.234,
+        "mean": 173.284,
+        "min": 170.392,
+        "max": 175.063,
+        "stddev": 1.869,
+        "cv_pct": 1.08,
+        "median_of_rounds": 173.72,
+        "round_medians": [
+          173.203,
+          174.234
+        ]
+      },
+      "ttft_ms": {
+        "p50": 298.008,
+        "p90": 300.488,
+        "p99": 303.464,
+        "mean": 298.2,
+        "min": 294.853,
+        "max": 303.795,
+        "median_of_rounds_p50": 297.053,
+        "round_p50": [
+          296.099,
+          298.008
+        ]
+      },
+      "tpot_ms": {
+        "p50": 5.739,
+        "p90": 5.845,
+        "p99": 5.866,
+        "mean": 5.771,
+        "min": 5.712,
+        "max": 5.869
+      },
+      "itl_ms": {
+        "p50": 5.686,
+        "p90": 6.023,
+        "p99": 10.366,
+        "mean": 5.771,
+        "min": 0.005,
+        "max": 18.267
+      },
+      "e2e_ms": {
+        "p50": 1765.509,
+        "p90": 1788.591,
+        "p99": 1794.819,
+        "mean": 1769.927,
+        "min": 1752.948,
+        "max": 1795.511
+      },
+      "raw_prefill_tok_s": [
+        3425.167,
+        3436.481,
+        3451.061,
+        3370.695,
+        3435.826,
+        3448.747,
+        3455.641,
+        3432.93,
+        3472.914,
+        3411.96
+      ],
+      "raw_decode_tok_s": [
+        170.392,
+        171.159,
+        171.308,
+        174.119,
+        174.948,
+        174.699,
+        175.063,
+        174.96,
+        171.844,
+        174.349
+      ],
+      "raw_ttft_ms": [
+        298.963,
+        297.979,
+        296.72,
+        303.795,
+        298.036,
+        296.919,
+        296.327,
+        298.287,
+        294.853,
+        300.121
+      ]
+    }
+  },
+  "golden_legacy": {
+    "warmups": 3,
+    "runs": 5,
+    "prefill_tok_s": {
+      "median": 394.863,
+      "mean": 391.386,
+      "min": 372.256,
+      "max": 400.791,
+      "stddev": 11.119,
+      "cv_pct": 2.84
+    },
+    "decode_tok_s": {
+      "median": 254.148,
+      "mean": 254.155,
+      "min": 253.664,
+      "max": 254.555,
+      "stddev": 0.369,
+      "cv_pct": 0.15
+    },
+    "ttft_ms": {
+      "p50": 81.041,
+      "p90": 84.193,
+      "p99": 85.785,
+      "mean": 81.815,
+      "min": 79.842,
+      "max": 85.962
+    },
+    "per_prompt": [
+      {
+        "name": "prompt 0",
+        "prompt_tokens": 34,
+        "gen_tokens": 64,
+        "ttft_ms_median": 79.69,
+        "decode_tok_s_median": 236.0
+      },
+      {
+        "name": "prompt 1",
+        "prompt_tokens": 28,
+        "gen_tokens": 64,
+        "ttft_ms_median": 72.66,
+        "decode_tok_s_median": 265.8
+      },
+      {
+        "name": "prompt 2",
+        "prompt_tokens": 34,
+        "gen_tokens": 64,
+        "ttft_ms_median": 90.77,
+        "decode_tok_s_median": 331.83
+      }
+    ]
+  },
+  "system": {
+    "load_to_first_token_ms": 7994.66,
+    "cold_first_decode_tok_s": 161.438,
+    "warm_tg128_decode_tok_s": 172.581,
+    "vram_hwm_mib": 15239,
+    "proc_ram_hwm_gib": 21.727,
+    "host_ram_used_gib": 31.532,
+    "expert_residency": "tiering: VRAM 5441/10240 (8.97 GiB, reserve 1.00 GiB) | RAM 4799/10240 (7.91 GiB pinned) | SSD 0/10240 | ngram=ram",
+    "expert_cache_hit_rate": "not exposed by server"
+  },
+  "extended": null,
+  "warm": {
+    "warm-8k+turn/64": {
+      "name": "warm-8k+turn/64",
+      "label": "warm (prefix cached)",
+      "prompt_tokens": 8186,
+      "cached_tokens_median": 6144,
+      "runs": 5,
+      "cold_ttft_ms": 1212.315,
+      "cold_cached_tokens": 0,
+      "ttft_ms": {
+        "p50": 408.717,
+        "p90": 412.451,
+        "p99": 412.564,
+        "mean": 410.021,
+        "min": 407.966,
+        "max": 412.576,
+        "round_p50": [
+          407.319,
+          408.717
+        ],
+        "median_of_rounds_p50": 408.018
+      },
+      "decode_tok_s": {
+        "median": 152.61,
+        "mean": 147.133,
+        "min": 132.134,
+        "max": 155.054,
+        "stddev": 10.183,
+        "cv_pct": 6.92
+      },
+      "raw_ttft_ms": [
+        412.576,
+        408.584,
+        407.966,
+        412.264,
+        408.717
+      ],
+      "raw_cached_tokens": [
+        6144,
+        6144,
+        6144,
+        6144,
+        6144
+      ],
+      "round_cold_ttft_ms": [
+        1211.154,
+        1213.476
+      ]
+    },
+    "warm-28k+turn/64": {
+      "name": "warm-28k+turn/64",
+      "label": "warm (prefix cached)",
+      "prompt_tokens": 28503,
+      "cached_tokens_median": 26624,
+      "runs": 5,
+      "cold_ttft_ms": 4260.18,
+      "cold_cached_tokens": 0,
+      "ttft_ms": {
+        "p50": 414.968,
+        "p90": 422.526,
+        "p99": 422.551,
+        "mean": 417.094,
+        "min": 411.364,
+        "max": 422.554,
+        "round_p50": [
+          417.353,
+          414.968
+        ],
+        "median_of_rounds_p50": 416.161
+      },
+      "decode_tok_s": {
+        "median": 125.716,
+        "mean": 126.116,
+        "min": 119.421,
+        "max": 136.621,
+        "stddev": 6.781,
+        "cv_pct": 5.38
+      },
+      "raw_ttft_ms": [
+        422.554,
+        422.484,
+        414.1,
+        411.364,
+        414.968
+      ],
+      "raw_cached_tokens": [
+        26624,
+        26624,
+        26624,
+        26624,
+        26624
+      ],
+      "round_cold_ttft_ms": [
+        4276.941,
+        4243.418
+      ]
+    }
+  },
+  "rounds": 2,
+  "aggregation": "median of 2 standard-suite rounds; median_of_rounds fields are the mean of the two rounds' medians",
+  "rounds_detail": [
+    {
+      "schema_version": 1,
+      "label": "v2.2.0-standard-2026-12-25-r1",
+      "suite": "standard",
+      "cli_style": "unified",
+      "kv_cache": "nvfp4",
+      "context": 16384,
+      "max_running": 1,
+      "seed": 42,
+      "wall_time_s": 100.09,
+      "hardware": {
+        "recorded_utc": "2026-12-25 09:34 UTC",
+        "gpu": "NVIDIA GeForce RTX 5080",
+        "vram_mib": 16303,
+        "driver": "620.85.02",
+        "cuda": "13.5",
+        "pcie_max": "Gen5 x16",
+        "cpu": "Intel(R) Core(TM) i7-14700K",
+        "cpu_threads": 28,
+        "ram_gib": 62.5,
+        "ram_type": "DDR4 (3200 MT/s)",
+        "details": {
+          "gpu": {
+            "compute_capability": "12.0",
+            "max_sm_clock_mhz": 3090,
+            "max_memory_clock_mhz": 15001,
+            "power_limit_w": 360.0,
+            "pcie_link_in_use": "Gen5 x16"
+          },
+          "cpu": {
+            "physical_cores": 20,
+            "threads": 28,
+            "max_boost_mhz": 5600,
+            "l3_cache": "33 MiB",
+            "avx2": true,
+            "avx512": false
+          },
+          "ram": {
+            "type": "DDR4",
+            "speed_mt_s": 3200
+          },
+          "bandwidth": {
+            "ram_copy_gb_s": 16.72,
+            "ram_read_gb_s": 25.74,
+            "ram_test_threads": 28,
+            "ram_test_buffer_mib": 256,
+            "pcie_h2d_pinned_gb_s": 23.47,
+            "pcie_d2h_pinned_gb_s": 21.32,
+            "pcie_link_during_transfer": "Gen5 x16"
+          },
+          "system": {
+            "phonon_version": "2.1.0",
+            "git_commit": "74f3a5892",
+            "cuda_driver": "13.5",
+            "cuda_runtime": "13.5",
+            "model_storage": "NVMe"
+          },
+          "gpu_telemetry": {
+            "samples": 89,
+            "interval_s": 1.0,
+            "power_avg_w": 169.3,
+            "power_peak_w": 203.0,
+            "temp_max_c": 56.9,
+            "sm_clock_median_mhz": 2880,
+            "memory_clock_median_mhz": 14801,
+            "throttle_reasons_other_than_idle": [
+              "reliability"
+            ],
+            "pcie_link_under_load": "Gen5 x16"
+          }
+        }
+      },
+      "workloads": {
+        "pp512": {
+          "name": "pp512",
+          "prompt_tokens": 512,
+          "completion_tokens_median": 1,
+          "warmups": 2,
+          "runs": 5,
+          "prefill_tok_s": {
+            "median": 2085.171,
+            "mean": 2081.344,
+            "min": 2046.227,
+            "max": 2117.336,
+            "stddev": 26.534,
+            "cv_pct": 1.27
+          },
+          "decode_tok_s": {
+            "median": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "stddev": 0.0,
+            "cv_pct": 0.0
+          },
+          "ttft_ms": {
+            "p50": 245.543,
+            "p90": 249.184,
+            "p99": 250.113,
+            "mean": 246.027,
+            "min": 241.813,
+            "max": 250.217
+          },
+          "tpot_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "itl_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "e2e_ms": {
+            "p50": 245.589,
+            "p90": 249.247,
+            "p99": 250.185,
+            "mean": 246.075,
+            "min": 241.844,
+            "max": 250.289
+          },
+          "raw_prefill_tok_s": [
+            2085.171,
+            2117.336,
+            2046.227,
+            2067.551,
+            2090.436
+          ],
+          "raw_decode_tok_s": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "raw_ttft_ms": [
+            245.543,
+            241.813,
+            250.217,
+            247.636,
+            244.925
+          ]
+        },
+        "tg128": {
+          "name": "tg128",
+          "prompt_tokens": 62,
+          "completion_tokens_median": 128,
+          "warmups": 2,
+          "runs": 5,
+          "prefill_tok_s": {
+            "median": 709.155,
+            "mean": 709.286,
+            "min": 698.501,
+            "max": 722.588,
+            "stddev": 8.746,
+            "cv_pct": 1.23
+          },
+          "decode_tok_s": {
+            "median": 173.255,
+            "mean": 173.333,
+            "min": 170.715,
+            "max": 174.959,
+            "stddev": 1.648,
+            "cv_pct": 0.95
+          },
+          "ttft_ms": {
+            "p50": 87.428,
+            "p90": 88.391,
+            "p99": 88.724,
+            "mean": 87.422,
+            "min": 85.803,
+            "max": 88.762
+          },
+          "tpot_ms": {
+            "p50": 5.772,
+            "p90": 5.824,
+            "p99": 5.854,
+            "mean": 5.77,
+            "min": 5.716,
+            "max": 5.858
+          },
+          "itl_ms": {
+            "p50": 5.615,
+            "p90": 5.935,
+            "p99": 10.153,
+            "mean": 5.769,
+            "min": 0.006,
+            "max": 17.066
+          },
+          "e2e_ms": {
+            "p50": 820.509,
+            "p90": 826.554,
+            "p99": 829.417,
+            "mean": 820.169,
+            "min": 813.171,
+            "max": 829.735
+          },
+          "raw_prefill_tok_s": [
+            722.588,
+            709.155,
+            705.872,
+            698.501,
+            710.316
+          ],
+          "raw_decode_tok_s": [
+            170.715,
+            173.241,
+            174.496,
+            173.255,
+            174.959
+          ],
+          "raw_ttft_ms": [
+            85.803,
+            87.428,
+            87.835,
+            88.762,
+            87.285
+          ]
+        },
+        "pp2048": {
+          "name": "pp2048",
+          "prompt_tokens": 2048,
+          "completion_tokens_median": 1,
+          "warmups": 1,
+          "runs": 5,
+          "prefill_tok_s": {
+            "median": 4805.454,
+            "mean": 4794.336,
+            "min": 4773.051,
+            "max": 4805.741,
+            "stddev": 15.706,
+            "cv_pct": 0.33
+          },
+          "decode_tok_s": {
+            "median": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "stddev": 0.0,
+            "cv_pct": 0.0
+          },
+          "ttft_ms": {
+            "p50": 426.182,
+            "p90": 428.758,
+            "p99": 429.044,
+            "mean": 427.174,
+            "min": 426.157,
+            "max": 429.076
+          },
+          "tpot_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "itl_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "e2e_ms": {
+            "p50": 426.232,
+            "p90": 428.795,
+            "p99": 429.074,
+            "mean": 427.22,
+            "min": 426.205,
+            "max": 429.105
+          },
+          "raw_prefill_tok_s": [
+            4805.531,
+            4805.741,
+            4781.901,
+            4773.051,
+            4805.454
+          ],
+          "raw_decode_tok_s": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "raw_ttft_ms": [
+            426.176,
+            426.157,
+            428.282,
+            429.076,
+            426.182
+          ]
+        },
+        "pp8192": {
+          "name": "pp8192",
+          "prompt_tokens": 8192,
+          "completion_tokens_median": 1,
+          "warmups": 1,
+          "runs": 3,
+          "prefill_tok_s": {
+            "median": 7123.401,
+            "mean": 7116.012,
+            "min": 7095.787,
+            "max": 7128.848,
+            "stddev": 17.726,
+            "cv_pct": 0.25
+          },
+          "decode_tok_s": {
+            "median": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "stddev": 0.0,
+            "cv_pct": 0.0
+          },
+          "ttft_ms": {
+            "p50": 1150.012,
+            "p90": 1153.593,
+            "p99": 1154.398,
+            "mean": 1151.211,
+            "min": 1149.134,
+            "max": 1154.488
+          },
+          "tpot_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "itl_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "e2e_ms": {
+            "p50": 1150.039,
+            "p90": 1153.621,
+            "p99": 1154.427,
+            "mean": 1151.246,
+            "min": 1149.183,
+            "max": 1154.517
+          },
+          "raw_prefill_tok_s": [
+            7128.848,
+            7095.787,
+            7123.401
+          ],
+          "raw_decode_tok_s": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "raw_ttft_ms": [
+            1149.134,
+            1154.488,
+            1150.012
+          ]
+        },
+        "tg128@d8192": {
+          "name": "tg128@d8192",
+          "prompt_tokens": 8192,
+          "completion_tokens_median": 128,
+          "warmups": 1,
+          "runs": 3,
+          "prefill_tok_s": {
+            "median": 7115.781,
+            "mean": 7124.467,
+            "min": 7103.815,
+            "max": 7153.805,
+            "stddev": 26.103,
+            "cv_pct": 0.37
+          },
+          "decode_tok_s": {
+            "median": 160.967,
+            "mean": 160.6,
+            "min": 159.632,
+            "max": 161.202,
+            "stddev": 0.847,
+            "cv_pct": 0.53
+          },
+          "ttft_ms": {
+            "p50": 1151.244,
+            "p90": 1152.795,
+            "p99": 1153.144,
+            "mean": 1149.851,
+            "min": 1145.125,
+            "max": 1153.183
+          },
+          "tpot_ms": {
+            "p50": 6.212,
+            "p90": 6.254,
+            "p99": 6.263,
+            "mean": 6.227,
+            "min": 6.203,
+            "max": 6.264
+          },
+          "itl_ms": {
+            "p50": 6.053,
+            "p90": 6.353,
+            "p99": 11.039,
+            "mean": 6.226,
+            "min": 0.009,
+            "max": 17.994
+          },
+          "e2e_ms": {
+            "p50": 1940.705,
+            "p90": 1940.952,
+            "p99": 1941.008,
+            "mean": 1940.649,
+            "min": 1940.227,
+            "max": 1941.014
+          },
+          "raw_prefill_tok_s": [
+            7153.805,
+            7115.781,
+            7103.815
+          ],
+          "raw_decode_tok_s": [
+            159.632,
+            160.967,
+            161.202
+          ],
+          "raw_ttft_ms": [
+            1145.125,
+            1151.244,
+            1153.183
+          ]
+        },
+        "chat-1k/256": {
+          "name": "chat-1k/256",
+          "prompt_tokens": 1024,
+          "completion_tokens_median": 256,
+          "warmups": 1,
+          "runs": 10,
+          "prefill_tok_s": {
+            "median": 3458.299,
+            "mean": 3451.653,
+            "min": 3404.684,
+            "max": 3512.749,
+            "stddev": 38.835,
+            "cv_pct": 1.13
+          },
+          "decode_tok_s": {
+            "median": 173.203,
+            "mean": 173.19,
+            "min": 169.94,
+            "max": 175.304,
+            "stddev": 1.909,
+            "cv_pct": 1.1
+          },
+          "ttft_ms": {
+            "p50": 296.099,
+            "p90": 300.471,
+            "p99": 300.733,
+            "mean": 296.703,
+            "min": 291.51,
+            "max": 300.762
+          },
+          "tpot_ms": {
+            "p50": 5.774,
+            "p90": 5.846,
+            "p99": 5.881,
+            "mean": 5.775,
+            "min": 5.704,
+            "max": 5.884
+          },
+          "itl_ms": {
+            "p50": 5.683,
+            "p90": 6.024,
+            "p99": 10.303,
+            "mean": 5.775,
+            "min": 0.005,
+            "max": 20.03
+          },
+          "e2e_ms": {
+            "p50": 1767.849,
+            "p90": 1784.141,
+            "p99": 1798.44,
+            "mean": 1769.234,
+            "min": 1746.604,
+            "max": 1800.029
+          },
+          "raw_prefill_tok_s": [
+            3419.05,
+            3497.231,
+            3476.429,
+            3411.761,
+            3469.673,
+            3404.684,
+            3457.527,
+            3408.353,
+            3459.07,
+            3512.749
+          ],
+          "raw_decode_tok_s": [
+            169.94,
+            171.19,
+            171.488,
+            172.511,
+            172.857,
+            174.789,
+            175.304,
+            175.028,
+            173.549,
+            175.246
+          ],
+          "raw_ttft_ms": [
+            299.498,
+            292.803,
+            294.555,
+            300.138,
+            295.129,
+            300.762,
+            296.165,
+            300.438,
+            296.033,
+            291.51
+          ]
+        }
+      },
+      "golden_legacy": {
+        "warmups": 3,
+        "runs": 5,
+        "prefill_tok_s": {
+          "median": 399.455,
+          "mean": 399.48,
+          "min": 396.255,
+          "max": 402.195,
+          "stddev": 2.486,
+          "cv_pct": 0.62
+        },
+        "decode_tok_s": {
+          "median": 254.987,
+          "mean": 254.984,
+          "min": 254.732,
+          "max": 255.203,
+          "stddev": 0.168,
+          "cv_pct": 0.07
+        },
+        "ttft_ms": {
+          "p50": 80.109,
+          "p90": 80.622,
+          "p99": 80.743,
+          "mean": 80.107,
+          "min": 79.563,
+          "max": 80.756
+        },
+        "per_prompt": [
+          {
+            "name": "prompt 0",
+            "prompt_tokens": 34,
+            "gen_tokens": 64,
+            "ttft_ms_median": 79.88,
+            "decode_tok_s_median": 236.66
+          },
+          {
+            "name": "prompt 1",
+            "prompt_tokens": 28,
+            "gen_tokens": 64,
+            "ttft_ms_median": 73.42,
+            "decode_tok_s_median": 265.91
+          },
+          {
+            "name": "prompt 2",
+            "prompt_tokens": 34,
+            "gen_tokens": 64,
+            "ttft_ms_median": 87.08,
+            "decode_tok_s_median": 335.25
+          }
+        ]
+      },
+      "system": {
+        "load_to_first_token_ms": 8004.35,
+        "cold_first_decode_tok_s": 185.062,
+        "warm_tg128_decode_tok_s": 173.255,
+        "vram_hwm_mib": 15239,
+        "proc_ram_hwm_gib": 21.758,
+        "host_ram_used_gib": 30.858,
+        "expert_residency": "tiering: VRAM 5441/10240 (8.97 GiB, reserve 1.00 GiB) | RAM 4799/10240 (7.91 GiB pinned) | SSD 0/10240 | ngram=ram",
+        "expert_cache_hit_rate": "not exposed by server"
+      },
+      "extended": null,
+      "warm": {
+        "warm-8k+turn/64": {
+          "name": "warm-8k+turn/64",
+          "label": "warm (prefix cached)",
+          "prompt_tokens": 8186,
+          "cached_tokens_median": 6144,
+          "runs": 5,
+          "cold_ttft_ms": 1211.154,
+          "cold_cached_tokens": 0,
+          "ttft_ms": {
+            "p50": 407.319,
+            "p90": 425.423,
+            "p99": 431.542,
+            "mean": 412.521,
+            "min": 401.224,
+            "max": 432.222
+          },
+          "decode_tok_s": {
+            "median": 152.26,
+            "mean": 147.256,
+            "min": 132.42,
+            "max": 155.01,
+            "stddev": 9.956,
+            "cv_pct": 6.76
+          },
+          "raw_ttft_ms": [
+            432.222,
+            406.616,
+            401.224,
+            415.224,
+            407.319
+          ],
+          "raw_cached_tokens": [
+            6144,
+            6144,
+            6144,
+            6144,
+            6144
+          ]
+        },
+        "warm-28k+turn/64": {
+          "name": "warm-28k+turn/64",
+          "label": "warm (prefix cached)",
+          "prompt_tokens": 28503,
+          "cached_tokens_median": 26624,
+          "runs": 5,
+          "cold_ttft_ms": 4276.941,
+          "cold_cached_tokens": 0,
+          "ttft_ms": {
+            "p50": 417.353,
+            "p90": 421.718,
+            "p99": 424.015,
+            "mean": 417.684,
+            "min": 413.615,
+            "max": 424.27
+          },
+          "decode_tok_s": {
+            "median": 125.577,
+            "mean": 126.557,
+            "min": 120.998,
+            "max": 136.957,
+            "stddev": 6.412,
+            "cv_pct": 5.07
+          },
+          "raw_ttft_ms": [
+            424.27,
+            415.294,
+            413.615,
+            417.353,
+            417.89
+          ],
+          "raw_cached_tokens": [
+            26624,
+            26624,
+            26624,
+            26624,
+            26624
+          ]
+        }
+      }
+    },
+    {
+      "schema_version": 1,
+      "label": "v2.2.0-standard-2026-12-25-r2",
+      "suite": "standard",
+      "cli_style": "unified",
+      "kv_cache": "nvfp4",
+      "context": 16384,
+      "max_running": 1,
+      "seed": 42,
+      "wall_time_s": 99.24,
+      "hardware": {
+        "recorded_utc": "2026-12-25 09:36 UTC",
+        "gpu": "NVIDIA GeForce RTX 5080",
+        "vram_mib": 16303,
+        "driver": "620.85.02",
+        "cuda": "13.5",
+        "pcie_max": "Gen5 x16",
+        "cpu": "Intel(R) Core(TM) i7-14700K",
+        "cpu_threads": 28,
+        "ram_gib": 62.5,
+        "ram_type": "DDR4 (3200 MT/s)",
+        "details": {
+          "gpu": {
+            "compute_capability": "12.0",
+            "max_sm_clock_mhz": 3090,
+            "max_memory_clock_mhz": 15001,
+            "power_limit_w": 360.0,
+            "pcie_link_in_use": "Gen5 x16"
+          },
+          "cpu": {
+            "physical_cores": 20,
+            "threads": 28,
+            "max_boost_mhz": 5600,
+            "l3_cache": "33 MiB",
+            "avx2": true,
+            "avx512": false
+          },
+          "ram": {
+            "type": "DDR4",
+            "speed_mt_s": 3200
+          },
+          "bandwidth": {
+            "ram_copy_gb_s": 17.63,
+            "ram_read_gb_s": 22.78,
+            "ram_test_threads": 28,
+            "ram_test_buffer_mib": 256,
+            "pcie_h2d_pinned_gb_s": 22.78,
+            "pcie_d2h_pinned_gb_s": 21.41,
+            "pcie_link_during_transfer": "Gen5 x16"
+          },
+          "system": {
+            "phonon_version": "2.1.0",
+            "git_commit": "74f3a5892",
+            "cuda_driver": "13.5",
+            "cuda_runtime": "13.5",
+            "model_storage": "NVMe"
+          },
+          "gpu_telemetry": {
+            "samples": 88,
+            "interval_s": 1.0,
+            "power_avg_w": 169.5,
+            "power_peak_w": 201.7,
+            "temp_max_c": 58.5,
+            "sm_clock_median_mhz": 2880,
+            "memory_clock_median_mhz": 14801,
+            "throttle_reasons_other_than_idle": [
+              "reliability"
+            ],
+            "pcie_link_under_load": "Gen5 x16"
+          }
+        }
+      },
+      "workloads": {
+        "pp512": {
+          "name": "pp512",
+          "prompt_tokens": 512,
+          "completion_tokens_median": 1,
+          "warmups": 2,
+          "runs": 5,
+          "prefill_tok_s": {
+            "median": 2143.464,
+            "mean": 2133.135,
+            "min": 2072.496,
+            "max": 2164.478,
+            "stddev": 35.179,
+            "cv_pct": 1.65
+          },
+          "decode_tok_s": {
+            "median": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "stddev": 0.0,
+            "cv_pct": 0.0
+          },
+          "ttft_ms": {
+            "p50": 238.866,
+            "p90": 243.875,
+            "p99": 246.728,
+            "mean": 240.075,
+            "min": 236.547,
+            "max": 247.045
+          },
+          "tpot_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "itl_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "e2e_ms": {
+            "p50": 238.9,
+            "p90": 243.902,
+            "p99": 246.755,
+            "mean": 240.105,
+            "min": 236.578,
+            "max": 247.071
+          },
+          "raw_prefill_tok_s": [
+            2072.496,
+            2141.179,
+            2164.478,
+            2143.464,
+            2144.059
+          ],
+          "raw_decode_tok_s": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "raw_ttft_ms": [
+            247.045,
+            239.121,
+            236.547,
+            238.866,
+            238.799
+          ]
+        },
+        "tg128": {
+          "name": "tg128",
+          "prompt_tokens": 62,
+          "completion_tokens_median": 128,
+          "warmups": 2,
+          "runs": 5,
+          "prefill_tok_s": {
+            "median": 710.208,
+            "mean": 709.273,
+            "min": 704.941,
+            "max": 711.243,
+            "stddev": 2.518,
+            "cv_pct": 0.36
+          },
+          "decode_tok_s": {
+            "median": 172.581,
+            "mean": 171.203,
+            "min": 168.039,
+            "max": 172.718,
+            "stddev": 2.09,
+            "cv_pct": 1.22
+          },
+          "ttft_ms": {
+            "p50": 87.298,
+            "p90": 87.732,
+            "p99": 87.929,
+            "mean": 87.414,
+            "min": 87.171,
+            "max": 87.951
+          },
+          "tpot_ms": {
+            "p50": 5.794,
+            "p90": 5.923,
+            "p99": 5.948,
+            "mean": 5.842,
+            "min": 5.79,
+            "max": 5.951
+          },
+          "itl_ms": {
+            "p50": 5.636,
+            "p90": 5.936,
+            "p99": 10.105,
+            "mean": 5.841,
+            "min": 0.01,
+            "max": 20.168
+          },
+          "e2e_ms": {
+            "p50": 823.253,
+            "p90": 839.453,
+            "p99": 842.713,
+            "mean": 829.314,
+            "min": 823.058,
+            "max": 843.075
+          },
+          "raw_prefill_tok_s": [
+            710.208,
+            711.243,
+            710.629,
+            709.345,
+            704.941
+          ],
+          "raw_decode_tok_s": [
+            168.039,
+            172.581,
+            170.065,
+            172.61,
+            172.718
+          ],
+          "raw_ttft_ms": [
+            87.298,
+            87.171,
+            87.247,
+            87.405,
+            87.951
+          ]
+        },
+        "pp2048": {
+          "name": "pp2048",
+          "prompt_tokens": 2048,
+          "completion_tokens_median": 1,
+          "warmups": 1,
+          "runs": 5,
+          "prefill_tok_s": {
+            "median": 4836.469,
+            "mean": 4825.602,
+            "min": 4781.661,
+            "max": 4858.234,
+            "stddev": 30.585,
+            "cv_pct": 0.63
+          },
+          "decode_tok_s": {
+            "median": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "stddev": 0.0,
+            "cv_pct": 0.0
+          },
+          "ttft_ms": {
+            "p50": 423.449,
+            "p90": 427.361,
+            "p99": 428.209,
+            "mean": 424.417,
+            "min": 421.552,
+            "max": 428.303
+          },
+          "tpot_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "itl_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "e2e_ms": {
+            "p50": 423.481,
+            "p90": 427.392,
+            "p99": 428.239,
+            "mean": 424.453,
+            "min": 421.61,
+            "max": 428.333
+          },
+          "raw_prefill_tok_s": [
+            4808.105,
+            4836.469,
+            4843.54,
+            4858.234,
+            4781.661
+          ],
+          "raw_decode_tok_s": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "raw_ttft_ms": [
+            425.947,
+            423.449,
+            422.831,
+            421.552,
+            428.303
+          ]
+        },
+        "pp8192": {
+          "name": "pp8192",
+          "prompt_tokens": 8192,
+          "completion_tokens_median": 1,
+          "warmups": 1,
+          "runs": 3,
+          "prefill_tok_s": {
+            "median": 7186.651,
+            "mean": 7186.031,
+            "min": 7158.201,
+            "max": 7213.24,
+            "stddev": 27.525,
+            "cv_pct": 0.38
+          },
+          "decode_tok_s": {
+            "median": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "stddev": 0.0,
+            "cv_pct": 0.0
+          },
+          "ttft_ms": {
+            "p50": 1139.891,
+            "p90": 1143.515,
+            "p99": 1144.331,
+            "mean": 1140.001,
+            "min": 1135.689,
+            "max": 1144.422
+          },
+          "tpot_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "itl_ms": {
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "e2e_ms": {
+            "p50": 1139.921,
+            "p90": 1143.546,
+            "p99": 1144.362,
+            "mean": 1140.03,
+            "min": 1135.717,
+            "max": 1144.452
+          },
+          "raw_prefill_tok_s": [
+            7158.201,
+            7213.24,
+            7186.651
+          ],
+          "raw_decode_tok_s": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "raw_ttft_ms": [
+            1144.422,
+            1135.689,
+            1139.891
+          ]
+        },
+        "tg128@d8192": {
+          "name": "tg128@d8192",
+          "prompt_tokens": 8192,
+          "completion_tokens_median": 128,
+          "warmups": 1,
+          "runs": 3,
+          "prefill_tok_s": {
+            "median": 7183.361,
+            "mean": 7133.982,
+            "min": 7031.076,
+            "max": 7187.509,
+            "stddev": 89.143,
+            "cv_pct": 1.25
+          },
+          "decode_tok_s": {
+            "median": 160.796,
+            "mean": 159.851,
+            "min": 157.786,
+            "max": 160.972,
+            "stddev": 1.791,
+            "cv_pct": 1.12
+          },
+          "ttft_ms": {
+            "p50": 1140.413,
+            "p90": 1160.173,
+            "p99": 1164.619,
+            "mean": 1148.427,
+            "min": 1139.755,
+            "max": 1165.113
+          },
+          "tpot_ms": {
+            "p50": 6.219,
+            "p90": 6.314,
+            "p99": 6.335,
+            "mean": 6.256,
+            "min": 6.212,
+            "max": 6.338
+          },
+          "itl_ms": {
+            "p50": 6.049,
+            "p90": 6.372,
+            "p99": 11.166,
+            "mean": 6.256,
+            "min": 0.005,
+            "max": 18.756
+          },
+          "e2e_ms": {
+            "p50": 1944.645,
+            "p90": 1952.875,
+            "p99": 1954.727,
+            "mean": 1942.982,
+            "min": 1929.368,
+            "max": 1954.933
+          },
+          "raw_prefill_tok_s": [
+            7187.509,
+            7031.076,
+            7183.361
+          ],
+          "raw_decode_tok_s": [
+            157.786,
+            160.796,
+            160.972
+          ],
+          "raw_ttft_ms": [
+            1139.755,
+            1165.113,
+            1140.413
+          ]
+        },
+        "chat-1k/256": {
+          "name": "chat-1k/256",
+          "prompt_tokens": 1024,
+          "completion_tokens_median": 256,
+          "warmups": 1,
+          "runs": 10,
+          "prefill_tok_s": {
+            "median": 3436.154,
+            "mean": 3434.142,
+            "min": 3370.695,
+            "max": 3472.914,
+            "stddev": 28.034,
+            "cv_pct": 0.82
+          },
+          "decode_tok_s": {
+            "median": 174.234,
+            "mean": 173.284,
+            "min": 170.392,
+            "max": 175.063,
+            "stddev": 1.869,
+            "cv_pct": 1.08
+          },
+          "ttft_ms": {
+            "p50": 298.008,
+            "p90": 300.488,
+            "p99": 303.464,
+            "mean": 298.2,
+            "min": 294.853,
+            "max": 303.795
+          },
+          "tpot_ms": {
+            "p50": 5.739,
+            "p90": 5.845,
+            "p99": 5.866,
+            "mean": 5.771,
+            "min": 5.712,
+            "max": 5.869
+          },
+          "itl_ms": {
+            "p50": 5.686,
+            "p90": 6.023,
+            "p99": 10.366,
+            "mean": 5.771,
+            "min": 0.005,
+            "max": 18.267
+          },
+          "e2e_ms": {
+            "p50": 1765.509,
+            "p90": 1788.591,
+            "p99": 1794.819,
+            "mean": 1769.927,
+            "min": 1752.948,
+            "max": 1795.511
+          },
+          "raw_prefill_tok_s": [
+            3425.167,
+            3436.481,
+            3451.061,
+            3370.695,
+            3435.826,
+            3448.747,
+            3455.641,
+            3432.93,
+            3472.914,
+            3411.96
+          ],
+          "raw_decode_tok_s": [
+            170.392,
+            171.159,
+            171.308,
+            174.119,
+            174.948,
+            174.699,
+            175.063,
+            174.96,
+            171.844,
+            174.349
+          ],
+          "raw_ttft_ms": [
+            298.963,
+            297.979,
+            296.72,
+            303.795,
+            298.036,
+            296.919,
+            296.327,
+            298.287,
+            294.853,
+            300.121
+          ]
+        }
+      },
+      "golden_legacy": {
+        "warmups": 3,
+        "runs": 5,
+        "prefill_tok_s": {
+          "median": 394.863,
+          "mean": 391.386,
+          "min": 372.256,
+          "max": 400.791,
+          "stddev": 11.119,
+          "cv_pct": 2.84
+        },
+        "decode_tok_s": {
+          "median": 254.148,
+          "mean": 254.155,
+          "min": 253.664,
+          "max": 254.555,
+          "stddev": 0.369,
+          "cv_pct": 0.15
+        },
+        "ttft_ms": {
+          "p50": 81.041,
+          "p90": 84.193,
+          "p99": 85.785,
+          "mean": 81.815,
+          "min": 79.842,
+          "max": 85.962
+        },
+        "per_prompt": [
+          {
+            "name": "prompt 0",
+            "prompt_tokens": 34,
+            "gen_tokens": 64,
+            "ttft_ms_median": 79.69,
+            "decode_tok_s_median": 236.0
+          },
+          {
+            "name": "prompt 1",
+            "prompt_tokens": 28,
+            "gen_tokens": 64,
+            "ttft_ms_median": 72.66,
+            "decode_tok_s_median": 265.8
+          },
+          {
+            "name": "prompt 2",
+            "prompt_tokens": 34,
+            "gen_tokens": 64,
+            "ttft_ms_median": 90.77,
+            "decode_tok_s_median": 331.83
+          }
+        ]
+      },
+      "system": {
+        "load_to_first_token_ms": 7994.66,
+        "cold_first_decode_tok_s": 161.438,
+        "warm_tg128_decode_tok_s": 172.581,
+        "vram_hwm_mib": 15239,
+        "proc_ram_hwm_gib": 21.727,
+        "host_ram_used_gib": 31.532,
+        "expert_residency": "tiering: VRAM 5441/10240 (8.97 GiB, reserve 1.00 GiB) | RAM 4799/10240 (7.91 GiB pinned) | SSD 0/10240 | ngram=ram",
+        "expert_cache_hit_rate": "not exposed by server"
+      },
+      "extended": null,
+      "warm": {
+        "warm-8k+turn/64": {
+          "name": "warm-8k+turn/64",
+          "label": "warm (prefix cached)",
+          "prompt_tokens": 8186,
+          "cached_tokens_median": 6144,
+          "runs": 5,
+          "cold_ttft_ms": 1213.476,
+          "cold_cached_tokens": 0,
+          "ttft_ms": {
+            "p50": 408.717,
+            "p90": 412.451,
+            "p99": 412.564,
+            "mean": 410.021,
+            "min": 407.966,
+            "max": 412.576
+          },
+          "decode_tok_s": {
+            "median": 152.61,
+            "mean": 147.133,
+            "min": 132.134,
+            "max": 155.054,
+            "stddev": 10.183,
+            "cv_pct": 6.92
+          },
+          "raw_ttft_ms": [
+            412.576,
+            408.584,
+            407.966,
+            412.264,
+            408.717
+          ],
+          "raw_cached_tokens": [
+            6144,
+            6144,
+            6144,
+            6144,
+            6144
+          ]
+        },
+        "warm-28k+turn/64": {
+          "name": "warm-28k+turn/64",
+          "label": "warm (prefix cached)",
+          "prompt_tokens": 28503,
+          "cached_tokens_median": 26624,
+          "runs": 5,
+          "cold_ttft_ms": 4243.418,
+          "cold_cached_tokens": 0,
+          "ttft_ms": {
+            "p50": 414.968,
+            "p90": 422.526,
+            "p99": 422.551,
+            "mean": 417.094,
+            "min": 411.364,
+            "max": 422.554
+          },
+          "decode_tok_s": {
+            "median": 125.716,
+            "mean": 126.116,
+            "min": 119.421,
+            "max": 136.621,
+            "stddev": 6.781,
+            "cv_pct": 5.38
+          },
+          "raw_ttft_ms": [
+            422.554,
+            422.484,
+            414.1,
+            411.364,
+            414.968
+          ],
+          "raw_cached_tokens": [
+            26624,
+            26624,
+            26624,
+            26624,
+            26624
+          ]
+        }
+      }
+    }
+  ]
+}
