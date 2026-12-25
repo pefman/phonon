@@ -15,7 +15,7 @@
 
 A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-written CUDA on the hot path and its own open weight format, [Phonon format v2](docs/spec/phonon-format-v2.md) (`.phonon`).
 
-**v2.2.0 (stable).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single 16 GB Blackwell GPU (RTX 5080 class) from a 31 GiB compact pack, with DFlash 2 speculative decoding, continuous batching, GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
+**v2.3.0 (stable).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single 16 GB Blackwell GPU (RTX 5080 class) from a 31 GiB compact pack, with DFlash 2 speculative decoding, continuous batching, GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
 
 ## Quick start
 
@@ -37,6 +37,8 @@ hf download pefman/qwen4-35b-a3b-nvfp4-v2-phonon --local-dir qwen4-35b-a3b-nvfp4
 ```
 
 Then point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.
+
+Phonon 2.3.0 reads Format v2 packs, including the download above, and Format v1 packs. A Format v3 pack, which carries the expert hotness profile inside the pack, is coming; see [docs/spec/phonon-format-v3.md](docs/spec/phonon-format-v3.md).
 
 ## What you can run
 
@@ -117,6 +119,7 @@ Speeds use the **standard benchmark suite** (exact tokenizer-verified prompt len
 
 | Version | pp512 (tok/s) | tg128 (tok/s) | pp2048 (tok/s) | pp8192 (tok/s) | tg128@d8192 (tok/s) | Chat 1K/256 (tok/s) | TTFT 1K p50 (ms) | Full log |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
+| v2.3.0 | 2,136.2 | 171.79 | 4,787.8 | 7,172.9 | 160.91 | 174.04 | 296.6 | [v2.3.0-standard](docs/benchmarks/v2.3.0-standard-2026-12-25.md) |
 | v2.2.0 | 2,114.4 | 172.92 | 4,821.0 | 7,155.1 | 160.89 | 173.72 | 297.1 | [v2.2.0-standard](docs/benchmarks/v2.2.0-standard-2026-12-25.md) |
 | v2.1.0 | 1,984.4 | 161.92 | 4,790.3 | 7,061.3 | 154.27 | 162.73 | 295.8 | [v2.1.0-standard](docs/benchmarks/v2.1.0-standard-2026-12-24.md) |
 | v2.0.0 | 1,678.3 | 121.47 | 3,340.2 | 3,318.5 | 104.66 | 109.14 | 388.5 | [v2.0.0-standard](docs/benchmarks/post-cleanup-2026-12-22.md) |
