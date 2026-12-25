@@ -19,7 +19,7 @@ A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-wri
 
 ## Quick start
 
-Grab the ready-made pack from Hugging Face ([model card](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v2-phonon)) instead of converting it yourself:
+Grab the ready-made Format v3 pack from Hugging Face ([model card](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v3-phonon)) instead of converting it yourself:
 
 ```bash
 # 1. Clone and build Phonon (installs ./bin/phonon)
@@ -28,17 +28,17 @@ cd phonon
 cargo install --path phonon-cli --root .
 
 # 2. Download the pack (~31 GiB) and tokenizer
-hf download pefman/qwen4-35b-a3b-nvfp4-v2-phonon --local-dir qwen4-35b-a3b-nvfp4-v2-phonon
+hf download pefman/qwen4-35b-a3b-nvfp4-v3-phonon --local-dir qwen4-35b-a3b-nvfp4-v3-phonon
 
 # 3. Start the OpenAI-compatible server (128K context)
 ./bin/phonon serve \
-  --model qwen4-35b-a3b-nvfp4-v2-phonon/qwen4-35b-a3b-nvfp4-v2.phonon \
+  --model qwen4-35b-a3b-nvfp4-v3-phonon/qwen4-35b-a3b-nvfp4-v3.phonon \
   --context 131072 --port 8080
 ```
 
 Then point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.
 
-Phonon 2.3.0 reads Format v2 packs, including the download above, and Format v1 packs. A Format v3 pack, which carries the expert hotness profile inside the pack, is coming; see [docs/spec/phonon-format-v3.md](docs/spec/phonon-format-v3.md).
+The Format v3 pack carries the expert hotness profile inside the pack; see [docs/spec/phonon-format-v3.md](docs/spec/phonon-format-v3.md). Phonon 2.3.0 also reads Format v2 and Format v1 packs. The [Format v2 pack](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v2-phonon) still works with Phonon 2.3.0 and is the one to use with Phonon versions before 2.3.0, which cannot read Format v3.
 
 ## What you can run
 
@@ -58,13 +58,13 @@ cargo install --path phonon-cli --root .
 
 # Run one-shot generation, interactive REPL, or OpenAI-compatible server (--model is required;
 # --tokenizer defaults to the pack's directory and is only needed if tokenizer.json lives elsewhere)
-PACK=qwen4-35b-a3b-nvfp4-v2-phonon/qwen4-35b-a3b-nvfp4-v2.phonon
+PACK=qwen4-35b-a3b-nvfp4-v3-phonon/qwen4-35b-a3b-nvfp4-v3.phonon
 ./bin/phonon run --model $PACK "Explain what a phonon is."
 ./bin/phonon chat --model $PACK --max-tokens 256
 ./bin/phonon serve --model $PACK --port 8080 --context 131072 --thinking on  # or --thinking off / PHONON_THINKING=off
 ```
 
-The source checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (Apache 2.0). Weights are not in this repository. The converted format v2 pack is 31.27 GiB (including the DFlash 2 drafter) and is available ready-made on [Hugging Face](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v2-phonon).
+The source checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (Apache 2.0). Weights are not in this repository. The converted format v3 pack is 31.27 GiB (including the DFlash 2 drafter and the embedded expert hotness profile) and is available ready-made on [Hugging Face](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v3-phonon); the [format v2 pack](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v2-phonon) remains available for Phonon versions before 2.3.0.
 
 ### OpenAI-compatible server (`phonon serve`)
 
