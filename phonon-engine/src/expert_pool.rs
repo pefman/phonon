@@ -40,6 +40,271 @@ pub(crate) fn should_enable_lru_mirror(
     !ram_capped && ram_experts > 0 && cuda_available && !env_no_lru
 }
 
+/// Slab sizes (bytes) of the bounded THP pinned arena for `total_arena_experts`.
+fn pinned_arena_slab_sizes(total_arena_experts: usize, stride: usize) -> Vec<usize> {
+    let thp_per_slab = experts_per_slab(stride, MAX_PINNED_THP_SLAB_BYTES);
+    let mut sizes = Vec::new();
+    let mut left = total_arena_experts;
+    while left > 0 {
+        let n = left.min(thp_per_slab);
+        sizes.push(n * stride);
+        left -= n;
+    }
+    sizes
+}
+
+/// Anonymous THP mapping whose pages have been faulted in, but which is not yet
+/// registered with CUDA. Faulting is the slow part of pinned allocation; doing it
+/// early on a background thread does not touch CUDA, so the later tier plan sees
+/// the same free VRAM as without preallocation (mapped pinned registration costs
+/// about 2 MiB of VRAM per GiB, which would otherwise shift a few experts).
+struct PrefaultedThp {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for PrefaultedThp {}
+
+impl PrefaultedThp {
+    fn allocate(bytes: usize, threads: usize) -> Option<Self> {
+        if bytes == 0 {
+            return None;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::madvise(ptr, bytes, libc::MADV_HUGEPAGE);
+        }
+        let this = Self {
+            ptr: ptr as *mut u8,
+            len: bytes,
+        };
+        // Touch one byte per 2 MiB huge page so the kernel allocates THP pages now.
+        const HUGE: usize = 2 * 1024 * 1024;
+        let base = ptr as usize;
+        let threads = threads.max(1);
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                scope.spawn(move || {
+                    let mut off = t * HUGE;
+                    while off < bytes {
+                        unsafe {
+                            std::ptr::write_volatile((base + off) as *mut u8, 0);
+                        }
+                        off += threads * HUGE;
+                    }
+                });
+            }
+        });
+        Some(this)
+    }
+
+    /// Register with CUDA and hand ownership to a `PinnedBuf`.
+    fn register(self) -> Result<PinnedBuf, ()> {
+        let ptr = self.ptr;
+        let len = self.len;
+        std::mem::forget(self);
+        unsafe { phonon_kernels::register_prefaulted_thp(ptr, len) }.map_err(|_| ())
+    }
+}
+
+impl Drop for PrefaultedThp {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+/// Pinned expert arena prepared on a background thread early in startup, so the
+/// page-fault cost of the ~17 GiB arena overlaps pack parsing, dense upload and
+/// drafter setup. Used only when the tier plan ends up needing exactly the
+/// predicted arena; otherwise the mappings are dropped and the pool allocates
+/// as before.
+pub struct PinnedArenaPrealloc {
+    predicted_experts: usize,
+    stride: usize,
+    handle: Option<std::thread::JoinHandle<Option<Vec<PrefaultedThp>>>>,
+}
+
+impl PinnedArenaPrealloc {
+    pub fn predicted_experts(&self) -> usize {
+        self.predicted_experts
+    }
+
+    /// Decide whether the pinned arena can be predicted safely before the tier
+    /// plan exists, and if so start preparing it in the background.
+    ///
+    /// The prediction is "the arena holds every expert", which is true when:
+    /// - pinned RAM is not capped (no --max-ram, memlock not clamping, host RAM
+    ///   above 24 GiB), so the LRU mirrors of VRAM experts are allocated too and
+    ///   RAM + mirrors = all experts when nothing spills to SSD;
+    /// - the RAM budget can hold every expert, so nothing spills to SSD;
+    /// - at least one expert cannot fit in VRAM even if all of VRAM were free,
+    ///   so RAM-tier experts exist and the mirrors are enabled.
+    /// Any override of expert counts, disabled LRU, or `--calibrate` disables it.
+    pub fn start_if_predictable(
+        weights: &EngineWeights,
+        layout: &ExpertSlotLayout,
+        dims: &crate::tiering::ModelMemDims,
+        opts: &crate::tiering::TierOpts,
+        upload_dense_to_vram: bool,
+    ) -> Option<Self> {
+        if std::env::var("PHONON_PINNED_PREALLOC").ok().as_deref() == Some("0") {
+            return None;
+        }
+        if !upload_dense_to_vram || !has_cuda() {
+            return None;
+        }
+        if opts.calibrate
+            || opts.max_ram_mib.is_some()
+            || opts.vram_experts.is_some()
+            || opts.ram_experts.is_some()
+        {
+            return None;
+        }
+        if std::env::var("PHONON_NO_LRU_CACHE").ok().as_deref() == Some("1") {
+            return None;
+        }
+        let stride = layout.stride_bytes;
+        let total_experts = dims.total_experts();
+        if stride == 0 || total_experts == 0 {
+            return None;
+        }
+        let _ = weights;
+
+        let (_vram_free, vram_total) = mem_get_info().ok()?;
+        let vram_cap = opts
+            .max_vram_mib
+            .map(|mib| (mib * MIB).min(vram_total))
+            .unwrap_or(vram_total);
+        // Upper bound on VRAM experts: all of (capped) VRAM divided by stride.
+        // If even that is below the expert count, some experts land in RAM.
+        if vram_cap / stride >= total_experts {
+            return None;
+        }
+
+        let probe = crate::tiering::SystemMemoryProbe::probe_linux(0, 0, 0);
+        let effective_ram_total = probe.ram_total_bytes;
+        if effective_ram_total <= 24 * 1024 * MIB {
+            return None;
+        }
+        let ram_reserve_bytes = opts
+            .ram_reserve_mib
+            .map(|mib| mib * MIB)
+            .unwrap_or_else(|| (4096 * MIB).min(effective_ram_total / 4));
+        let ram_after_reserve = probe
+            .ram_available_bytes
+            .saturating_sub(dims.host_baseline_bytes)
+            .saturating_sub(ram_reserve_bytes);
+        let ram_for_experts = ram_after_reserve;
+        if let Some(limit) = probe.memlock_limit_bytes {
+            let usable_limit = limit.saturating_sub(64 * MIB);
+            if ram_for_experts > usable_limit {
+                // Memlock clamps pinned RAM: the plan sets ram_capped and skips mirrors.
+                return None;
+            }
+        }
+        let all_expert_bytes = total_experts.saturating_mul(stride);
+        // RAM experts plus their mirrors never exceed all experts; require the
+        // budget to hold every expert so no expert spills to SSD. Keep a margin
+        // for memory the process itself uses before planning.
+        let margin = 1024 * MIB;
+        if ram_for_experts < all_expert_bytes.saturating_add(margin) {
+            return None;
+        }
+
+        let sizes = pinned_arena_slab_sizes(total_experts, stride);
+        let startup_timing = std::env::var("PHONON_STARTUP_TIMING").ok().as_deref() == Some("1");
+        let handle = std::thread::Builder::new()
+            .name("phonon-pinned-prealloc".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let mut slabs = Vec::with_capacity(sizes.len());
+                // Fault slabs one after another; a few threads per slab keep the
+                // page allocator busy without starving the loading thread.
+                for bytes in sizes {
+                    slabs.push(PrefaultedThp::allocate(bytes, 4)?);
+                }
+                if startup_timing {
+                    eprintln!(
+                        "tiering timing: pinned_prealloc background prefault {} slabs in {:.1} ms",
+                        slabs.len(),
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                Some(slabs)
+            })
+            .ok()?;
+        Some(Self {
+            predicted_experts: total_experts,
+            stride,
+            handle: Some(handle),
+        })
+    }
+
+    /// Join the background thread and, if the arena this build needs is exactly
+    /// the predicted one, register the mappings and return pinned slabs.
+    fn take_if_matches(
+        mut self,
+        total_arena_experts: usize,
+        stride: usize,
+    ) -> Option<Vec<PinnedBuf>> {
+        let handle = self.handle.take()?;
+        let slabs = handle.join().ok()??;
+        if total_arena_experts != self.predicted_experts || stride != self.stride {
+            return None;
+        }
+        let sizes = pinned_arena_slab_sizes(total_arena_experts, stride);
+        if slabs.len() != sizes.len()
+            || slabs.iter().zip(sizes.iter()).any(|(s, &n)| s.len != n)
+        {
+            return None;
+        }
+        let t0 = Instant::now();
+        let mut pinned = Vec::with_capacity(slabs.len());
+        for slab in slabs {
+            match slab.register() {
+                Ok(buf) => pinned.push(buf),
+                // Registration failed (the mapping is already released); drop the
+                // rest and let the normal allocation path run.
+                Err(()) => return None,
+            }
+        }
+        if std::env::var("PHONON_STARTUP_TIMING").ok().as_deref() == Some("1") {
+            eprintln!(
+                "tiering timing: pinned_prealloc register {} slabs in {:.1} ms",
+                pinned.len(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Some(pinned)
+    }
+}
+
+impl Drop for PinnedArenaPrealloc {
+    fn drop(&mut self) {
+        // Join so a startup error does not leave a thread faulting memory.
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Physical storage location of one (layer, expert) pair.
 #[derive(Debug, Clone, Copy)]
 pub enum ExpertLoc {
@@ -358,6 +623,18 @@ impl ExpertPool {
         plan: &TierPlan,
         layout: ExpertSlotLayout,
     ) -> EngineResult<Self> {
+        Self::build_with_prealloc(weights, plan, layout, None)
+    }
+
+    /// Like [`Self::build`], but reuse pinned arena slabs that a background
+    /// preallocation started earlier in startup, when they match exactly what
+    /// this build would allocate.
+    pub fn build_with_prealloc(
+        weights: &EngineWeights,
+        plan: &TierPlan,
+        layout: ExpertSlotLayout,
+        prealloc: Option<PinnedArenaPrealloc>,
+    ) -> EngineResult<Self> {
         let stride = layout.stride_bytes;
         let per_slab = experts_per_slab(stride, EXPERT_SLAB_TARGET_BYTES);
         let num_threads = std::thread::available_parallelism()
@@ -513,6 +790,24 @@ impl ExpertPool {
             vec![vec![None; plan.experts_per_layer]; plan.num_layers];
 
         let t_ram_alloc = Instant::now();
+        // Slabs prepared earlier on a background thread, used only if they are
+        // exactly the slabs the loop below would allocate.
+        let mut prealloc_slabs: Option<Vec<PinnedBuf>> = None;
+        if let Some(pre) = prealloc {
+            let t_wait = Instant::now();
+            let predicted = pre.predicted_experts();
+            let taken = pre.take_if_matches(total_arena_experts, stride);
+            if startup_timing {
+                eprintln!(
+                    "tiering timing: pinned_prealloc={} predicted={} arena={} wait {:.1} ms",
+                    if taken.is_some() { "used" } else { "discarded" },
+                    predicted,
+                    total_arena_experts,
+                    t_wait.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            prealloc_slabs = taken;
+        }
         if total_arena_experts > 0 && has_cuda() {
             let mut arena_entries: Vec<(bool, usize, usize)> =
                 Vec::with_capacity(total_arena_experts);
@@ -541,7 +836,17 @@ impl ExpertPool {
                     continue;
                 }
                 let slab_bytes = chunk.len() * stride;
-                match alloc_pinned_thp_bytes(slab_bytes) {
+                let pre_slab = match prealloc_slabs.as_mut() {
+                    Some(v) if !v.is_empty() => Some(v.remove(0)),
+                    _ => None,
+                };
+                let alloc_result = match pre_slab {
+                    Some(slab) if slab.len_bytes() == slab_bytes => Ok(slab),
+                    // Size mismatch cannot happen when take_if_matches agreed;
+                    // fall back to a fresh allocation if it ever does.
+                    _ => alloc_pinned_thp_bytes(slab_bytes),
+                };
+                match alloc_result {
                     Ok(slab) => {
                         let slab_idx = ram_slabs.len();
                         for (i, &(is_ram, l, e)) in chunk.iter().enumerate() {

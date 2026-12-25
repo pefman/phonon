@@ -339,13 +339,17 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-    let tok = match Tok::load(&tokenizer) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("phonon-server: failed to load tokenizer: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    // Check the tokenizer file exists up front, but leave the parse to the engine,
+    // which loads it on a background thread; the server picks it up afterwards.
+    if !tokenizer.join("tokenizer.json").is_file()
+        && !tokenizer.join("tokenizer-compat/tokenizer.json").is_file()
+    {
+        eprintln!(
+            "phonon-server: failed to load tokenizer: tokenizer.json not found under {}",
+            tokenizer.display()
+        );
+        return ExitCode::FAILURE;
+    }
 
     eprintln!(
         "phonon-server: loading {} (kv={:?}, context={}, thinking={}, max_running={})...",
@@ -383,6 +387,13 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
     let progress =
         crate::progress::Progress::new(progress_mode.unwrap_or_else(crate::progress::auto_enabled));
     let addr: SocketAddr = format!("{host}:{port}").parse().expect("valid host:port");
+    let tok = match Tok::load(&tokenizer) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("phonon-server: failed to load tokenizer: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let state = AppState::with_options(engine, tok, model_id, default_thinking, progress);
     let app = build_router(state);
 

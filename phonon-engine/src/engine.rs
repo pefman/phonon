@@ -322,16 +322,37 @@ impl Engine {
         tokenizer_dir: Option<&Path>,
         opts: EngineOpts,
     ) -> EngineResult<Self> {
+        let t_dbg = Instant::now();
+        let dbg = std::env::var("PHONON_STARTUP_TIMING").ok().as_deref() == Some("1");
+        macro_rules! dbg_mark {
+            ($name:expr) => {
+                if dbg {
+                    eprintln!("load timing: {} at {:.1} ms", $name, t_dbg.elapsed().as_secs_f64() * 1000.0);
+                }
+            };
+        }
         let reg = Registry::build();
         let placement = PlacementOpts {
             kv_mode: opts.kv_mode,
             mlock_host: opts.mlock_host,
         };
         let weights = EngineWeights::open(pack_path, &placement)?;
+        dbg_mark!("pack open");
         weights.advise_willneed_section("dense");
         weights.advise_willneed_section("drafter");
-        let tok = match tokenizer_dir {
-            Some(dir) => Some(Tok::load(dir)?),
+        // Load the tokenizer on a background thread; it is only needed once the
+        // engine is built (and by the optional --calibrate pass), so its parse
+        // overlaps weight upload and expert loading.
+        let tok_loader = tokenizer_dir.map(|dir| {
+            let dir = dir.to_path_buf();
+            std::thread::Builder::new()
+                .name("phonon-tokenizer-load".into())
+                .spawn(move || Tok::load(&dir))
+        });
+        let tok_loader = match tok_loader {
+            Some(Ok(h)) => Some(Ok(h)),
+            // Could not spawn: load inline later.
+            Some(Err(_)) => Some(Err(tokenizer_dir.unwrap().to_path_buf())),
             None => None,
         };
 
@@ -418,9 +439,28 @@ impl Engine {
             )?;
         }
 
+        // Start the pinned expert arena allocation in the background so it overlaps
+        // dense upload, drafter setup and tier planning. Skipped unless the arena
+        // size can be predicted safely (see PinnedArenaPrealloc).
+        let pinned_prealloc = crate::expert_pool::PinnedArenaPrealloc::start_if_predictable(
+            &weights,
+            &layout_pre,
+            &ModelMemDims {
+                num_layers: reg.dims.num_layers,
+                experts_per_layer: reg.dims.num_experts,
+                expert_stride_bytes: layout_pre.stride_bytes,
+                kv_vram_budget_bytes: total_kv_budget,
+                host_baseline_bytes: 1350 * MIB,
+                ngram_section_bytes: weights.ngram_section_bytes(),
+            },
+            &opts.tier,
+            opts.upload_dense_to_vram,
+        );
+
         let mut vram_mats = HashMap::new();
         let mut f32_weights = HashMap::new();
         let mut dense_vram_bytes = 0usize;
+        dbg_mark!("prealloc start");
 
         // Pre-decode small 1D/HC/conv weights to f32, and upload large 2D BF16 projections to VRAM.
         for name in reg.all_named_tensors() {
@@ -753,6 +793,7 @@ impl Engine {
                 .map_err(|e| EngineError::Cuda(e.to_string()))?;
         }
 
+        dbg_mark!("dense+attn uploaded");
         let ngram_info = weights
             .ngram_info()
             .ok_or_else(|| EngineError::Invalid("missing ngram header info".into()))?
@@ -770,6 +811,7 @@ impl Engine {
         };
 
         // Optional DFlash 2 parallel block speculative drafter (Format v2 drafter section).
+        dbg_mark!("before drafter");
         let mut dflash_runtime: Option<DFlash2Runtime> = None;
         let mut dflash_total_vram_bytes: usize = 0;
         let want_dflash = match opts.dflash {
@@ -895,6 +937,7 @@ impl Engine {
         }
 
         let initial_profile: Option<ExpertProfile> = if let Some(ref p) = opts.tier.expert_profile {
+            dbg_mark!("drafter+probe+kv done");
             Some(ExpertProfile::load(p)?)
         } else if !opts.tier.calibrate && std::env::var_os("PHONON_NO_SIDECAR_PROFILE").is_none() {
             let mut sidecar = pack_path.as_os_str().to_os_string();
@@ -957,7 +1000,14 @@ impl Engine {
         let mut engine = Self {
             reg,
             weights,
-            tok,
+            tok: match tok_loader {
+                Some(Ok(h)) => Some(
+                    h.join()
+                        .map_err(|_| EngineError::Invalid("tokenizer loader thread panicked".into()))??,
+                ),
+                Some(Err(dir)) => Some(Tok::load(&dir)?),
+                None => None,
+            },
             opts,
             vram_mats,
             f32_weights,
@@ -1045,6 +1095,7 @@ impl Engine {
 
         // Plan 3-tier placement and build permanent ExpertPool + NgramStore.
         let tier_plan = if engine.opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
+            dbg_mark!("before plan");
             plan_tiers(&probe, &dims, &engine.opts.tier, final_profile.as_ref())?
         } else {
             // Host-only / non-CUDA build: all experts in SSD/mmap, ngram in Ram.
@@ -1058,7 +1109,13 @@ impl Engine {
         };
 
         let expert_pool = if engine.opts.upload_dense_to_vram && phonon_kernels::has_cuda() {
-            Some(ExpertPool::build(&engine.weights, &tier_plan, layout)?)
+            dbg_mark!("plan done");
+            Some(ExpertPool::build_with_prealloc(
+                &engine.weights,
+                &tier_plan,
+                layout,
+                pinned_prealloc,
+            )?)
         } else {
             None
         };

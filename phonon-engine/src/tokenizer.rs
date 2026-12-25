@@ -53,8 +53,24 @@ impl Tok {
                 tokenizer_dir.display()
             )));
         };
+        // The server loads the tokenizer once before the engine and the engine loads
+        // it again; reuse the first load when the same file is requested again.
+        static CACHE: std::sync::Mutex<Option<(std::path::PathBuf, Tokenizer)>> =
+            std::sync::Mutex::new(None);
+        let key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+        if let Ok(cache) = CACHE.lock()
+            && let Some((cached_key, cached)) = cache.as_ref()
+            && *cached_key == key
+        {
+            return Ok(Self {
+                inner: cached.clone(),
+            });
+        }
         let inner = tokenizers::from_file(&file)
             .map_err(|e| EngineError::Tokenizer(format!("load {}: {e}", file.display())))?;
+        if let Ok(mut cache) = CACHE.lock() {
+            *cache = Some((key, inner.clone()));
+        }
         Ok(Self { inner })
     }
 
