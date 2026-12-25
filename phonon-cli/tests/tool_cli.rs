@@ -248,3 +248,84 @@ fn convert_explicit_v1_profile() {
     let v = run(&["verify", out.to_str().unwrap()]);
     assert!(v.ok, "verify v1 failed: {}", v.stderr);
 }
+
+#[test]
+fn repack_v2_to_v3_and_convert_v3_synthetic() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model");
+    build_synthetic_model(&model).unwrap();
+    let v2 = dir.path().join("syn-v2.phonon");
+    let v3_repack = dir.path().join("syn-v3-repack.phonon");
+    let v3_convert = dir.path().join("syn-v3-convert.phonon");
+    let prof_path = dir.path().join("profile.json");
+
+    // Build v2 pack first.
+    let c2 = run(&["convert", model.to_str().unwrap(), v2.to_str().unwrap()]);
+    assert!(c2.ok, "v2 convert failed: {}", c2.stderr);
+
+    // Write a matching 2x4 profile JSON (synthetic model has 1 layer, 2 experts; 2x4 covers it).
+    std::fs::write(
+        &prof_path,
+        r#"{"layers":2,"experts_per_layer":4,"counts":[[10,20,30,40],[5,15,25,35]]}"#, 
+    )
+    .unwrap();
+
+    // Repack v2 -> v3 with embedded profile.
+    let rp = run(&[
+        "repack",
+        v2.to_str().unwrap(),
+        v3_repack.to_str().unwrap(),
+        "--to",
+        "v3",
+        "--expert-profile",
+        prof_path.to_str().unwrap(),
+        "--profile-tokens",
+        "22",
+        "--profile-mix",
+        "synthetic test",
+    ]);
+    assert!(rp.ok, "repack failed: {}", rp.stderr);
+    assert!(rp.stdout.contains("profile=embedded"), "got: {}", rp.stdout);
+
+    // Inspect & verify the repacked v3 file.
+    let insp = run(&["inspect", v3_repack.to_str().unwrap()]);
+    assert!(insp.ok, "inspect failed: {}", insp.stderr);
+    assert!(insp.stdout.contains("version: 3"), "{}", insp.stdout);
+    assert!(insp.stdout.contains("profile: 2x4 (180 hits, 22 tokens"), "{}", insp.stdout);
+
+    let ver = run(&["verify", v3_repack.to_str().unwrap()]);
+    assert!(ver.ok, "verify failed: {}", ver.stderr);
+
+    // Confirm section hashes match v2 byte-for-byte via inspect --json.
+    let j2 = run(&["inspect", "--json", v2.to_str().unwrap()]);
+    let j3 = run(&["inspect", "--json", v3_repack.to_str().unwrap()]);
+    assert!(j2.ok && j3.ok);
+    let v2_hdr: serde_json::Value = serde_json::from_str(&j2.stdout).unwrap();
+    let v3_hdr: serde_json::Value = serde_json::from_str(&j3.stdout).unwrap();
+    assert_eq!(v2_hdr["version"], 2);
+    assert_eq!(v3_hdr["version"], 3);
+    assert_ne!(v2_hdr["pack_id"], v3_hdr["pack_id"]);
+    let s2s = v2_hdr["sections"].as_array().unwrap();
+    let s3s = v3_hdr["sections"].as_array().unwrap();
+    assert_eq!(s2s.len(), s3s.len());
+    for (s2, s3) in s2s.iter().zip(s3s.iter()) {
+        assert_eq!(s2["name"], s3["name"]);
+        assert_eq!(s2["size"], s3["size"]);
+        assert_eq!(s2["blake3"], s3["blake3"]);
+        assert_eq!(s2["sha256"], s3["sha256"]);
+    }
+
+    // Also test direct `phonon convert --profile v3 --expert-profile`.
+    let c3 = run(&[
+        "convert",
+        model.to_str().unwrap(),
+        v3_convert.to_str().unwrap(),
+        "--profile",
+        "v3",
+        "--expert-profile",
+        prof_path.to_str().unwrap(),
+    ]);
+    assert!(c3.ok, "v3 convert failed: {}", c3.stderr);
+    let v3_check = run(&["verify", v3_convert.to_str().unwrap()]);
+    assert!(v3_check.ok, "v3 convert verify failed: {}", v3_check.stderr);
+}

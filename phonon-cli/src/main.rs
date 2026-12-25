@@ -1,4 +1,4 @@
-//! `phonon`: the single Phonon program. Subcommands: serve, chat, run, convert, inspect,
+//! `phonon`: the single Phonon program. Subcommands: serve, chat, run, convert, repack, inspect,
 //! verify and card.
 
 use std::io::{self, BufRead, Write};
@@ -346,6 +346,7 @@ Commands:
   chat      Line-based raw-prompt REPL           phonon chat --model <PATH> [FLAGS]
   run       One-shot greedy generation           phonon run --model <PATH> [FLAGS] <prompt>
   convert   Build a .phonon pack from safetensors
+  repack    Repack an existing .phonon pack to Format v3
   inspect   Show a pack's header and tensors
   verify    Check a pack's hashes and sample experts
   card      Write a pack's quality card
@@ -453,7 +454,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         "serve" => return phonon_server::cli::cli_main(rest, "phonon serve"),
-        "convert" | "inspect" | "verify" | "card" => return phonon_tool::main_with(&raw),
+        "convert" | "repack" | "inspect" | "verify" | "card" => return phonon_tool::main_with(&raw),
         "chat" => chat_args(&rest),
         "run" => run_args(&rest),
         other => {

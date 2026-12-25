@@ -40,7 +40,7 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.
 
 ## What you can run
 
-Linux. Rust. Everything runs through one program, `phonon`, with the subcommands `serve`, `chat`, `run`, `convert`, `inspect`, `verify` and `card` (`phonon --help`). The converter is host-only. GPU tests need CUDA and an sm_120 card (RTX 50-series).
+Linux. Rust. Everything runs through one program, `phonon`, with the subcommands `serve`, `chat`, `run`, `convert`, `repack`, `inspect`, `verify` and `card` (`phonon --help`). The converter is host-only. GPU tests need CUDA and an sm_120 card (RTX 50-series).
 
 ```bash
 cargo install --path phonon-cli --root .
@@ -50,6 +50,9 @@ cargo install --path phonon-cli --root .
 ./bin/phonon inspect qwen4-35b-a3b-nvfp4-v2.phonon
 ./bin/phonon verify qwen4-35b-a3b-nvfp4-v2.phonon --sample 8
 ./bin/phonon card qwen4-35b-a3b-nvfp4-v2.phonon        # quality card (also written by convert)
+
+# Repack an existing v2 pack to Format v3 with an embedded expert hotness profile (byte-for-byte section copy)
+./bin/phonon repack qwen4-35b-a3b-nvfp4-v2.phonon qwen4-35b-a3b-nvfp4-v3.phonon --to v3 --expert-profile <profile.json>
 
 # Run one-shot generation, interactive REPL, or OpenAI-compatible server (--model is required;
 # --tokenizer defaults to the pack's directory and is only needed if tokenizer.json lives elsewhere)
@@ -72,7 +75,8 @@ The source checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/n
 - [docs/BUILD.md](docs/BUILD.md): requirements, building, tests, converting a pack, the quality card
 - [docs/RUN.md](docs/RUN.md): server and CLI flags, environment overrides, using Phonon with pi and opencode
 - [docs/TIERING.md](docs/TIERING.md): the VRAM / RAM / SSD memory policy, overrides, `--calibrate`, the support floor
-- [docs/spec/phonon-format-v2.md](docs/spec/phonon-format-v2.md): the Phonon format v2 spec (current)
+- [docs/spec/phonon-format-v3.md](docs/spec/phonon-format-v3.md): the Phonon format v3 spec (embedded expert hotness profile)
+- [docs/spec/phonon-format-v2.md](docs/spec/phonon-format-v2.md): the Phonon format v2 spec
 - [docs/spec/phonon-format-v1.md](docs/spec/phonon-format-v1.md): the Phonon format v1 spec (retired)
 
 ### Contributing
@@ -90,7 +94,7 @@ The source checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/n
 - **Measured speed.** Each version appends a benchmark log under [docs/benchmarks/](docs/benchmarks/). Each optimization ships with the delta it actually measured.
 - **DFlash 2 speculative decoding, on by default.** On Format v2 packs a small bundled drafter proposes 4 tokens at a time and the model checks them in one pass. Greedy output is identical to normal decoding, and it switches back to one-token decoding when guessing does not pay off. `--dflash off` disables it.
 - **Prompt-prefix caching, fast mode on by default.** Consecutive turns that share a prompt prefix restore the saved recurrent and KV state from pinned host RAM and prefill only the newly added tokens. `--prefix-cache fast` (default) snapshots at chunk boundaries, prompt ends, and after replies for minimum follow-up TTFT; `--prefix-cache exact` restricts restores to chunk boundaries for bit-identical cold parity; `--prefix-cache off` disables it.
-- **One open format at runtime.** The engine reads `.phonon` packs only. Safetensors is an import source. There is no GGUF runtime. The current spec is [docs/spec/phonon-format-v2.md](docs/spec/phonon-format-v2.md) (CC-BY-4.0): sectioned, dual-hash (BLAKE3 and SHA-256), expert-aware.
+- **One open format at runtime.** The engine reads `.phonon` packs only. Safetensors is an import source. There is no GGUF runtime. The current specs are [docs/spec/phonon-format-v3.md](docs/spec/phonon-format-v3.md) and [docs/spec/phonon-format-v2.md](docs/spec/phonon-format-v2.md) (CC-BY-4.0): sectioned, dual-hash (BLAKE3 and SHA-256), expert-aware; v1, v2, and v3 packs remain readable.
 
 Text only, one GPU, Linux only.
 

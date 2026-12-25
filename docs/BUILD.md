@@ -27,7 +27,7 @@ This builds in release mode and installs `./bin/phonon`, the one program you nee
 |---|---|
 | `phonon serve` | OpenAI-compatible HTTP server ([RUN.md](RUN.md)) |
 | `phonon chat` / `phonon run` | Raw-prompt REPL and one-shot generation ([RUN.md](RUN.md)) |
-| `phonon convert` / `inspect` / `verify` / `card` | Build, inspect and check `.phonon` packs |
+| `phonon convert` / `repack` / `inspect` / `verify` / `card` | Build, repack, inspect and check `.phonon` packs |
 
 Plus `xtask` (golden suite and benchmarks, see [BENCHMARKING.md](BENCHMARKING.md)).
 
@@ -50,7 +50,13 @@ Either download the ready-made pack (see the README quick start), or convert the
 ./bin/phonon verify  qwen4-35b-a3b-nvfp4.phonon --sample 8
 ```
 
-`phonon convert` verifies the fresh pack and writes its quality card next to it (see below). Conversion is deterministic: the same source produces byte-identical packs. The format is specified in [spec/phonon-format-v1.md](spec/phonon-format-v1.md).
+`phonon convert` verifies the fresh pack and writes its quality card next to it (see below). Conversion is deterministic: the same source produces byte-identical packs. The pack formats are specified in [spec/phonon-format-v3.md](spec/phonon-format-v3.md), [spec/phonon-format-v2.md](spec/phonon-format-v2.md), and [spec/phonon-format-v1.md](spec/phonon-format-v1.md). To build a Format v3 pack directly, pass `--profile v3` (and optionally `--expert-profile <path>`). To upgrade an existing v1 or v2 pack to Format v3 without re-quantizing:
+
+```bash
+./bin/phonon repack <in.phonon> <out-v3.phonon> --to v3 --expert-profile <profile.json>
+```
+
+`phonon repack` copies every weight section byte-for-byte, embeds the optional expert hotness profile in the v3 header, verifies that every section's BLAKE3 and SHA-256 digests match the input pack, and writes a quality card.
 
 ## Quality card
 

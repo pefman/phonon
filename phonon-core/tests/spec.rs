@@ -51,7 +51,8 @@ fn spec_frozen_header_parses() {
 
 #[test]
 fn spec_v2_exists_and_lists_codecs() {
-    assert_eq!(phonon_core::FORMAT_VERSION, 2);
+    assert_eq!(phonon_core::FORMAT_VERSION_V2, 2);
+    assert_eq!(phonon_core::FORMAT_VERSION, 3);
     let spec = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../docs/spec/phonon-format-v2.md"
@@ -60,5 +61,23 @@ fn spec_v2_exists_and_lists_codecs() {
     assert!(spec.contains("PHONONPKG1"));
     for id in ["260", "261", "262", "INT8_ROW", "FP8_E4M3_ROW", "IQ4_NL"] {
         assert!(spec.contains(id), "v2 spec must document {id}");
+    }
+}
+
+#[test]
+fn spec_v3_exists_and_documents_expert_profile() {
+    assert_eq!(phonon_core::FORMAT_VERSION_V3, 3);
+    assert!(phonon_core::is_supported_version(1));
+    assert!(phonon_core::is_supported_version(2));
+    assert!(phonon_core::is_supported_version(3));
+    assert!(!phonon_core::is_supported_version(0));
+    assert!(!phonon_core::is_supported_version(4));
+    let spec = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/spec/phonon-format-v3.md"
+    ))
+    .expect("docs/spec/phonon-format-v3.md must exist");
+    for needle in ["PHONONPKG1", "expert_profile", "blake3", "phonon repack"] {
+        assert!(spec.contains(needle), "v3 spec must document {needle}");
     }
 }

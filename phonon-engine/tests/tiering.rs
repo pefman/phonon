@@ -190,3 +190,80 @@ fn expert_profile_roundtrip_and_hotness_ranking() {
     assert_eq!(plan.tier_of(39, 255), ExpertTier::PinnedRam);
     assert_eq!(plan.tier_of(0, 0), ExpertTier::Ssd);
 }
+
+#[test]
+fn resolve_initial_profile_precedence() {
+    use phonon_core::{ExpertProfileCalibration, ExpertProfileHeader};
+    use phonon_engine::engine::resolve_initial_profile;
+    use phonon_engine::tiering::{ExpertProfile, TierOpts};
+
+    let dir = std::env::temp_dir().join(format!("phonon_prof_prec_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let pack_path = dir.join("model.phonon");
+    let sidecar_path = dir.join("model.phonon.profile.json");
+    let explicit_path = dir.join("explicit.profile.json");
+
+    let mut sidecar = ExpertProfile::new(2, 4);
+    sidecar.record(0, 0, 11);
+    sidecar.save(&sidecar_path).unwrap();
+
+    let mut explicit = ExpertProfile::new(2, 4);
+    explicit.record(0, 0, 99);
+    explicit.save(&explicit_path).unwrap();
+
+    let embedded = ExpertProfileHeader::new(
+        2,
+        4,
+        vec![vec![55, 0, 0, 0], vec![0, 0, 0, 0]],
+        ExpertProfileCalibration {
+            tokens: 10,
+            mix: "test".into(),
+            generator: "phonon 2.2.0".into(),
+        },
+    )
+    .unwrap();
+
+    // 1. Explicit --expert-profile wins over embedded and sidecar.
+    let mut opts = TierOpts::default();
+    opts.expert_profile = Some(explicit_path.clone());
+    let p = resolve_initial_profile(&pack_path, Some(&embedded), &opts, false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(p.count(0, 0), 99);
+
+    // 2. Embedded wins over sidecar.
+    opts.expert_profile = None;
+    let p = resolve_initial_profile(&pack_path, Some(&embedded), &opts, false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(p.count(0, 0), 55);
+
+    // 3. Embedded still loads when sidecar is disabled.
+    let p = resolve_initial_profile(&pack_path, Some(&embedded), &opts, false, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(p.count(0, 0), 55);
+
+    // 4. PHONON_NO_PACK_PROFILE falls through to sidecar.
+    let p = resolve_initial_profile(&pack_path, Some(&embedded), &opts, true, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(p.count(0, 0), 11);
+
+    // 5. Both disabled -> None.
+    assert!(
+        resolve_initial_profile(&pack_path, Some(&embedded), &opts, true, true)
+            .unwrap()
+            .is_none()
+    );
+
+    // 6. --calibrate skips both embedded and sidecar.
+    opts.calibrate = true;
+    assert!(
+        resolve_initial_profile(&pack_path, Some(&embedded), &opts, false, false)
+            .unwrap()
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

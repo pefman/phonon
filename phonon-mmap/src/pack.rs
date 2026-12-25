@@ -8,7 +8,8 @@ use phonon_core::SectionRecord;
 use phonon_core::TensorRecord;
 use phonon_core::header::Header;
 use phonon_core::{
-    FLAGS_V1, FORMAT_VERSION, HEADER_ALIGN, MAGIC, PhError, Result, SECTION_ALIGN, align_up,
+    FLAGS_V1, FORMAT_VERSION_V3, HEADER_ALIGN, MAGIC, PhError, Result, SECTION_ALIGN, align_up,
+    is_supported_version,
 };
 
 const MAX_HEADER_LEN: usize = 64 * 1024 * 1024; // generous; 60 MiB for 1.2k tensors
@@ -64,9 +65,8 @@ impl Pack {
             return Err(PhError::Magic);
         }
         let version = u32::from_le_bytes(mmap[10..14].try_into().unwrap());
-        // Readers accept N and N−1 (plain u32 compare — `as`-cast + `<` in one
-        // condition trips a rustc parse quirk; keep it simple).
-        if !(FORMAT_VERSION - 1..=FORMAT_VERSION).contains(&version) {
+        // Readers accept versions 1, 2, and 3.
+        if !is_supported_version(version) {
             return Err(PhError::Version { found: version });
         }
         let flags = u32::from_le_bytes(mmap[18..22].try_into().unwrap());
@@ -246,6 +246,29 @@ impl Pack {
             }
         }
 
+        // 3b. Structural & integrity check for optional embedded expert_profile (v3+).
+        if let Some(ref prof) = self.header.expert_profile {
+            if self.header.version < FORMAT_VERSION_V3 {
+                return Err(PhError::Config(format!(
+                    "expert_profile requires format version >= {FORMAT_VERSION_V3} (got {})",
+                    self.header.version
+                )));
+            }
+            prof.verify()?;
+            for e in &self.header.experts_layout {
+                if (e.layer as usize) >= prof.layers
+                    || (e.expert as usize) >= prof.experts_per_layer
+                {
+                    return Err(PhError::Bounds {
+                        what: format!(
+                            "expert {}/{} exceeds expert_profile dimensions {}x{}",
+                            e.layer, e.expert, prof.layers, prof.experts_per_layer
+                        ),
+                    });
+                }
+            }
+        }
+
         // 4. Byte-level canonical check: re-serializing the parsed header must
         //    reproduce the on-disk JSON extent exactly.
         let canon = self.header.canonical_json()?;
@@ -312,6 +335,7 @@ mod pack_id_tests {
             experts_layout: vec![],
             ngram: None,
             drafter: None,
+            expert_profile: None,
         };
         let mut w = PackWriter::create(&tmp, hdr).unwrap();
         w.finish().unwrap();

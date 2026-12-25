@@ -25,7 +25,8 @@ use phonon_core::header::{
     TensorRecord,
 };
 use phonon_core::{
-    FORMAT_VERSION, FORMAT_VERSION_V1, HEADER_ALIGN, PackWriter, PhError, Result, SECTION_ALIGN,
+    ExpertProfileHeader, FORMAT_VERSION_V1, FORMAT_VERSION_V2, FORMAT_VERSION_V3, HEADER_ALIGN,
+    PackWriter, PhError, Result, SECTION_ALIGN,
     align_up,
 };
 
@@ -50,6 +51,14 @@ pub enum SectionKind {
 pub enum PackProfile {
     V1,
     Compact,
+    V3,
+}
+
+impl PackProfile {
+    /// Returns true for compact quantization layouts (Format v2 and Format v3).
+    pub fn is_compact(self) -> bool {
+        matches!(self, PackProfile::Compact | PackProfile::V3)
+    }
 }
 
 /// Choose the Format v2 codec for a dense or MTP BF16 tensor by name and shape.
@@ -74,7 +83,7 @@ fn dense_record_meta(
     info: &crate::safetensors::TensorInfo,
     profile: PackProfile,
 ) -> (u16, String, usize) {
-    if profile == PackProfile::Compact && info.dtype == Dtype::BF16 {
+    if profile.is_compact() && info.dtype == Dtype::BF16 {
         match compact_dense_codec(name, &info.shape) {
             phonon_core::CODEC_INT8_ROW => (
                 phonon_core::CODEC_INT8_ROW,
@@ -330,6 +339,7 @@ pub struct Plan {
     pub drafter: Option<DrafterInfo>,
     /// Source directory for the optional drafter checkpoint (used by convert_plan).
     pub drafter_dir: Option<PathBuf>,
+    pub expert_profile: Option<ExpertProfileHeader>,
     /// Drafter tensor names in write order (prefixed drafter.).
     pub drafter_order: Vec<String>,
     /// Per (layer, expert) byte chunks for the experts section.
@@ -371,6 +381,28 @@ pub fn build_plan_with_options(
     profile: PackProfile,
     drafter_dir: Option<&Path>,
 ) -> Result<Plan> {
+    build_plan_with_v3_options(st, qc, slice, dense_subset, profile, drafter_dir, None)
+}
+
+/// Build a plan with an explicit pack profile, optional DFlash 2 drafter directory,
+/// and optional Format v3 embedded expert hotness profile.
+pub fn build_plan_with_v3_options(
+    st: &SafetensorsDir,
+    qc: &QuantConfig,
+    slice: Option<(u32, u32)>,
+    dense_subset: Option<&[String]>,
+    profile: PackProfile,
+    drafter_dir: Option<&Path>,
+    expert_profile: Option<ExpertProfileHeader>,
+) -> Result<Plan> {
+    if let Some(ref prof) = expert_profile {
+        if profile != PackProfile::V3 {
+            return Err(PhError::Config(
+                "--expert-profile requires --profile v3 (Format v3)".into(),
+            ));
+        }
+        prof.verify()?;
+    }
     let model = ModelInfo {
         arch: "Qwen4MoeForConditionalGeneration".to_string(),
         name: "nvidia/Qwen4-35B-A3B-NVFP4".to_string(),
@@ -429,7 +461,7 @@ pub fn build_plan_with_options(
     }
 
     // Format v2 (Compact) omits MTP weights entirely (future drafters live in an optional drafter section).
-    if profile == PackProfile::Compact {
+    if profile.is_compact() {
         mtp_names.clear();
         mtp_expert_names.clear();
     }
@@ -537,7 +569,7 @@ pub fn build_plan_with_options(
     let mut ngram_size: usize = 0;
     for n in &ngram_names {
         let info = st.tensor_info(n)?;
-        if profile == PackProfile::Compact {
+        if profile.is_compact() {
             ngram_size += info.shape[0] * iq4_nl_row_bytes(info.shape[1]);
         } else {
             ngram_size += info.len;
@@ -747,7 +779,7 @@ pub fn build_plan_with_options(
     let mut ngram_off: usize = 0;
     for name in &ngram_names {
         let info = st.tensor_info(name)?;
-        let (codec, dtype, size) = if profile == PackProfile::Compact {
+        let (codec, dtype, size) = if profile.is_compact() {
             (
                 phonon_core::CODEC_IQ4_NL,
                 "IQ4_NL".to_string(),
@@ -827,7 +859,13 @@ pub fn build_plan_with_options(
             codecs.insert(phonon_core::CODEC_INT8_ROW, "INT8_ROW".to_string());
             codecs.insert(phonon_core::CODEC_FP8_E4M3_ROW, "FP8_E4M3_ROW".to_string());
             codecs.insert(phonon_core::CODEC_IQ4_NL, "IQ4_NL".to_string());
-            FORMAT_VERSION
+            FORMAT_VERSION_V2
+        }
+        PackProfile::V3 => {
+            codecs.insert(phonon_core::CODEC_INT8_ROW, "INT8_ROW".to_string());
+            codecs.insert(phonon_core::CODEC_FP8_E4M3_ROW, "FP8_E4M3_ROW".to_string());
+            codecs.insert(phonon_core::CODEC_IQ4_NL, "IQ4_NL".to_string());
+            FORMAT_VERSION_V3
         }
     };
 
@@ -835,9 +873,9 @@ pub fn build_plan_with_options(
     let mut drafter_order: Vec<String> = Vec::new();
     let drafter_dir_buf = drafter_dir.map(|p| p.to_path_buf());
     if let Some(ddir) = drafter_dir {
-        if profile != PackProfile::Compact {
+        if !profile.is_compact() {
             return Err(PhError::Config(
-                "--drafter requires --profile compact (Format v2)".into(),
+                "--drafter requires --profile compact (v2) or v3".into(),
             ));
         }
         let dcfg = crate::dflash2::DFlash2Config::from_dir(ddir)?;
@@ -960,6 +998,7 @@ pub fn build_plan_with_options(
         drafter_dir: drafter_dir_buf,
         drafter_order,
         expert_chunks,
+        expert_profile,
     })
 }
 
@@ -1115,6 +1154,7 @@ pub fn header_from(plan: &Plan) -> Header {
         experts_layout: plan.experts_layout.clone(),
         ngram: plan.ngram.clone(),
         drafter: plan.drafter.clone(),
+        expert_profile: plan.expert_profile.clone(),
     }
 }
 

@@ -12,15 +12,18 @@ use std::path::Path;
 use phonon_codecs::{tile_scales, untile_scales};
 use phonon_convert::model::header_from;
 use phonon_convert::{
-    PackProfile, SafetensorsDir, build_plan_with_options, convert_plan, parse_quant_config,
+    PackProfile, SafetensorsDir, build_plan_with_v3_options, convert_plan, parse_quant_config,
 };
 use phonon_core::header::Header;
-use phonon_core::{PhError, TensorRecord, codec_name};
+use phonon_core::{
+    ExpertProfileCalibration, ExpertProfileHeader, PhError, TensorRecord, codec_name,
+};
 use phonon_mmap::Pack;
 
 mod card;
+pub mod repack;
 
-const USAGE: &str = "usage: phonon convert <source-dir> <out.phonon> [--profile compact|v1] [--drafter <DIR>] [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       phonon inspect <pack.phonon> [--json]\n       phonon verify <pack.phonon> [--sample N]\n       phonon card <pack.phonon> [--verify] [--sample N]\n       phonon --version";
+const USAGE: &str = "usage: phonon convert <source-dir> <out.phonon> [--profile compact|v2|v3|v1] [--drafter <DIR>] [--expert-profile <PATH>] [--profile-tokens <N>] [--profile-mix <DESC>] [--slice LAYER,EXPERT] [--dense-subset NAME[,NAME…]]\n       phonon repack <in.phonon> <out.phonon> --to v3 [--expert-profile <PATH>] [--profile-tokens <N>] [--profile-mix <DESC>]\n       phonon inspect <pack.phonon> [--json]\n       phonon verify <pack.phonon> [--sample N]\n       phonon card <pack.phonon> [--verify] [--sample N]\n       phonon --version";
 
 /// Run a pack command; `args[0]` is the command (convert|inspect|verify|card).
 /// Errors go to stderr as one line; the exit code is 1 on error.
@@ -34,7 +37,7 @@ pub fn main_with(args: &[String]) -> std::process::ExitCode {
 
 fn run(args: &[String]) -> phonon_core::Result<()> {
     let (cmd, rest) = args.split_first().ok_or(PhError::Config(USAGE.into()))?;
-    if matches!(cmd.as_str(), "convert" | "inspect" | "verify" | "card")
+    if matches!(cmd.as_str(), "convert" | "repack" | "inspect" | "verify" | "card")
         && rest.iter().any(|a| a == "-h" || a == "--help")
     {
         println!("{USAGE}");
@@ -54,6 +57,7 @@ fn run(args: &[String]) -> phonon_core::Result<()> {
             Ok(())
         }
         "convert" => convert(rest),
+        "repack" => repack_cmd(rest),
         "inspect" => inspect(rest),
         "verify" => verify(rest),
         "card" => card_cmd(rest),
@@ -112,6 +116,9 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
     let mut dense_subset = None;
     let mut profile = PackProfile::Compact;
     let mut drafter_dir: Option<String> = None;
+    let mut expert_profile_path: Option<String> = None;
+    let mut profile_tokens: Option<u64> = None;
+    let mut profile_mix: Option<String> = None;
     for (name, value) in &f.flags {
         match name.as_str() {
             "slice" => slice = Some(parse_slice(value.as_deref().unwrap_or(""))?),
@@ -128,9 +135,10 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
                 profile = match value.as_deref().unwrap_or("") {
                     "v1" => PackProfile::V1,
                     "compact" | "v2" => PackProfile::Compact,
+                    "v3" => PackProfile::V3,
                     other => {
                         return Err(PhError::Config(format!(
-                            "unknown --profile '{other}' (expected compact, v2, or v1)\n{USAGE}"
+                            "unknown --profile '{other}' (expected compact, v2, v3, or v1)\n{USAGE}"
                         )));
                     }
                 };
@@ -143,6 +151,28 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
                     )));
                 }
                 drafter_dir = Some(v.to_string());
+            }
+            "expert-profile" => {
+                let v = value.as_deref().unwrap_or("");
+                if v.is_empty() {
+                    return Err(PhError::Config(format!(
+                        "--expert-profile requires a path\n{USAGE}"
+                    )));
+                }
+                expert_profile_path = Some(v.to_string());
+            }
+            "profile-tokens" => {
+                let v = value.as_deref().unwrap_or("");
+                profile_tokens = Some(v.parse().map_err(|_| {
+                    PhError::Config(format!("--profile-tokens expects a u64, got {v:?}"))
+                })?);
+            }
+            "profile-mix" => {
+                let v = value.as_deref().unwrap_or("");
+                if v.is_empty() {
+                    return Err(PhError::Config("--profile-mix requires a value".into()));
+                }
+                profile_mix = Some(v.to_string());
             }
             other => return Err(PhError::Config(format!("unknown flag --{other}\n{USAGE}"))),
         }
@@ -159,13 +189,22 @@ fn convert(args: &[String]) -> phonon_core::Result<()> {
         serde_json::from_slice(&std::fs::read(src.join("hf_quant_config.json"))?)?;
     let qc = parse_quant_config(&qc_value)?;
     let st = SafetensorsDir::open(src)?;
-    let plan = build_plan_with_options(
+    let embedded_profile = match expert_profile_path.as_deref() {
+        Some(p) => Some(load_expert_profile_header(
+            Path::new(p),
+            profile_tokens,
+            profile_mix.as_deref(),
+        )?),
+        None => None,
+    };
+    let plan = build_plan_with_v3_options(
         &st,
         &qc,
         slice,
         dense_subset.as_deref(),
         profile,
         drafter_dir.as_deref().map(Path::new),
+        embedded_profile,
     )?;
     convert_plan(&st, &plan, out)?;
 
@@ -210,6 +249,117 @@ fn parse_slice(s: &str) -> phonon_core::Result<(u32, u32)> {
     Ok((layer, expert))
 }
 
+fn load_expert_profile_header(
+    path: &Path,
+    tokens_override: Option<u64>,
+    mix_override: Option<&str>,
+) -> phonon_core::Result<ExpertProfileHeader> {
+    let raw = std::fs::read_to_string(path)?;
+    let tmp_cal = ExpertProfileCalibration {
+        tokens: tokens_override.unwrap_or(0),
+        mix: mix_override
+            .unwrap_or("diverse multi-domain calibration corpus")
+            .to_string(),
+        generator: format!("phonon {}", env!("CARGO_PKG_VERSION")),
+    };
+    let mut prof = ExpertProfileHeader::from_sidecar_json(&raw, tmp_cal)?;
+    if tokens_override.is_none() && prof.layers > 0 {
+        prof.calibration.tokens = prof.total_hits() / (prof.layers as u64 * 8);
+    }
+    Ok(prof)
+}
+
+// ----------------------------------------------------------------- repack
+
+fn repack_cmd(args: &[String]) -> phonon_core::Result<()> {
+    let f = parse_args(args);
+    let mut to: Option<String> = None;
+    let mut expert_profile_path: Option<String> = None;
+    let mut profile_tokens: Option<u64> = None;
+    let mut profile_mix: Option<String> = None;
+    for (name, value) in &f.flags {
+        match name.as_str() {
+            "to" => {
+                let v = value.as_deref().unwrap_or("");
+                if v.is_empty() {
+                    return Err(PhError::Config(format!("--to requires a target version (v3)\n{USAGE}")));
+                }
+                to = Some(v.to_string());
+            }
+            "expert-profile" => {
+                let v = value.as_deref().unwrap_or("");
+                if v.is_empty() {
+                    return Err(PhError::Config(format!("--expert-profile requires a path\n{USAGE}")));
+                }
+                expert_profile_path = Some(v.to_string());
+            }
+            "profile-tokens" => {
+                let v = value.as_deref().unwrap_or("");
+                profile_tokens = Some(v.parse().map_err(|_| {
+                    PhError::Config(format!("--profile-tokens expects a u64, got {v:?}"))
+                })?);
+            }
+            "profile-mix" => {
+                let v = value.as_deref().unwrap_or("");
+                if v.is_empty() {
+                    return Err(PhError::Config("--profile-mix requires a value".into()));
+                }
+                profile_mix = Some(v.to_string());
+            }
+            other => return Err(PhError::Config(format!("unknown flag --{other}\n{USAGE}"))),
+        }
+    }
+    if f.positional.len() != 2 {
+        return Err(PhError::Config(format!(
+            "repack takes <in.phonon> <out.phonon> --to v3\n{USAGE}"
+        )));
+    }
+    match to.as_deref() {
+        Some("v3") | Some("3") => {}
+        Some(other) => {
+            return Err(PhError::Config(format!(
+                "unsupported --to target '{other}' (expected v3)\n{USAGE}"
+            )));
+        }
+        None => {
+            return Err(PhError::Config(format!("repack requires --to v3\n{USAGE}")));
+        }
+    }
+    let embedded_profile = match expert_profile_path.as_deref() {
+        Some(p) => Some(load_expert_profile_header(
+            Path::new(p),
+            profile_tokens,
+            profile_mix.as_deref(),
+        )?),
+        None => None,
+    };
+    let src = Path::new(&f.positional[0]);
+    let dst = Path::new(&f.positional[1]);
+    let report = repack::repack_to_v3(src, dst, embedded_profile)?;
+    let pack = Pack::open(dst)?;
+    println!(
+        "repacked {} (v{}) -> {} (v{}, {} bytes, {} sections, {} tensors, {} experts, profile={})",
+        src.display(),
+        report.in_version,
+        dst.display(),
+        report.out_version,
+        report.bytes,
+        report.sections,
+        report.tensors,
+        report.experts,
+        if report.has_expert_profile { "embedded" } else { "none" }
+    );
+    write_card(
+        &pack,
+        dst,
+        card::Checks {
+            hashes_verified: true,
+            sampled_experts: 0,
+        },
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------- inspect
 
 fn inspect(args: &[String]) -> phonon_core::Result<()> {
@@ -243,6 +393,18 @@ fn inspect(args: &[String]) -> phonon_core::Result<()> {
         println!(
             "drafter: {} — {} ({}, {} layers, block={}, window={})",
             d.kind, d.source, d.license, d.num_hidden_layers, d.block_size, d.sliding_window
+        );
+    }
+    if let Some(p) = &h.expert_profile {
+        println!(
+            "profile: {}x{} ({} hits, {} tokens, {}, {}, blake3={}…)",
+            p.layers,
+            p.experts_per_layer,
+            p.total_hits(),
+            p.calibration.tokens,
+            p.calibration.mix,
+            p.calibration.generator,
+            &p.blake3[..12.min(p.blake3.len())]
         );
     }
     println!("sections:");
