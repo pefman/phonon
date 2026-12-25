@@ -374,7 +374,12 @@ const VALUE_FLAGS: &[&str] = &[
     "--ngram-cache",
     "--expert-profile",
     "--save-expert-profile",
+    "--dflash",
+    "--dflash-block",
 ];
+
+/// Flags of `chat`/`run` that take no value.
+const BOOL_FLAGS: &[&str] = &["--calibrate", "-h", "--help", "-V", "--version"];
 
 /// `phonon run [FLAGS] <prompt>` -> v1.0 argument form `[FLAGS] run <prompt>`.
 pub fn run_args(rest: &[String]) -> Result<Vec<String>, String> {
@@ -389,6 +394,18 @@ pub fn run_args(rest: &[String]) -> Result<Vec<String>, String> {
         } else if a.starts_with('-') && a.len() > 1 {
             out.push(a.clone());
             i += 1;
+            // An unknown flag that takes a value (e.g. a serve-only flag such as
+            // "--thinking off"): keep its value with it so the value is not mistaken for
+            // the prompt and the parser reports "unknown flag" instead.
+            if !BOOL_FLAGS.contains(&a.as_str())
+                && !a.contains('=')
+                && rest
+                    .get(i)
+                    .is_some_and(|v| !(v.starts_with('-') && v.len() > 1))
+            {
+                out.push(rest[i].clone());
+                i += 1;
+            }
         } else {
             if prompt.is_some() {
                 return Err(format!("unexpected extra argument: {a} (quote the prompt)"));

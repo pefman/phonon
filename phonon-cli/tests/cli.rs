@@ -252,3 +252,111 @@ fn tokenizer_default_resolution_in_cli_and_serve() {
         "default lookup should find tokenizer.json next to model, got: {e}"
     );
 }
+
+#[test]
+fn run_value_flags_before_prompt() {
+    // Every value-taking flag of `run` must consume its value, so the prompt after it is
+    // still found. Parsing succeeds when the failure is the missing model file.
+    let valued: &[(&str, &str)] = &[
+        ("--tokenizer", "/nonexistent/tok"),
+        ("--max-tokens", "8"),
+        ("--context", "4096"),
+        ("--kv-cache", "bf16"),
+        ("--dflash", "off"),
+        ("--dflash", "on"),
+        ("--dflash-block", "6"),
+        ("--vram-reserve", "1G"),
+        ("--max-vram", "12G"),
+        ("--ram-reserve", "2G"),
+        ("--max-ram", "16G"),
+        ("--vram-experts", "8"),
+        ("--ram-experts", "8"),
+        ("--ngram-location", "ram"),
+        ("--ngram-cache", "64M"),
+        ("--expert-profile", "/nonexistent/p.json"),
+        ("--save-expert-profile", "/tmp/phonon-cli-test-profile.json"),
+    ];
+    for (flag, val) in valued {
+        let o = phonon(&[
+            "run",
+            "--model",
+            "/nonexistent/m.phonon",
+            flag,
+            val,
+            "hello",
+        ]);
+        let e = err(&o);
+        assert!(e.contains("model file not found"), "run {flag} {val}: {e}");
+    }
+    // Boolean flag right before the prompt.
+    let o = phonon(&[
+        "run",
+        "--model",
+        "/nonexistent/m.phonon",
+        "--calibrate",
+        "hello",
+    ]);
+    assert!(err(&o).contains("model file not found"), "{}", err(&o));
+    // All flags together, as in the reported case.
+    let o = phonon(&[
+        "run",
+        "--model",
+        "/nonexistent/m.phonon",
+        "--tokenizer",
+        "/nonexistent/tok",
+        "--dflash",
+        "off",
+        "hello",
+    ]);
+    assert!(err(&o).contains("model file not found"), "{}", err(&o));
+    // Invalid values are still rejected by the parser.
+    let o = phonon(&[
+        "run",
+        "--model",
+        "/nonexistent/m.phonon",
+        "--dflash",
+        "maybe",
+        "hello",
+    ]);
+    assert!(err(&o).contains("invalid --dflash"), "{}", err(&o));
+    let o = phonon(&[
+        "run",
+        "--model",
+        "/nonexistent/m.phonon",
+        "--dflash-block",
+        "3",
+        "hello",
+    ]);
+    assert!(err(&o).contains("invalid --dflash-block"), "{}", err(&o));
+    // Serve-only or unknown value flags report `unknown flag`, like `chat` does.
+    for (flag, val) in [
+        ("--prefix-cache", "off"),
+        ("--thinking", "off"),
+        ("--bogus", "x"),
+    ] {
+        let o = phonon(&[
+            "run",
+            "--model",
+            "/nonexistent/m.phonon",
+            flag,
+            val,
+            "hello",
+        ]);
+        assert!(
+            err(&o).contains(&format!("unknown flag: {flag}")),
+            "{flag}: {}",
+            err(&o)
+        );
+    }
+    // Two positional arguments are still an error.
+    let o = phonon(&[
+        "run",
+        "--model",
+        "/nonexistent/m.phonon",
+        "--dflash",
+        "off",
+        "a",
+        "b",
+    ]);
+    assert!(err(&o).contains("unexpected extra argument"), "{}", err(&o));
+}
