@@ -15,7 +15,10 @@ use std::path::Path;
 use crate::error::{PhError, Result};
 use crate::hash::DualHasher;
 use crate::header::Header;
-use crate::{FLAGS_V1, FORMAT_VERSION, HEADER_ALIGN, MAGIC, SECTION_ALIGN, align_up};
+use crate::{
+    FLAGS_V1, FORMAT_VERSION_V3, HEADER_ALIGN, MAGIC, SECTION_ALIGN, align_up,
+    is_supported_version,
+};
 
 const ZERO64: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const MAX_CONVERGE_ITERS: usize = 8;
@@ -50,10 +53,19 @@ impl PackWriter {
     /// resolved/overwritten here.
     pub fn create(path: &Path, header: Header) -> Result<Self> {
         let mut header = header;
-        if header.version < FORMAT_VERSION - 1 || header.version > FORMAT_VERSION {
+        if !is_supported_version(header.version) {
             return Err(PhError::Version {
                 found: header.version,
             });
+        }
+        if let Some(ref prof) = header.expert_profile {
+            if header.version < FORMAT_VERSION_V3 {
+                return Err(PhError::Config(format!(
+                    "expert_profile requires format version >= {FORMAT_VERSION_V3} (got {})",
+                    header.version
+                )));
+            }
+            prof.verify()?;
         }
         for s in &header.sections {
             if s.offset != 0 || s.blake3 != ZERO64 || s.sha256 != ZERO64 {

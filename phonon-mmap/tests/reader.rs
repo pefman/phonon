@@ -63,6 +63,7 @@ fn header_2_sections() -> Header {
         experts_layout: vec![],
         ngram: None,
         drafter: None,
+        expert_profile: None,
     }
 }
 
@@ -137,12 +138,12 @@ fn version_2_rejected() {
     let p = tmp_path("v2");
     build_pack(&p);
     let mut bytes = fs::read(&p).unwrap();
-    bytes[10..14].copy_from_slice(&3u32.to_le_bytes());
+    bytes[10..14].copy_from_slice(&4u32.to_le_bytes());
     fs::write(&p, &bytes).unwrap();
     let err = Pack::open(&p).unwrap_err();
     match err {
-        phonon_core::PhError::Version { found } => assert_eq!(found, 3),
-        other => panic!("expected Version{{found: 3}}, got {other:?}"),
+        phonon_core::PhError::Version { found } => assert_eq!(found, 4),
+        other => panic!("expected Version{{found: 4}}, got {other:?}"),
     }
     fs::remove_file(&p).ok();
 }
@@ -240,4 +241,54 @@ fn extension_warning_for_non_phonon_names() {
     let w = extension_warning(Path::new("models/m.pp1")).expect("pp1 warns");
     assert!(w.starts_with("warning: models/m.pp1 does not use the .phonon extension"));
     assert!(extension_warning(Path::new("m.phonon.bak")).is_some());
+}
+
+#[test]
+fn reader_accepts_v1_v2_v3_and_verifies_expert_profile() {
+    use phonon_core::{ExpertProfileCalibration, ExpertProfileHeader};
+
+    // v1, v2, and v3 all open and verify.
+    for ver in [1u32, 2, 3] {
+        let p = tmp_path(&format!("ver-{ver}"));
+        let mut h = header_2_sections();
+        h.version = ver;
+        if ver == 3 {
+            h.expert_profile = Some(
+                ExpertProfileHeader::new(
+                    2,
+                    4,
+                    vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]],
+                    ExpertProfileCalibration {
+                        tokens: 100,
+                        mix: "unit-test".into(),
+                        generator: "phonon 2.2.0".into(),
+                    },
+                )
+                .unwrap(),
+            );
+        }
+        let d = lcg_bytes(1000, 101);
+        let g = lcg_bytes(500, 202);
+        let mut w = PackWriter::create(&p, h).unwrap();
+        w.write_section("dense", &[&d]).unwrap();
+        w.write_section("ngram", &[&g]).unwrap();
+        w.finish().unwrap();
+
+        let pack = Pack::open(&p).unwrap();
+        assert_eq!(pack.header().version, ver);
+        pack.verify().unwrap();
+        let _ = fs::remove_file(&p);
+    }
+
+    // Version 4 is rejected.
+    let p4 = tmp_path("ver-4");
+    let _ = build_pack(&p4);
+    let mut bytes = fs::read(&p4).unwrap();
+    bytes[10..14].copy_from_slice(&4u32.to_le_bytes());
+    fs::write(&p4, &bytes).unwrap();
+    assert!(matches!(
+        Pack::open(&p4).unwrap_err(),
+        phonon_core::PhError::Version { found: 4 }
+    ));
+    let _ = fs::remove_file(&p4);
 }

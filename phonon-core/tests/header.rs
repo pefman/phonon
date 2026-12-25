@@ -48,6 +48,7 @@ fn sample_header() -> Header {
         experts_layout: vec![],
         ngram: None,
         drafter: None,
+        expert_profile: None,
     }
 }
 
@@ -136,4 +137,40 @@ fn error_roundtrip_construction() {
     let e: PhError = std::io::Error::new(std::io::ErrorKind::NotFound, "x").into();
     assert!(matches!(e, PhError::Io(_)));
     assert!(!e.to_string().is_empty());
+}
+
+#[test]
+fn expert_profile_header_blake3_and_pack_id() {
+    use phonon_core::{ExpertProfileCalibration, ExpertProfileHeader};
+
+    let cal = ExpertProfileCalibration {
+        tokens: 1060,
+        mix: "diverse calibration corpus".into(),
+        generator: "phonon 2.2.0".into(),
+    };
+    let prof = ExpertProfileHeader::new(2, 4, vec![vec![10, 0, 5, 1], vec![0, 20, 3, 2]], cal)
+        .unwrap();
+    assert_eq!(prof.total_hits(), 41);
+    assert_eq!(prof.blake3.len(), 64);
+    assert!(prof.verify().is_ok());
+
+    // Tampering a count must fail verify().
+    let mut bad = prof.clone();
+    bad.counts[0][0] += 1;
+    assert!(matches!(
+        bad.verify().unwrap_err(),
+        PhError::HashMismatch {
+            which: "expert_profile.blake3",
+            ..
+        }
+    ));
+
+    // pack_id must cover expert_profile.
+    let mut h1 = sample_header();
+    h1.version = 3;
+    h1.finalize_pack_id().unwrap();
+    let mut h2 = h1.clone();
+    h2.expert_profile = Some(prof);
+    h2.finalize_pack_id().unwrap();
+    assert_ne!(h1.pack_id, h2.pack_id);
 }

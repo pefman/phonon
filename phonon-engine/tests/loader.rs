@@ -160,6 +160,7 @@ fn loader_placement_synthetic() {
             embedding_weight_scale: 0.5,
         }),
         drafter: None,
+        expert_profile: None,
     };
 
     let mut w = PackWriter::create(&pack_path, header).expect("create synthetic pack");

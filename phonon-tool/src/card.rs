@@ -71,6 +71,17 @@ pub fn card_json(pack: &Pack, file_name: &str, file_bytes: u64, checks: &Checks)
         "tensors": h.tensors.len(),
         "experts": {"total": h.experts_layout.len(), "moe_layers": layers.len(), "per_layer": per_layer},
         "ngram_sidecar": h.ngram.as_ref().map(|n| json!({"shards": n.shards, "shard_shape": n.shard_shape})),
+        "expert_profile": h.expert_profile.as_ref().map(|p| json!({
+            "layers": p.layers,
+            "experts_per_layer": p.experts_per_layer,
+            "total_hits": p.total_hits(),
+            "calibration": {
+                "tokens": p.calibration.tokens,
+                "mix": p.calibration.mix,
+                "generator": p.calibration.generator,
+            },
+            "blake3": p.blake3,
+        })),
         "sections": sections,
         "verification": {
             "structural": "pass",
@@ -115,9 +126,19 @@ pub fn card_markdown(v: &Value) -> String {
     );
     let e = &v["experts"];
     s += &format!(
-        "| Routed experts | {} ({} MoE layers x {}) |\n\n",
+        "| Routed experts | {} ({} MoE layers x {}) |\n",
         e["total"], e["moe_layers"], e["per_layer"]
     );
+    if let Some(p) = v["expert_profile"].as_object() {
+        let tok = p["calibration"]["tokens"].as_u64().unwrap_or(0);
+        let hits = p["total_hits"].as_u64().unwrap_or(0);
+        let b3 = p["blake3"].as_str().unwrap_or("");
+        s += &format!(
+            "| Embedded expert profile | {}x{} ({hits} hits, {tok} calibration tokens, blake3 `{}`) |\n",
+            p["layers"], p["experts_per_layer"], &b3[..12.min(b3.len())]
+        );
+    }
+    s += "\n";
     s += "## Codecs\n\n| Id | Codec | Tensors | Bytes |\n|---|---|---|---|\n";
     for c in v["codecs"].as_array().into_iter().flatten() {
         let b = c["bytes"].as_u64().unwrap_or(0);

@@ -894,36 +894,13 @@ impl Engine {
             }
         }
 
-        let initial_profile: Option<ExpertProfile> = if let Some(ref p) = opts.tier.expert_profile {
-            Some(ExpertProfile::load(p)?)
-        } else if !opts.tier.calibrate && std::env::var_os("PHONON_NO_SIDECAR_PROFILE").is_none() {
-            let mut sidecar = pack_path.as_os_str().to_os_string();
-            sidecar.push(".profile.json");
-            let sidecar_path = std::path::PathBuf::from(sidecar);
-            if sidecar_path.is_file() {
-                match ExpertProfile::load(&sidecar_path) {
-                    Ok(prof) => {
-                        eprintln!(
-                            "tiering: loaded sidecar expert profile {} ({} hits)",
-                            sidecar_path.display(),
-                            prof.total_count()
-                        );
-                        Some(prof)
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "tiering warning: ignoring invalid sidecar profile {}: {e}",
-                            sidecar_path.display()
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let initial_profile: Option<ExpertProfile> = resolve_initial_profile(
+            pack_path,
+            weights.pack().header().expert_profile.as_ref(),
+            &opts.tier,
+            std::env::var_os("PHONON_NO_PACK_PROFILE").is_some(),
+            std::env::var_os("PHONON_NO_SIDECAR_PROFILE").is_some(),
+        )?;
 
         let dummy_plan = TierPlan {
             num_layers: dims.num_layers,
@@ -7542,4 +7519,69 @@ mod sampling_tests {
             .collect();
         assert_eq!(seq1, seq2);
     }
+}
+
+/// Resolve the initial expert hotness profile for tier planning.
+///
+/// Precedence:
+/// 1. Explicit `--expert-profile` / `PHONON_EXPERT_PROFILE`.
+/// 2. Embedded Format v3 `expert_profile` header (unless `--calibrate` or `PHONON_NO_PACK_PROFILE`).
+/// 3. Sidecar `<pack>.profile.json` (unless `--calibrate` or `PHONON_NO_SIDECAR_PROFILE`).
+/// 4. None.
+pub fn resolve_initial_profile(
+    pack_path: &Path,
+    embedded: Option<&phonon_core::ExpertProfileHeader>,
+    tier: &TierOpts,
+    no_pack_profile: bool,
+    no_sidecar_profile: bool,
+) -> EngineResult<Option<ExpertProfile>> {
+    if let Some(ref p) = tier.expert_profile {
+        return Ok(Some(ExpertProfile::load(p)?));
+    }
+    if !tier.calibrate && !no_pack_profile {
+        if let Some(prof) = embedded {
+            match prof.verify() {
+                Ok(()) => {
+                    let ep = ExpertProfile {
+                        layers: prof.layers,
+                        experts_per_layer: prof.experts_per_layer,
+                        counts: prof.counts.clone(),
+                    };
+                    eprintln!(
+                        "tiering: loaded embedded expert profile ({} hits, {} calibration tokens)",
+                        ep.total_count(),
+                        prof.calibration.tokens
+                    );
+                    return Ok(Some(ep));
+                }
+                Err(e) => {
+                    eprintln!("tiering warning: ignoring invalid embedded expert profile: {e}");
+                }
+            }
+        }
+    }
+    if !tier.calibrate && !no_sidecar_profile {
+        let mut sidecar = pack_path.as_os_str().to_os_string();
+        sidecar.push(".profile.json");
+        let sidecar_path = std::path::PathBuf::from(sidecar);
+        if sidecar_path.is_file() {
+            match ExpertProfile::load(&sidecar_path) {
+                Ok(prof) => {
+                    eprintln!(
+                        "tiering: loaded sidecar expert profile {} ({} hits)",
+                        sidecar_path.display(),
+                        prof.total_count()
+                    );
+                    return Ok(Some(prof));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "tiering warning: ignoring invalid sidecar profile {}: {e}",
+                        sidecar_path.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(None)
 }

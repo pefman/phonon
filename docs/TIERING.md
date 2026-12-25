@@ -4,7 +4,7 @@ The pack is ~42 GiB; a 16 GB card cannot hold it. Phonon places weights across t
 
 | Tier | What goes there |
 |---|---|
-| **VRAM** | Dense weights (attention, embeddings, router, shared experts, the DFlash 2 drafter on Format v2 packs), workspaces, the KV cache, then as many routed experts as fit |
+| **VRAM** | Dense weights (attention, embeddings, router, shared experts, the DFlash 2 drafter on Format v2/v3 packs), workspaces, the KV cache, then as many routed experts as fit |
 | **Pinned host RAM** | Remaining routed experts (page-locked, copied to the GPU without CPU staging), and the FP8 n-gram table if it fits |
 | **SSD** | Experts that fit nowhere else (read with `pread` into double-buffered pinned slots) and, on tight machines, the n-gram table behind an LRU row cache |
 
@@ -38,7 +38,14 @@ Sizes accept suffixes such as `512M` or `12G`. Every flag below exists on `phono
 
 `--calibrate` is opt-in. It helps most when VRAM holds only part of the experts and no expert profile is given.
 
-**Sidecar expert profile.** If no `--expert-profile` is given and `--calibrate` is off, Phonon looks for a file named `<pack>.profile.json` next to the pack (for example `model.phonon.profile.json`) and, if present, uses it like `--expert-profile`: the most frequently routed experts are placed in VRAM first, which speeds up the first requests after startup when VRAM holds only part of the experts. Create one by running a representative, diverse prompt set with `phonon run --save-expert-profile <pack>.profile.json` (or `phonon chat`). Without a sidecar, the initial expert placement is the same as before; an unreadable or malformed sidecar is ignored with a warning. Set `PHONON_NO_SIDECAR_PROFILE` to any value to skip the sidecar. Results are bit-identical with or without a profile.
+**Embedded and sidecar expert profiles.** Format v3 packs can carry an embedded `expert_profile` directly in the pack header (added via `phonon repack --to v3 --expert-profile <path>` or `phonon convert --profile v3 --expert-profile <path>`). When `--calibrate` is off, Phonon resolves the initial hotness profile in strict precedence order:
+
+1. Explicit `--expert-profile <PATH>` (or `PHONON_EXPERT_PROFILE`).
+2. Embedded Format v3 `expert_profile` header (skip with `PHONON_NO_PACK_PROFILE=1`).
+3. Sidecar `<pack>.profile.json` next to the pack file (skip with `PHONON_NO_SIDECAR_PROFILE=1`).
+4. None (default placement).
+
+The most frequently routed experts are placed in VRAM first and seeded into LRU recency, speeding up initial requests after startup when VRAM holds only part of the experts. Create a profile by running a representative, diverse prompt set with `phonon run --save-expert-profile <path>` (or `phonon chat`). An unreadable or malformed profile is ignored with a warning. Results are bit-identical with or without a profile.
 
 ## Support floor
 
