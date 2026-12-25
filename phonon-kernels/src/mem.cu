@@ -82,6 +82,21 @@ extern "C" int phonon_cuda_malloc_host_thp(void** out, size_t bytes) {
     return 0;
 }
 
+// Register an existing anonymous mapping (see phonon_cuda_malloc_host_thp) as
+// mapped pinned memory. On failure the mapping is released.
+extern "C" int phonon_cuda_register_host_thp(void* ptr, size_t bytes) {
+    if (ptr == nullptr || bytes == 0) return 1;
+    cudaError_t err = cudaHostRegister(ptr, bytes, cudaHostRegisterMapped);
+    if (err != cudaSuccess) {
+        err = cudaHostRegister(ptr, bytes, cudaHostRegisterDefault);
+    }
+    if (err != cudaSuccess) {
+        munmap(ptr, bytes);
+        return static_cast<int>(err);
+    }
+    return 0;
+}
+
 extern "C" int phonon_cuda_free_host_thp(void* ptr, size_t bytes) {
     if (ptr == nullptr) return 0;
     cudaError_t err = cudaHostUnregister(ptr);

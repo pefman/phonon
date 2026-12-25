@@ -328,6 +328,7 @@ mod cuda {
         fn phonon_cuda_malloc_host(out: *mut *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_malloc_host_thp(out: *mut *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_free_host_thp(ptr: *mut c_void, bytes: usize) -> i32;
+        fn phonon_cuda_register_host_thp(ptr: *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_malloc_host_wc(out: *mut *mut c_void, bytes: usize) -> i32;
         fn phonon_cuda_malloc_host_mapped(
             out_host: *mut *mut c_void,
@@ -1813,6 +1814,25 @@ mod cuda {
             ptr: ptr as *mut u8,
             len_bytes: bytes,
             thp_registered: false,
+        })
+    }
+
+    /// Register a mapping from [`PrefaultedThp::into_raw`] as mapped pinned memory
+    /// and wrap it in a `PinnedBuf` that releases it on drop. On failure the
+    /// mapping is released by the registration call.
+    ///
+    /// # Safety
+    /// `ptr` must be a live mapping of `bytes` bytes from `PrefaultedThp`, not
+    /// registered yet, and ownership is transferred to the returned buffer.
+    pub unsafe fn register_prefaulted_thp(
+        ptr: *mut u8,
+        bytes: usize,
+    ) -> Result<PinnedBuf, CudaError> {
+        check(unsafe { phonon_cuda_register_host_thp(ptr as *mut c_void, bytes) })?;
+        Ok(PinnedBuf {
+            ptr,
+            len_bytes: bytes,
+            thp_registered: true,
         })
     }
 
@@ -4554,6 +4574,15 @@ mod cuda {
     pub fn alloc_pinned_thp_bytes(_bytes: usize) -> Result<PinnedBuf, CudaError> {
         Err(CudaError(-1))
     }
+    ///
+    /// # Safety
+    /// See the CUDA implementation.
+    pub unsafe fn register_prefaulted_thp(
+        _ptr: *mut u8,
+        _bytes: usize,
+    ) -> Result<PinnedBuf, CudaError> {
+        Err(CudaError(-1))
+    }
     pub fn alloc_pinned_wc_bytes(_bytes: usize) -> Result<PinnedBuf, CudaError> {
         Err(CudaError(-1))
     }
@@ -5966,6 +5995,7 @@ mod cuda {
 pub use cuda::{
     CudaGraphExec, alloc_bytes, alloc_pinned_bytes, alloc_pinned_mapped_bytes,
     alloc_pinned_mapped_cached_bytes, alloc_pinned_thp_bytes, alloc_pinned_wc_bytes,
+    register_prefaulted_thp,
     argmax_top5_dev, argmax_top5_row_dev, bf16_to_f32_slice_dev, copy_d2d_async, copy_d2h_async,
     copy_h2d_async, copy_mapped_to_dev, create_event, create_stream, download_bytes, download_f32, embed_repeat_hc_dev,
     event_query, event_record, f32_to_bf16_slice_dev, gdn_conv1d_silu_dev, gdn_conv1d_silu_ro_dev,
