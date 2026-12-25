@@ -4,6 +4,33 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-25
+
+### Performance
+**Faster speculative decoding**
+- Faster verify dense and `lm_head` kernels (BF16 tensor-core MMA for `M=1..8` INT8-row projections), with decode/verify metadata staged in VRAM and kept on the GPU.
+- Expert prefetch overlaps copies with compute: LRU host-to-device copies start immediately on the copy stream.
+- Fewer CPU–GPU syncs: GPU-side tiered hit planner and a zero-sync decode/verify path.
+- Expert hit planning runs on a separate GPU stream, overlapping the shared expert.
+- A startup warm-up primes the decode and verify CUDA graphs before the first request, so the first decode is about 30 tok/s faster. It is on by default; set `PHONON_STARTUP_WARMUP=0` to disable it.
+- Fused prefill hyper-connection combine, MLP RMSNorm + FP8 quantization, and MLP injection in registers.
+
+Measured on the reference machine (RTX 5080 16 GB, 64 GB DDR4), default flags, standard suite. Compared with 2.1.0:
+- Decode (`tg128`): 161.9 -> 172.9 tok/s (+7%). Decode at 8K depth (`tg128@d8192`): 154.3 -> 160.9 tok/s (+4%). Chat 1K/256: 162.7 -> 173.7 tok/s (+7%).
+- Prefill: `pp512` 1,984 -> 2,114 tok/s (+7%), `pp2048` 4,790 -> 4,821 tok/s (+1%), `pp8192` 7,061 -> 7,155 tok/s (+1%). Time to first token for a 1K prompt: 295.8 -> 297.1 ms (unchanged).
+
+All quality gates pass: KLD 0.049, Top-1 94.7%, MMLU 83.95%, GSM8K 92.4%.
+
+### Fixed
+- `phonon run --dflash off` and `phonon run --dflash-block <N>` are now accepted when given before the prompt.
+- Startup hang on GPUs that hold every expert in VRAM (for example 32 GB cards such as the RTX 5090), listed as a known issue in 2.1.0. Memlock (`RLIMIT_MEMLOCK`) and container cgroup memory limits are respected, and the unused pinned LRU mirror is skipped on all-VRAM cards.
+- Only the last VRAM pointer patch per expert is kept when flushing, avoiding redundant patch work.
+
+### Changed
+- Per-layer T=4 verify CUDA graphs are now opt-in (`PHONON_GRAPH_T4=1`); they did not improve the decode metrics.
+
+Works with the same pack as 2.1.0: [pefman/qwen4-35b-a3b-nvfp4-v2-phonon](https://huggingface.co/pefman/qwen4-35b-a3b-nvfp4-v2-phonon).
+
 ## [2.1.0] - 2026-12-24
 
 ### Added
@@ -161,7 +188,8 @@ First stable release. No engine change since 0.6.0.
 ### Added
 - Phonon format v1 spec and the `ph` pack tool (`convert`, `inspect`, `verify`): byte-reproducible, dual-hashed packs. Full conversion of nvidia/Qwen4-35B-A3B-NVFP4 in 89 s.
 
-[Unreleased]: https://github.com/pefman/phonon/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/pefman/phonon/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/pefman/phonon/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/pefman/phonon/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/pefman/phonon/releases/tag/v2.0.0
 [1.0.0]: https://github.com/pefman/phonon/releases/tag/v1.0.0

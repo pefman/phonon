@@ -15,7 +15,7 @@
 
 A MoE-only inference engine for NVIDIA Blackwell, written in Rust, with hand-written CUDA on the hot path and its own open weight format, [Phonon format v2](docs/spec/phonon-format-v2.md) (`.phonon`).
 
-**v2.1.0 (stable).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single 16 GB Blackwell GPU (RTX 5080 class) from a 31 GiB compact pack, with DFlash 2 speculative decoding, continuous batching, GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
+**v2.2.0 (stable).** Runs `nvidia/Qwen4-35B-A3B-NVFP4` end-to-end on a single 16 GB Blackwell GPU (RTX 5080 class) from a 31 GiB compact pack, with DFlash 2 speculative decoding, continuous batching, GPU attention, 3-tier memory auto-sizing, 128K context, CLI REPL, and an OpenAI-compatible HTTP server.
 
 ## Quick start
 
@@ -113,6 +113,7 @@ Speeds use the **standard benchmark suite** (exact tokenizer-verified prompt len
 
 | Version | pp512 (tok/s) | tg128 (tok/s) | pp2048 (tok/s) | pp8192 (tok/s) | tg128@d8192 (tok/s) | Chat 1K/256 (tok/s) | TTFT 1K p50 (ms) | Full log |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
+| v2.2.0 | 2,114.4 | 172.92 | 4,821.0 | 7,155.1 | 160.89 | 173.72 | 297.1 | — |
 | v2.1.0 | 1,984.4 | 161.92 | 4,790.3 | 7,061.3 | 154.27 | 162.73 | 295.8 | [v2.1.0-standard](docs/benchmarks/v2.1.0-standard-2026-12-24.md) |
 | v2.0.0 | 1,678.3 | 121.47 | 3,340.2 | 3,318.5 | 104.66 | 109.14 | 388.5 | [v2.0.0-standard](docs/benchmarks/post-cleanup-2026-12-22.md) |
 | v1.0.0 | 969.5 | 59.04 | 1,272.7 | 1,000.0 | 55.28 | 58.66 | 759.9 | [v1.0.0-standard](docs/benchmarks/v1.0.0-standard-2026-12-21.md) |
