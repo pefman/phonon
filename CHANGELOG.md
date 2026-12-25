@@ -4,6 +4,22 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-25
+
+### Added
+- **Phonon format v3:** the expert hotness profile can now be embedded in the pack header, so a downloaded pack gets the profile without a separate sidecar file. Format v2 packs and their sidecar profiles keep working. `phonon repack <in.phonon> <out.phonon> --to v3` converts an existing pack, and `phonon convert --profile v3` writes v3 directly. See [docs/spec/phonon-format-v3.md](docs/spec/phonon-format-v3.md).
+
+### Performance
+- **Faster startup:** the pinned expert arena is mapped and prefaulted on a background thread while weights upload, and the tokenizer loads in the background and is reused by the server. On the reference machine (RTX 5080 16 GB), load to first token with the v2 pack went from about 7.0 s to about 5.9 s (median of 4 interleaved starts). The overlap is skipped when it cannot be predicted safely: on GPUs that hold every expert in VRAM, and under memlock or container memory limits. Set `PHONON_PINNED_PREALLOC=0` to disable it.
+- Decode, prefill and time to first token are unchanged from 2.2.0 (within run-to-run noise).
+
+### Fixed
+- Container memory limits are now detected on cgroup v2 hosts where the process runs in a nested cgroup, so tiering respects the limit there as well as inside containers.
+
+All quality gates pass: KLD 0.049, Top-1 94.7%, MMLU 83.95%, GSM8K 92.4%.
+
+Works with the 2.2.0 pack, and with the new format v3 pack.
+
 ## [2.2.0] - 2026-12-25
 
 ### Performance
@@ -188,7 +204,8 @@ First stable release. No engine change since 0.6.0.
 ### Added
 - Phonon format v1 spec and the `ph` pack tool (`convert`, `inspect`, `verify`): byte-reproducible, dual-hashed packs. Full conversion of nvidia/Qwen4-35B-A3B-NVFP4 in 89 s.
 
-[Unreleased]: https://github.com/pefman/phonon/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/pefman/phonon/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/pefman/phonon/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/pefman/phonon/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/pefman/phonon/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/pefman/phonon/releases/tag/v2.0.0

@@ -297,35 +297,77 @@ fn parse_meminfo_kb(rest: &str) -> usize {
 
 /// Read Linux container cgroup memory (limit, current_usage) in bytes, if a finite cap is set.
 pub fn read_cgroup_memory_limit_and_usage() -> Option<(usize, usize)> {
-    // cgroup v2
-    if let Ok(max_str) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
-        let s = max_str.trim();
-        if s != "max"
-            && let Ok(limit) = s.parse::<usize>()
-            && limit > 0
-            && limit < (1usize << 60)
-        {
-            let cur = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            return Some((limit, cur));
-        }
+    // cgroup v2: memory.max lives in the process's own cgroup directory. The mount
+    // root only has it when the process sits in the root cgroup (for example inside
+    // a container with a cgroup namespace). Walk from the process cgroup up to the
+    // mount root and keep the tightest finite limit, with that cgroup's usage.
+    if let Some(found) = read_cgroup_v2_limit_for_process() {
+        return Some(found);
+    }
+    // cgroup v2 fallback: mount root (process in the root cgroup).
+    if let Some(found) = read_cgroup_limit_files(
+        std::path::Path::new("/sys/fs/cgroup/memory.max"),
+        std::path::Path::new("/sys/fs/cgroup/memory.current"),
+    ) {
+        return Some(found);
     }
     // cgroup v1
-    if let Ok(lim_str) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
-        if let Ok(limit) = lim_str.trim().parse::<usize>()
-            && limit > 0
-            && limit < (1usize << 60)
+    read_cgroup_limit_files(
+        std::path::Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+        std::path::Path::new("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    )
+}
+
+fn read_cgroup_limit_files(limit_path: &std::path::Path, usage_path: &std::path::Path) -> Option<(usize, usize)> {
+    let s = std::fs::read_to_string(limit_path).ok()?;
+    let s = s.trim();
+    if s == "max" {
+        return None;
+    }
+    let limit = s.parse::<usize>().ok()?;
+    if limit == 0 || limit >= (1usize << 60) {
+        return None;
+    }
+    let cur = std::fs::read_to_string(usage_path)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    Some((limit, cur))
+}
+
+/// cgroup v2 path of this process from /proc/self/cgroup ("0::<path>"), if present.
+fn cgroup_v2_process_path(proc_cgroup: &str) -> Option<String> {
+    proc_cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::").map(|p| p.trim().to_string()))
+}
+
+fn read_cgroup_v2_limit_for_process() -> Option<(usize, usize)> {
+    let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = cgroup_v2_process_path(&proc_cgroup)?;
+    let root = std::path::PathBuf::from("/sys/fs/cgroup");
+    let mut dir = root.join(rel.trim_start_matches('/'));
+    // A cgroup namespace can show paths that do not exist under the mount; fall back.
+    if !dir.starts_with(&root) || !dir.is_dir() {
+        dir = root.clone();
+    }
+    let mut best: Option<(usize, usize)> = None;
+    loop {
+        if let Some((limit, cur)) =
+            read_cgroup_limit_files(&dir.join("memory.max"), &dir.join("memory.current"))
+            && best.is_none_or(|(b, _)| limit < b)
         {
-            let cur = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            return Some((limit, cur));
+            best = Some((limit, cur));
+        }
+        if dir == root {
+            break;
+        }
+        match dir.parent() {
+            Some(p) if p.starts_with(&root) => dir = p.to_path_buf(),
+            _ => break,
         }
     }
-    None
+    best
 }
 
 /// Clamp host (total, available) RAM to container cgroup memory limits when present.
@@ -769,6 +811,17 @@ mod size_parser_tests {
         assert!(parse_size_mib("abc").is_err());
         assert!(parse_size_mib("G").is_err());
         assert!(parse_size_mib("1.5").is_err());
+    }
+
+    #[test]
+    fn cgroup_v2_process_path_is_parsed() {
+        use super::cgroup_v2_process_path;
+        assert_eq!(
+            cgroup_v2_process_path("0::/user.slice/user-1000.slice/run-x.scope\n").as_deref(),
+            Some("/user.slice/user-1000.slice/run-x.scope")
+        );
+        assert_eq!(cgroup_v2_process_path("0::/\n").as_deref(), Some("/"));
+        assert_eq!(cgroup_v2_process_path("4:memory:/docker/abc\n"), None);
     }
 
     #[test]
