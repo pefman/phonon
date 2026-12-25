@@ -253,8 +253,10 @@ impl SystemMemoryProbe {
         vram_total_bytes: usize,
         phonon_vram_used_bytes: usize,
     ) -> Self {
-        let (ram_total_bytes, ram_available_bytes) =
+        let (host_total, host_avail) =
             read_proc_meminfo().unwrap_or((16 * 1024 * MIB, 12 * 1024 * MIB));
+        let (ram_total_bytes, ram_available_bytes) =
+            apply_cgroup_memory_cap(host_total, host_avail, read_cgroup_memory_limit_and_usage());
         let memlock_limit_bytes = read_rlimit_memlock();
         Self {
             vram_free_bytes,
@@ -291,6 +293,54 @@ fn parse_meminfo_kb(rest: &str) -> usize {
         .next()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0)
+}
+
+/// Read Linux container cgroup memory (limit, current_usage) in bytes, if a finite cap is set.
+pub fn read_cgroup_memory_limit_and_usage() -> Option<(usize, usize)> {
+    // cgroup v2
+    if let Ok(max_str) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+        let s = max_str.trim();
+        if s != "max"
+            && let Ok(limit) = s.parse::<usize>()
+            && limit > 0
+            && limit < (1usize << 60)
+        {
+            let cur = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            return Some((limit, cur));
+        }
+    }
+    // cgroup v1
+    if let Ok(lim_str) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
+        if let Ok(limit) = lim_str.trim().parse::<usize>()
+            && limit > 0
+            && limit < (1usize << 60)
+        {
+            let cur = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            return Some((limit, cur));
+        }
+    }
+    None
+}
+
+/// Clamp host (total, available) RAM to container cgroup memory limits when present.
+pub fn apply_cgroup_memory_cap(
+    host_total: usize,
+    host_avail: usize,
+    cgroup: Option<(usize, usize)>,
+) -> (usize, usize) {
+    let Some((limit, usage)) = cgroup else {
+        return (host_total, host_avail);
+    };
+    let total = host_total.min(limit);
+    let cgroup_avail = limit.saturating_sub(usage);
+    let avail = host_avail.min(cgroup_avail).min(total);
+    (total, avail)
 }
 
 /// Read current process soft RLIMIT_MEMLOCK. Returns None when unlimited.
@@ -589,21 +639,25 @@ pub fn plan_tiers(
         ram_after_reserve
     };
 
+    let remaining_after_vram = total_experts.saturating_sub(n_vram_experts);
+
     // Clamp pinned RAM to RLIMIT_MEMLOCK (leaving 64 MiB headroom for CUDA runtime).
+    let mut memlock_clamped = false;
     if let Some(limit) = probe.memlock_limit_bytes {
         let usable_limit = limit.saturating_sub(64 * MIB);
         if ram_for_experts > usable_limit {
-            warnings.push(format!(
-                "RLIMIT_MEMLOCK ({} MiB) clamps pinned RAM experts from {} MiB to {} MiB; raise 'ulimit -l unlimited' for full RAM tiering",
-                limit / MIB,
-                ram_for_experts / MIB,
-                usable_limit / MIB
-            ));
+            if remaining_after_vram > 0 {
+                warnings.push(format!(
+                    "RLIMIT_MEMLOCK ({} MiB) clamps pinned RAM experts from {} MiB to {} MiB; raise 'ulimit -l unlimited' for full RAM tiering",
+                    limit / MIB,
+                    ram_for_experts / MIB,
+                    usable_limit / MIB
+                ));
+            }
             ram_for_experts = usable_limit;
+            memlock_clamped = true;
         }
     }
-
-    let remaining_after_vram = total_experts.saturating_sub(n_vram_experts);
     let auto_ram_experts = ram_for_experts
         .checked_div(dims.expert_stride_bytes)
         .map_or(0, |n| n.min(remaining_after_vram));
@@ -680,7 +734,7 @@ pub fn plan_tiers(
         kv_vram_budget_bytes: dims.kv_vram_budget_bytes,
         ngram_mode,
         ngram_cache_mib: opts.ngram_cache_mib,
-        ram_capped: ram_capped || effective_ram_total <= 24 * 1024 * MIB,
+        ram_capped: ram_capped || memlock_clamped || effective_ram_total <= 24 * 1024 * MIB,
         warnings,
     })
 }
@@ -715,5 +769,22 @@ mod size_parser_tests {
         assert!(parse_size_mib("abc").is_err());
         assert!(parse_size_mib("G").is_err());
         assert!(parse_size_mib("1.5").is_err());
+    }
+
+    #[test]
+    fn host_cgroup_memory_cap_clamps_total_and_avail() {
+        use super::{MIB, apply_cgroup_memory_cap};
+        let host_total = 503 * 1024 * MIB;
+        let host_avail = 384 * 1024 * MIB;
+        assert_eq!(
+            apply_cgroup_memory_cap(host_total, host_avail, None),
+            (host_total, host_avail)
+        );
+        let cg_lim = 56 * 1024 * MIB;
+        let cg_use = 10 * 1024 * MIB;
+        assert_eq!(
+            apply_cgroup_memory_cap(host_total, host_avail, Some((cg_lim, cg_use))),
+            (cg_lim, 46 * 1024 * MIB)
+        );
     }
 }

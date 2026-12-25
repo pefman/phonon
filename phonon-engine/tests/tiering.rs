@@ -118,7 +118,33 @@ fn plan_tight_rlimit_memlock_clamps_ram_and_spills_to_ssd() {
         plan.n_ram_experts
     );
     assert!(plan.n_ssd_experts > 4000);
+    assert!(
+        plan.ram_capped,
+        "expected ram_capped when RLIMIT_MEMLOCK clamps RAM"
+    );
     assert!(!plan.warnings.is_empty(), "expected RLIMIT_MEMLOCK warning");
+}
+
+#[test]
+fn plan_all_vram_32gb_with_tight_memlock_needs_no_ram_experts() {
+    let probe = SystemMemoryProbe {
+        vram_free_bytes: 26 * 1024 * MIB,
+        vram_total_bytes: 32 * 1024 * MIB,
+        phonon_vram_used_bytes: (4586 + 260) * MIB,
+        ram_available_bytes: 46 * 1024 * MIB,
+        ram_total_bytes: 56 * 1024 * MIB,
+        memlock_limit_bytes: Some(8 * MIB),
+    };
+    let plan = plan_tiers(&probe, &qwen4_dims(), &TierOpts::default(), None).expect("32gb plan");
+    assert_eq!(plan.n_vram_experts, 10240);
+    assert_eq!(plan.n_ram_experts, 0);
+    assert_eq!(plan.n_ssd_experts, 0);
+    assert!(plan.ram_capped);
+    assert!(
+        plan.warnings.is_empty(),
+        "no RLIMIT_MEMLOCK warning needed when all experts fit in VRAM: {:?}",
+        plan.warnings
+    );
 }
 
 #[test]

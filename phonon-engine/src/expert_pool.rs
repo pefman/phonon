@@ -5,12 +5,13 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use phonon_core::header::ExpertRecord;
 use phonon_kernels::{
     DeviceBuf, Nvfp4ExpertMeta, PinnedBuf, alloc_bytes, alloc_pinned_bytes, alloc_pinned_thp_bytes,
-    copy_h2d_async, create_stream, has_cuda, mem_get_info, pinned_host_device_ptr, stream_sync,
-    upload_bytes,
+    copy_h2d_async, create_event, create_stream, event_query, event_record, has_cuda, mem_get_info,
+    pinned_host_device_ptr, stream_sync, upload_bytes,
 };
 
 use crate::loader::EngineWeights;
@@ -20,6 +21,24 @@ use crate::{EngineError, EngineResult};
 
 /// Target slab size for VRAM and pinned RAM expert pools (256 MiB = 151 Qwen4 experts).
 pub const EXPERT_SLAB_TARGET_BYTES: usize = 256 * MIB;
+
+/// Upper bound on a single THP-backed pinned RAM slab (2 GiB) so cudaHostRegister never
+/// attempts one monolithic ~17 GiB pin/THP-compaction call on large-RAM multi-NUMA hosts.
+pub const MAX_PINNED_THP_SLAB_BYTES: usize = 2 * 1024 * MIB;
+
+/// Double-buffered staging batch size (in experts) when streaming unmirrored VRAM experts.
+const VRAM_STAGE_BATCH_EXPERTS: usize = 16;
+
+/// Pure decision helper: only allocate pinned RAM LRU mirrors of VRAM experts when there are
+/// actually RAM-tier experts to swap in (on all-VRAM cards LRU is inactive) and RAM is uncapped.
+pub(crate) fn should_enable_lru_mirror(
+    ram_capped: bool,
+    ram_experts: usize,
+    cuda_available: bool,
+    env_no_lru: bool,
+) -> bool {
+    !ram_capped && ram_experts > 0 && cuda_available && !env_no_lru
+}
 
 /// Physical storage location of one (layer, expert) pair.
 #[derive(Debug, Clone, Copy)]
@@ -322,7 +341,8 @@ impl ExpertPool {
             hit_counts_dev: None,
             ram_slab_dev_ptrs: Vec::new(),
             force_dev_moe: std::env::var("PHONON_DEV_MOE_FORCE").as_deref() == Ok("1"),
-            tiered_nosync_enabled: std::env::var("PHONON_TIERED_NOSYNC").ok().as_deref() != Some("0"),
+            tiered_nosync_enabled: std::env::var("PHONON_TIERED_NOSYNC").ok().as_deref()
+                != Some("0"),
             all_gate_up_same_in_scale: false,
             stats: PoolStats {
                 n_ssd,
@@ -358,11 +378,10 @@ impl ExpertPool {
             locs.push(row);
         }
 
+        let startup_timing = std::env::var("PHONON_STARTUP_TIMING").ok().as_deref() == Some("1");
+        let t_vram_alloc = Instant::now();
         let mut vram_slabs: Vec<DeviceBuf> = Vec::new();
         let mut ram_slabs: Vec<PinnedBuf> = Vec::new();
-        let enable_lru_mirror = !plan.ram_capped
-            && has_cuda()
-            && std::env::var("PHONON_NO_LRU_CACHE").ok().as_deref() != Some("1");
         let mut warnings: Vec<String> = plan.warnings.clone();
         let mut stats = PoolStats::default();
         let _ = num_threads;
@@ -463,8 +482,24 @@ impl ExpertPool {
             }
         }
 
-        // 3. Allocate a single THP-backed pinned RAM arena (mmap + MADV_HUGEPAGE + cudaHostRegister)
-        //    covering all RAM experts plus VRAM LRU mirrors when enabled.
+        if startup_timing {
+            eprintln!(
+                "tiering timing: vram_alloc={} experts ({} slabs) in {:.1} ms",
+                stats.n_vram,
+                vram_slabs.len(),
+                t_vram_alloc.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+
+        // 3. Allocate bounded (<= 2 GiB) THP-backed pinned RAM slabs covering RAM-tier experts
+        //    plus VRAM LRU mirrors only when RAM-tier experts exist and RAM is uncapped.
+        let env_no_lru = std::env::var("PHONON_NO_LRU_CACHE").ok().as_deref() == Some("1");
+        let enable_lru_mirror = should_enable_lru_mirror(
+            plan.ram_capped,
+            all_ram_experts.len(),
+            has_cuda(),
+            env_no_lru,
+        );
         let vram_mirror_count: usize = if enable_lru_mirror {
             vram_plan_chunks.iter().map(|(_, c)| c.len()).sum()
         } else {
@@ -477,71 +512,108 @@ impl ExpertPool {
         let mut ram_slot_map: Vec<Vec<Option<(usize, usize)>>> =
             vec![vec![None; plan.experts_per_layer]; plan.num_layers];
 
+        let t_ram_alloc = Instant::now();
         if total_arena_experts > 0 && has_cuda() {
-            let arena_bytes = total_arena_experts * stride;
-            match alloc_pinned_thp_bytes(arena_bytes) {
-                Ok(arena) => {
-                    let slab_idx = ram_slabs.len();
-                    for (i, &(l, e)) in all_ram_experts.iter().enumerate() {
-                        let byte_off = i * stride;
-                        locs[l][e] = ExpertLoc::PinnedRam {
-                            slab: slab_idx,
-                            byte_off,
-                        };
-                        ram_backing[l][e] = Some((slab_idx, byte_off));
-                        ram_slot_map[l][e] = Some((slab_idx, byte_off));
+            let mut arena_entries: Vec<(bool, usize, usize)> =
+                Vec::with_capacity(total_arena_experts);
+            for &(l, e) in &all_ram_experts {
+                arena_entries.push((true, l, e));
+            }
+            if enable_lru_mirror {
+                for (_, chunk) in &vram_plan_chunks {
+                    for &(l, e) in chunk {
+                        arena_entries.push((false, l, e));
                     }
-                    stats.n_ram = all_ram_experts.len();
-                    stats.ram_bytes = all_ram_experts.len() * stride;
-                    if enable_lru_mirror {
-                        let mut mirror_idx = all_ram_experts.len();
-                        for (_, chunk) in &vram_plan_chunks {
-                            for &(l, e) in chunk {
-                                let byte_off = mirror_idx * stride;
-                                ram_backing[l][e] = Some((slab_idx, byte_off));
-                                ram_slot_map[l][e] = Some((slab_idx, byte_off));
-                                mirror_idx += 1;
-                            }
-                        }
-                    }
-                    ram_slabs.push(arena);
                 }
-                Err(_) => {
-                    let mut ram_oom = false;
-                    for chunk in all_ram_experts.chunks(per_slab) {
-                        if ram_oom {
-                            stats.demoted_from_ram += chunk.len();
-                            continue;
+            }
+
+            let thp_per_slab = experts_per_slab(stride, MAX_PINNED_THP_SLAB_BYTES);
+            let mut fallback_ram: Vec<(usize, usize)> = Vec::new();
+            let mut thp_failed = false;
+
+            for chunk in arena_entries.chunks(thp_per_slab) {
+                if thp_failed {
+                    for &(is_ram, l, e) in chunk {
+                        if is_ram {
+                            fallback_ram.push((l, e));
                         }
-                        let slab_bytes = chunk.len() * stride;
-                        match alloc_pinned_bytes(slab_bytes) {
-                            Ok(slab) => {
-                                let slab_idx = ram_slabs.len();
-                                for (i, &(l, e)) in chunk.iter().enumerate() {
-                                    let byte_off = i * stride;
-                                    locs[l][e] = ExpertLoc::PinnedRam {
-                                        slab: slab_idx,
-                                        byte_off,
-                                    };
-                                    ram_backing[l][e] = Some((slab_idx, byte_off));
-                                    ram_slot_map[l][e] = Some((slab_idx, byte_off));
-                                }
-                                stats.n_ram += chunk.len();
-                                stats.ram_bytes += slab_bytes;
-                                ram_slabs.push(slab);
+                    }
+                    continue;
+                }
+                let slab_bytes = chunk.len() * stride;
+                match alloc_pinned_thp_bytes(slab_bytes) {
+                    Ok(slab) => {
+                        let slab_idx = ram_slabs.len();
+                        for (i, &(is_ram, l, e)) in chunk.iter().enumerate() {
+                            let byte_off = i * stride;
+                            if is_ram {
+                                locs[l][e] = ExpertLoc::PinnedRam {
+                                    slab: slab_idx,
+                                    byte_off,
+                                };
+                                stats.n_ram += 1;
+                                stats.ram_bytes += stride;
                             }
-                            Err(e) => {
-                                warnings.push(format!(
-                                    "cudaMallocHost failed allocating {} MiB pinned RAM slab ({e}); spilling remaining experts to SSD",
-                                    slab_bytes / MIB
-                                ));
-                                ram_oom = true;
-                                stats.demoted_from_ram += chunk.len();
+                            ram_backing[l][e] = Some((slab_idx, byte_off));
+                            ram_slot_map[l][e] = Some((slab_idx, byte_off));
+                        }
+                        ram_slabs.push(slab);
+                    }
+                    Err(_) => {
+                        thp_failed = true;
+                        for &(is_ram, l, e) in chunk {
+                            if is_ram {
+                                fallback_ram.push((l, e));
                             }
                         }
                     }
                 }
             }
+
+            if !fallback_ram.is_empty() {
+                let mut ram_oom = false;
+                for chunk in fallback_ram.chunks(per_slab) {
+                    if ram_oom {
+                        stats.demoted_from_ram += chunk.len();
+                        continue;
+                    }
+                    let slab_bytes = chunk.len() * stride;
+                    match alloc_pinned_bytes(slab_bytes) {
+                        Ok(slab) => {
+                            let slab_idx = ram_slabs.len();
+                            for (i, &(l, e)) in chunk.iter().enumerate() {
+                                let byte_off = i * stride;
+                                locs[l][e] = ExpertLoc::PinnedRam {
+                                    slab: slab_idx,
+                                    byte_off,
+                                };
+                                ram_backing[l][e] = Some((slab_idx, byte_off));
+                                ram_slot_map[l][e] = Some((slab_idx, byte_off));
+                            }
+                            stats.n_ram += chunk.len();
+                            stats.ram_bytes += slab_bytes;
+                            ram_slabs.push(slab);
+                        }
+                        Err(e) => {
+                            warnings.push(format!(
+                                "cudaMallocHost failed allocating {} MiB pinned RAM slab ({e}); spilling remaining experts to SSD",
+                                slab_bytes / MIB
+                            ));
+                            ram_oom = true;
+                            stats.demoted_from_ram += chunk.len();
+                        }
+                    }
+                }
+            }
+        }
+        if startup_timing {
+            eprintln!(
+                "tiering timing: ram_alloc={} experts + {} mirrors ({} slabs) in {:.1} ms",
+                stats.n_ram,
+                vram_mirror_count,
+                ram_slabs.len(),
+                t_ram_alloc.elapsed().as_secs_f64() * 1000.0
+            );
         }
 
         stats.n_ssd = plan
@@ -695,23 +767,72 @@ impl ExpertPool {
                     }
                 }
             } else {
-                // General path (non-contiguous or unmirrored VRAM experts): sequential pread
-                // into staging/RAM slots + overlapped H2D.
+                // General path (non-contiguous or unmirrored VRAM experts, e.g. all-VRAM cards):
+                // sequential pread into RAM slots or double-buffered multi-expert pinned staging
+                // (~27 MiB x 2 instead of a 16.88 GiB pinned mirror) + overlapped H2D.
                 let need_staging = seq_targets
                     .iter()
                     .any(|t| t.vram_slot.is_some() && t.ram_slot.is_none());
-                let mut stage_bufs = if need_staging {
-                    Some([
-                        alloc_pinned_bytes(stride)
-                            .map_err(|e| EngineError::Cuda(format!("vram stage 0: {e}")))?,
-                        alloc_pinned_bytes(stride)
-                            .map_err(|e| EngineError::Cuda(format!("vram stage 1: {e}")))?,
-                    ])
+                let (mut stage_bufs, stage_cap, stage_events) = if need_staging {
+                    let try_batch =
+                        alloc_pinned_bytes(VRAM_STAGE_BATCH_EXPERTS * stride).and_then(|b0| {
+                            alloc_pinned_bytes(VRAM_STAGE_BATCH_EXPERTS * stride).map(|b1| [b0, b1])
+                        });
+                    let (bufs, cap) = match try_batch {
+                        Ok(pair) => (pair, VRAM_STAGE_BATCH_EXPERTS),
+                        Err(_) => (
+                            [
+                                alloc_pinned_bytes(stride)
+                                    .map_err(|e| EngineError::Cuda(format!("vram stage 0: {e}")))?,
+                                alloc_pinned_bytes(stride)
+                                    .map_err(|e| EngineError::Cuda(format!("vram stage 1: {e}")))?,
+                            ],
+                            1,
+                        ),
+                    };
+                    let evs = [
+                        create_event()
+                            .map_err(|e| EngineError::Cuda(format!("vram stage ev 0: {e}")))?,
+                        create_event()
+                            .map_err(|e| EngineError::Cuda(format!("vram stage ev 1: {e}")))?,
+                    ];
+                    (Some(bufs), cap, Some(evs))
                 } else {
-                    None
+                    (None, 0, None)
                 };
                 let mut cur_stage = 0usize;
-                let mut stage_in_flight = false;
+                let mut stage_in_flight = [false; 2];
+                let mut pending_stage: Vec<(usize, usize, usize)> =
+                    Vec::with_capacity(stage_cap.max(1));
+
+                let flush_stage = |pending: &mut Vec<(usize, usize, usize)>,
+                                   sbufs: &mut [PinnedBuf; 2],
+                                   evs: &[phonon_kernels::CudaEvent; 2],
+                                   cur: &mut usize,
+                                   in_flight: &mut [bool; 2],
+                                   vslabs: &mut [DeviceBuf]|
+                 -> EngineResult<()> {
+                    if pending.is_empty() {
+                        return Ok(());
+                    }
+                    let buf_slice = sbufs[*cur].as_slice();
+                    for &(slot_idx, v_slab, v_off) in pending.iter() {
+                        let off = slot_idx * stride;
+                        copy_h2d_async(
+                            &mut vslabs[v_slab],
+                            v_off,
+                            &buf_slice[off..off + stride],
+                            &copy_stream,
+                        )
+                        .map_err(|e| EngineError::Cuda(format!("vram h2d: {e}")))?;
+                    }
+                    event_record(&evs[*cur], &copy_stream)
+                        .map_err(|e| EngineError::Cuda(format!("stage event record: {e}")))?;
+                    in_flight[*cur] = true;
+                    pending.clear();
+                    *cur ^= 1;
+                    Ok(())
+                };
 
                 for t in &seq_targets {
                     if let Some((r_slab, r_off)) = t.ram_slot {
@@ -737,11 +858,20 @@ impl ExpertPool {
                         }
                     } else if let Some((v_slab, v_off)) = t.vram_slot {
                         let sbufs = stage_bufs.as_mut().unwrap();
-                        if stage_in_flight {
-                            stream_sync(&copy_stream)
-                                .map_err(|e| EngineError::Cuda(format!("stage sync: {e}")))?;
+                        let evs = stage_events.as_ref().unwrap();
+                        if pending_stage.is_empty() && stage_in_flight[cur_stage] {
+                            let done = event_query(&evs[cur_stage]).map_err(|e| {
+                                EngineError::Cuda(format!("stage event query: {e}"))
+                            })?;
+                            if !done {
+                                stream_sync(&copy_stream)
+                                    .map_err(|e| EngineError::Cuda(format!("stage sync: {e}")))?;
+                            }
+                            stage_in_flight[cur_stage] = false;
                         }
-                        let dst = &mut sbufs[cur_stage].as_mut_slice()[..stride];
+                        let slot_idx = pending_stage.len();
+                        let off = slot_idx * stride;
+                        let dst = &mut sbufs[cur_stage].as_mut_slice()[off..off + stride];
                         if t.contiguous_exact {
                             file.read_exact_at(dst, t.file_off as u64).map_err(|e| {
                                 EngineError::Invalid(format!(
@@ -752,16 +882,28 @@ impl ExpertPool {
                         } else {
                             pack_expert_into_slot(weights, t.layer, t.expert, &layout, dst)?;
                         }
-                        copy_h2d_async(
-                            &mut vram_slabs[v_slab],
-                            v_off,
-                            &sbufs[cur_stage].as_slice()[..stride],
-                            &copy_stream,
-                        )
-                        .map_err(|e| EngineError::Cuda(format!("vram h2d: {e}")))?;
-                        stage_in_flight = true;
-                        cur_stage ^= 1;
+                        pending_stage.push((slot_idx, v_slab, v_off));
+                        if pending_stage.len() >= stage_cap {
+                            flush_stage(
+                                &mut pending_stage,
+                                sbufs,
+                                evs,
+                                &mut cur_stage,
+                                &mut stage_in_flight,
+                                &mut vram_slabs,
+                            )?;
+                        }
                     }
+                }
+                if let (Some(sbufs), Some(evs)) = (stage_bufs.as_mut(), stage_events.as_ref()) {
+                    flush_stage(
+                        &mut pending_stage,
+                        sbufs,
+                        evs,
+                        &mut cur_stage,
+                        &mut stage_in_flight,
+                        &mut vram_slabs,
+                    )?;
                 }
             }
 
@@ -784,6 +926,14 @@ impl ExpertPool {
 
             stream_sync(&copy_stream)
                 .map_err(|e| EngineError::Cuda(format!("expert_pool final h2d sync: {e}")))?;
+            if startup_timing {
+                eprintln!(
+                    "tiering timing: expert_load={} targets (fast_path={}) in {:.1} ms",
+                    seq_targets.len(),
+                    all_ram_contiguous,
+                    t_ram_alloc.elapsed().as_secs_f64() * 1000.0
+                );
+            }
         }
 
         // Seed initial LRU recency from plan.vram_order (hottest first) so early misses evict
@@ -841,7 +991,13 @@ impl ExpertPool {
                 }
             }
         }
-        let (expert_ptrs_dev, vram_ptrs_dev, expert_meta_dev, hit_counts_dev, all_gate_up_same_in_scale) = if all_ram_mapped {
+        let (
+            expert_ptrs_dev,
+            vram_ptrs_dev,
+            expert_meta_dev,
+            hit_counts_dev,
+            all_gate_up_same_in_scale,
+        ) = if all_ram_mapped {
             let total = plan.num_layers * plan.experts_per_layer;
             let mut ptrs_u64 = vec![0u64; total];
             let mut vram_ptrs_u64 = vec![0u64; total];
@@ -935,7 +1091,8 @@ impl ExpertPool {
             hit_counts_dev,
             ram_slab_dev_ptrs,
             force_dev_moe: std::env::var("PHONON_DEV_MOE_FORCE").as_deref() == Ok("1"),
-            tiered_nosync_enabled: std::env::var("PHONON_TIERED_NOSYNC").ok().as_deref() != Some("0"),
+            tiered_nosync_enabled: std::env::var("PHONON_TIERED_NOSYNC").ok().as_deref()
+                != Some("0"),
             all_gate_up_same_in_scale,
             stats,
             warnings,
@@ -1011,10 +1168,7 @@ impl ExpertPool {
     }
 
     pub fn tiered_plan_tables(&self) -> Option<(&DeviceBuf, &DeviceBuf)> {
-        Some((
-            self.vram_ptrs_dev.as_ref()?,
-            self.expert_meta_dev.as_ref()?,
-        ))
+        Some((self.vram_ptrs_dev.as_ref()?, self.expert_meta_dev.as_ref()?))
     }
 
     /// Fast LRU touch for all-hit layers (zero promotions, zero transfers, zero heap allocs).
@@ -1057,10 +1211,7 @@ impl ExpertPool {
     }
 
     /// Flush any pending VRAM pointer table updates onto vram_ptrs_dev via a 1-warp SM kernel.
-    pub fn flush_vram_ptr_patches(
-        &self,
-        stream: &phonon_kernels::CudaStream,
-    ) -> EngineResult<()> {
+    pub fn flush_vram_ptr_patches(&self, stream: &phonon_kernels::CudaStream) -> EngineResult<()> {
         let Some(vram_ptrs_dev) = self.vram_ptrs_dev.as_ref() else {
             return Ok(());
         };
@@ -1486,6 +1637,17 @@ mod tests {
         );
         assert!(151 * layout.stride_bytes <= EXPERT_SLAB_TARGET_BYTES);
         assert!(152 * layout.stride_bytes > EXPERT_SLAB_TARGET_BYTES);
+        let thp_per = experts_per_slab(layout.stride_bytes, MAX_PINNED_THP_SLAB_BYTES);
+        assert!(thp_per > 0 && thp_per * layout.stride_bytes <= MAX_PINNED_THP_SLAB_BYTES);
+    }
+
+    #[test]
+    fn host_lru_mirror_disabled_when_all_vram_or_ram_capped() {
+        assert!(!should_enable_lru_mirror(false, 0, true, false));
+        assert!(!should_enable_lru_mirror(true, 4800, true, false));
+        assert!(!should_enable_lru_mirror(false, 4800, true, true));
+        assert!(!should_enable_lru_mirror(false, 4800, false, false));
+        assert!(should_enable_lru_mirror(false, 4800, true, false));
     }
 
     #[test]
