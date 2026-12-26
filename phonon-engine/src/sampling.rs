@@ -296,6 +296,9 @@ pub fn raw_top_logprobs(logits: &[f32], n: usize) -> Vec<(u32, f32)> {
     let (max_l, lse) = logsumexp(logits);
     let mut best: Vec<(u32, f32)> = Vec::with_capacity(n + 1);
     for (id, &l) in logits.iter().enumerate() {
+        if !l.is_finite() {
+            continue;
+        }
         if best.len() < n || l > best[n - 1].1 {
             best.push((id as u32, l));
             best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

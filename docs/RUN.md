@@ -51,7 +51,29 @@ The adjustments are applied in this order: `logit_bias`, penalties (`repetition_
 
 Log-probabilities: `"logprobs": true` adds a `logprobs.content` array to the choice (non-streaming) or to the streamed chunks, with one entry per generated token: `token`, `logprob`, `bytes` and `top_logprobs`. `"top_logprobs": N` (`0` to `20`, requires `logprobs: true`) lists the `N` most likely tokens at each position. Log-probabilities are those of the model itself, before temperature and the other sampling parameters. Stop tokens are not included.
 
-Unsupported parameters: a known parameter that Phonon does not support and that would change the output is rejected with HTTP 400 and an error that names it, for example `"parameter 'n' is not supported: only one choice per request is supported"`. This applies to `n` > 1, `best_of` > 1, `response_format` other than `{"type": "text"}`, and grammar / guided-decoding fields. Sending such a parameter with its default value (`n: 1`, `"response_format": {"type": "text"}`) is accepted. Unknown extra fields that do not change the output (`user`, `metadata`, `store`, vendor extras) are ignored.
+Unsupported parameters: a known parameter that Phonon does not support and that would change the output is rejected with HTTP 400 and an error that names it, for example `"parameter 'n' is not supported: only one choice per request is supported"`. This applies to `n` > 1, `best_of` > 1, and raw grammar / guided-decoding fields (use `response_format` instead). Sending such a parameter with its default value (`n: 1`, `best_of: 1`) is accepted. Unknown extra fields that do not change the output (`user`, `metadata`, `store`, vendor extras) are ignored.
+### Structured output (`response_format`)
+
+`POST /v1/chat/completions` accepts the OpenAI `response_format` field:
+
+- `{"type": "text"}` (default): no constraint.
+- `{"type": "json_object"}`: the reply is always one valid JSON object.
+- `{"type": "json_schema", "json_schema": {"name": "...", "schema": {...}, "strict": true}}`: the reply always matches the schema.
+
+The constraint is applied token by token during generation. If `max_tokens` (or the context limit) ends the reply before the JSON value is complete, the text is a valid prefix of a matching document but not complete JSON, and `finish_reason` is `length`. It works with streaming and non-streaming responses and with DFlash 2 on or off. With thinking enabled, the reasoning text is not constrained; the JSON constraint starts after `</think>`.
+
+Supported schema keywords: `type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `enum`, `const`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `anyOf`, `oneOf`, and local `$ref` to `$defs` or `definitions` (recursive definitions allowed). Annotation keywords such as `title` and `description` are ignored. With `strict: true` (the default), any other keyword is rejected; with `strict: false`, unsupported keywords are ignored. Invalid or unsupported schemas, an unknown `type`, and combining `json_object` or `json_schema` with `tools` (unless `tool_choice` is `"none"`) return HTTP 400.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "qwen4-35b-a3b-nvfp4",
+  "messages": [{"role": "user", "content": "Capital and population of Sweden"}],
+  "response_format": {"type": "json_schema", "json_schema": {"name": "capital",
+    "schema": {"type": "object", "properties": {"capital": {"type": "string"}, "population": {"type": "integer"}},
+                "required": ["capital", "population"], "additionalProperties": false}}},
+  "chat_template_kwargs": {"enable_thinking": false}
+}'
+```
 
 The server also takes the tiering flags (`--vram-reserve`, `--max-vram`, `--ram-reserve`, `--max-ram`, `--vram-experts`, `--ram-experts`, `--ngram-location`, `--ngram-cache`, `--expert-profile`, `--calibrate`) and their `PHONON_*` environment variables; see [TIERING.md](TIERING.md).
 

@@ -74,6 +74,8 @@ pub struct ChatCompletionRequest {
     /// Number of most likely tokens to return per position (0..=20); requires logprobs.
     #[serde(default)]
     pub top_logprobs: Option<i64>,
+    #[serde(default)]
+    pub response_format: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

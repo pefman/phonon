@@ -16,8 +16,6 @@ pub enum UnsupportedRule {
     Always,
     /// Accept only when the value equals this JSON literal (the harmless default).
     AcceptDefault(&'static str),
-    /// Accept when the value is null or an object whose "type" is "text".
-    AcceptTextFormat,
 }
 
 /// Single table of known parameters that are not supported (yet).
@@ -32,11 +30,6 @@ pub const UNSUPPORTED_PARAMS: &[(&str, UnsupportedRule, &str)] = &[
         "best_of",
         UnsupportedRule::AcceptDefault("1"),
         "only one choice per request is supported",
-    ),
-    (
-        "response_format",
-        UnsupportedRule::AcceptTextFormat,
-        "structured output is not supported",
     ),
     (
         "grammar",
@@ -89,9 +82,6 @@ pub fn check_unsupported(body: &Value) -> Option<(String, String)> {
                 let want: Value = serde_json::from_str(lit).unwrap_or(Value::Null);
                 *v == want
             }
-            UnsupportedRule::AcceptTextFormat => {
-                v.get("type").and_then(|t| t.as_str()) == Some("text")
-            }
         };
         if !ok {
             return Some((
@@ -125,15 +115,14 @@ mod tests {
     }
 
     #[test]
-    fn host_rejects_response_format_json() {
-        let (p, _) =
-            check_unsupported(&json!({"response_format": {"type": "json_object"}})).unwrap();
-        assert_eq!(p, "response_format");
-        let (p, _) = check_unsupported(
-            &json!({"response_format": {"type": "json_schema", "json_schema": {}}}),
-        )
-        .unwrap();
-        assert_eq!(p, "response_format");
+    fn host_allows_response_format_json() {
+        assert!(check_unsupported(&json!({"response_format": {"type": "json_object"}})).is_none());
+        assert!(
+            check_unsupported(
+                &json!({"response_format": {"type": "json_schema", "json_schema": {}}})
+            )
+            .is_none()
+        );
     }
 
     #[test]

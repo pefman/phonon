@@ -6,6 +6,7 @@ description = "OpenAI-compatible HTTP server for Phonon (Qwen4-35B-A3B-NVFP4)"
 
 [dependencies]
 phonon-engine = { path = "../phonon-engine" }
+phonon-grammar = { path = "../phonon-grammar" }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "net", "io-util"] }
 tokio-stream = "0.1"

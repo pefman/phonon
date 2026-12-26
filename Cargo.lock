@@ -918,6 +918,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "phonon-grammar"
+version = "2.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "phonon-kernels"
 version = "2.3.0"
 
@@ -936,6 +944,7 @@ version = "2.3.0"
 dependencies = [
  "axum",
  "phonon-engine",
+ "phonon-grammar",
  "serde",
  "serde_json",
  "tokio",

@@ -1033,7 +1033,11 @@ pub fn speculative_accept_stochastic(
     }
     let z = (1.0 - overlap).max(0.0);
     if z <= 1e-9 {
-        return (true, draft_tok, pd.max(1e-30).ln());
+        if pd > 0.0 {
+            return (true, draft_tok, pd.max(1e-30).ln());
+        }
+        let (tok, lp) = crate::sampling::sample_from_probs(p, rng_state);
+        return (false, tok, lp);
     }
     let target_u = next_f32(rng_state) * z;
     let mut acc = 0.0f32;
