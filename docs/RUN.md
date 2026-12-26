@@ -31,6 +31,28 @@ Endpoints:
 - `GET /v1/models`: reports `context_length`, `max_model_len`, and `max_running`
 - `POST /v1/chat/completions`: JSON and SSE streaming (including `stream_options.include_usage`), OpenAI `tools` / `tool_choice` / `tool_calls` / `role: "tool"`. Per-request thinking via `chat_template_kwargs: {"enable_thinking": false}` or `reasoning_effort`; thinking text is returned in `reasoning_content`.
 
+### Chat completion parameters
+
+Sampling parameters on `POST /v1/chat/completions`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `temperature` | `0` | `0` is greedy decoding; above `0` samples with this temperature |
+| `top_p` | `1` | Nucleus sampling: keep the smallest set of tokens whose probability sums to `top_p` |
+| `top_k` | `0` | Keep only the `top_k` most likely tokens (`0` = disabled) |
+| `min_p` | `0` | Keep tokens whose probability is at least `min_p` times the probability of the most likely token (`0` = disabled) |
+| `repetition_penalty` | `1` | Values above `1` make tokens already in the prompt or output less likely, below `1` more likely (must be > 0) |
+| `presence_penalty` | `0` | Subtracted once from the logit of every token already in the prompt or output (`-2` to `2`) |
+| `frequency_penalty` | `0` | Subtracted from a token's logit once per occurrence in the prompt or output (`-2` to `2`) |
+| `logit_bias` | none | Map of token id to a bias from `-100` to `100` added to that token's logit |
+| `seed` | `1` | Seed for sampling; the same seed and parameters give the same output |
+
+The adjustments are applied in this order: `logit_bias`, penalties (`repetition_penalty`, then `presence_penalty` and `frequency_penalty`), `temperature`, `top_k`, `top_p`, `min_p`. With `temperature: 0`, any `logit_bias`, penalty, `top_k` or `min_p` still applies and the most likely token after the adjustments is chosen. All of these work with DFlash 2 speculative decoding, which keeps the same output distribution. Requests that set none of the new parameters behave exactly as before. Out-of-range values return HTTP 400.
+
+Log-probabilities: `"logprobs": true` adds a `logprobs.content` array to the choice (non-streaming) or to the streamed chunks, with one entry per generated token: `token`, `logprob`, `bytes` and `top_logprobs`. `"top_logprobs": N` (`0` to `20`, requires `logprobs: true`) lists the `N` most likely tokens at each position. Log-probabilities are those of the model itself, before temperature and the other sampling parameters. Stop tokens are not included.
+
+Unsupported parameters: a known parameter that Phonon does not support and that would change the output is rejected with HTTP 400 and an error that names it, for example `"parameter 'n' is not supported: only one choice per request is supported"`. This applies to `n` > 1, `best_of` > 1, `response_format` other than `{"type": "text"}`, and grammar / guided-decoding fields. Sending such a parameter with its default value (`n: 1`, `"response_format": {"type": "text"}`) is accepted. Unknown extra fields that do not change the output (`user`, `metadata`, `store`, vendor extras) are ignored.
+
 The server also takes the tiering flags (`--vram-reserve`, `--max-vram`, `--ram-reserve`, `--max-ram`, `--vram-experts`, `--ram-experts`, `--ngram-location`, `--ngram-cache`, `--expert-profile`, `--calibrate`) and their `PHONON_*` environment variables; see [TIERING.md](TIERING.md).
 
 ## CLI: `phonon chat` and `phonon run`

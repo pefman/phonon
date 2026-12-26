@@ -50,6 +50,30 @@ pub struct ChatCompletionRequest {
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Keep only the top_k most likely tokens (0 = disabled).
+    #[serde(default)]
+    pub top_k: Option<i64>,
+    /// Keep tokens with probability >= min_p * best probability (0 = disabled).
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    /// Multiplicative penalty for tokens already in the prompt or output (1 = disabled).
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    /// Subtracted from logits of tokens already in the prompt or output (0 = disabled).
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    /// Subtracted per occurrence from logits of tokens already in the prompt or output.
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    /// Token id (as string) -> bias in [-100, 100] added to the logits.
+    #[serde(default)]
+    pub logit_bias: Option<std::collections::BTreeMap<String, f32>>,
+    /// Return log-probabilities of the output tokens.
+    #[serde(default)]
+    pub logprobs: Option<bool>,
+    /// Number of most likely tokens to return per position (0..=20); requires logprobs.
+    #[serde(default)]
+    pub top_logprobs: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,6 +122,8 @@ pub struct ChatChoice {
     pub index: usize,
     pub message: ChatResponseMessage,
     pub finish_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<ChoiceLogprobs>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +172,9 @@ pub struct ChatChunkChoice {
     pub index: usize,
     pub delta: ChatDelta,
     pub finish_reason: Option<String>,
+    /// Present (possibly null) on every choice when the request asked for logprobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Option<ChoiceLogprobs>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,10 +215,35 @@ pub struct HealthResponse {
     pub thinking: &'static str,
 }
 
+/// OpenAI-style log-probability content for one choice.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChoiceLogprobs {
+    pub content: Vec<TokenLogprobInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopLogprobInfo {
+    pub token: String,
+    pub logprob: f32,
+    pub bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenLogprobInfo {
+    pub token: String,
+    pub logprob: f32,
+    pub bytes: Option<Vec<u8>>,
+    pub top_logprobs: Vec<TopLogprobInfo>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ErrorBody {
     pub message: String,
     pub r#type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -238,6 +292,7 @@ mod tests {
                     ..Default::default()
                 },
                 finish_reason: None,
+                logprobs: None,
             }],
             usage: None,
         };

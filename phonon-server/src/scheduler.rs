@@ -20,7 +20,12 @@ const INTERLEAVED_PREFILL_CHUNK: usize = 512;
 #[derive(Debug)]
 pub enum TokenEvent {
     /// Emitted for each generated token.
-    Token { token_id: u32, logprob: f32 },
+    Token {
+        token_id: u32,
+        logprob: f32,
+        /// Raw-model logprob details, present only when the request asked for logprobs.
+        details: Option<phonon_engine::sampling::TokenLogprobs>,
+    },
     /// Prompt tokens reused from the prefix cache (sent once, before the first token).
     Prefilled { cached_tokens: usize },
     /// Normal completion (max_tokens, stop token, or cancelled).
@@ -34,6 +39,8 @@ pub struct SubmitRequest {
     pub req_id: String,
     pub prompt_ids: Vec<u32>,
     pub gen_opts: GenerateOpts,
+    /// Some(top_n) when the request asked for logprobs (top_n alternatives per token).
+    pub logprobs: Option<usize>,
     pub stop_token_ids: Vec<u32>,
     pub token_tx: tokio_mpsc::UnboundedSender<TokenEvent>,
     pub cancel_flag: Arc<AtomicBool>,
@@ -122,6 +129,7 @@ fn scheduler_loop_solo(
 
         let rp = progress.begin(req.queue_ticket, req.prompt_ids.len());
         engine.set_cancel_flag(Some(req.cancel_flag.clone()));
+        phonon_engine::sampling::set_logprob_capture(req.logprobs);
 
         let stop_ids = &req.stop_token_ids;
         let token_tx = &req.token_tx;
@@ -147,6 +155,11 @@ fn scheduler_loop_solo(
                     .send(TokenEvent::Token {
                         token_id: tid,
                         logprob: lp,
+                        details: if req.logprobs.is_some() {
+                            phonon_engine::sampling::pop_token_logprobs()
+                        } else {
+                            None
+                        },
                     })
                     .is_err()
                 {
@@ -158,6 +171,7 @@ fn scheduler_loop_solo(
         );
 
         engine.set_cancel_flag(None);
+        phonon_engine::sampling::set_logprob_capture(None);
         rp.finish();
 
         match res {
@@ -188,6 +202,7 @@ struct ActiveSlot {
     rp: RequestProgress,
     phase: SlotPhase,
     rng_state: u64,
+    logprobs: Option<usize>,
 }
 
 impl ActiveSlot {
@@ -204,13 +219,22 @@ impl ActiveSlot {
     }
 
     fn emit_token(&mut self, token_id: u32, logprob: f32) -> bool {
+        let details = if self.logprobs.is_some() {
+            phonon_engine::sampling::pop_token_logprobs()
+        } else {
+            None
+        };
         if self.is_cancelled() {
             return false;
         }
         self.rp.token();
         if self
             .token_tx
-            .send(TokenEvent::Token { token_id, logprob })
+            .send(TokenEvent::Token {
+                token_id,
+                logprob,
+                details,
+            })
             .is_err()
         {
             self.cancel_flag.store(true, Ordering::Relaxed);
@@ -322,7 +346,13 @@ fn scheduler_loop_batched(
             }
             let slot_id = free_slots.pop_front().unwrap();
             engine.reset_slot(slot_id);
-            let rng_state = req.gen_opts.sampling.map(|s| s.seed.max(1)).unwrap_or(1);
+            engine.begin_slot_sampler(slot_id, req.gen_opts.sampling.clone(), &req.prompt_ids);
+            let rng_state = req
+                .gen_opts
+                .sampling
+                .as_ref()
+                .map(|s| s.seed.max(1))
+                .unwrap_or(1);
             let rp = progress.begin(req.queue_ticket, req.prompt_ids.len());
             // Create a dummy QueueTicket? No, req.queue_ticket was moved into progress.begin;
             // we can't move req after moving one field unless we store the rest or pass a dummy.
@@ -338,6 +368,7 @@ fn scheduler_loop_batched(
                 rp,
                 phase: SlotPhase::Prefilling { offset: 0 },
                 rng_state,
+                logprobs: req.logprobs,
             });
         }
 
@@ -367,7 +398,7 @@ fn scheduler_loop_batched(
                     s.slot_id,
                     offset,
                     s.prompt_ids.len(),
-                    s.gen_opts.sampling.is_none(),
+                    s.gen_opts.sampling.is_none() && s.logprobs.is_none(),
                 )
             };
             let end = (offset + chunk_limit).min(prompt_len);
@@ -379,10 +410,13 @@ fn scheduler_loop_batched(
                     prefill_counter.store(end, Ordering::Relaxed);
                     if is_last {
                         let step_out = maybe_out.expect("last prefill chunk must return StepOut");
+                        let slot_id = active[pidx].slot_id;
+                        phonon_engine::sampling::set_logprob_capture(active[pidx].logprobs);
                         let (tok_id, lp) = {
                             let s = &mut active[pidx];
-                            Engine::sample_step_out(step_out, s.gen_opts.sampling, &mut s.rng_state)
+                            engine.sample_slot_step_out(slot_id, step_out, &mut s.rng_state)
                         };
+                        engine.push_slot_sampler_token(slot_id, tok_id);
                         let keep_going = active[pidx].emit_token(tok_id, lp);
                         let max_toks = active[pidx].gen_opts.max_tokens;
                         let pos_now = engine.slot_pos(slot_id);
@@ -454,7 +488,7 @@ fn scheduler_loop_batched(
                 _ => unreachable!(),
             };
             let max_toks = active[idx].gen_opts.max_tokens;
-            let sampling = active[idx].gen_opts.sampling;
+            let sampling = active[idx].gen_opts.sampling.clone();
             let remaining = max_toks.saturating_sub(generated);
 
             let primed_for_this = dflash_state.as_ref().is_some_and(|d| d.slot_id == slot_id);
@@ -464,6 +498,7 @@ fn scheduler_loop_batched(
                 if generated == 1 && engine.slot_pos(slot_id) > 0 {
                     match engine.dflash_prime_from_last_capture(slot_id) {
                         Ok(mut st) => {
+                            phonon_engine::sampling::set_logprob_capture(active[idx].logprobs);
                             match engine.dflash_solo_decode_step(
                                 &mut st,
                                 last_tok,
@@ -476,6 +511,7 @@ fn scheduler_loop_batched(
                                     let mut cur_tok = last_tok;
                                     let mut done = false;
                                     for (tid, lp) in emitted {
+                                        engine.push_slot_sampler_token(slot_id, tid);
                                         let keep = active[idx].emit_token(tid, lp);
                                         cur_gen += 1;
                                         cur_tok = tid;
@@ -521,13 +557,18 @@ fn scheduler_loop_batched(
                         }
                     }
                 } else {
-                    match engine.decode_batch_step(&[(slot_id, last_tok)], sampling.is_none()) {
+                    match engine.decode_batch_step(
+                        &[(slot_id, last_tok)],
+                        sampling.is_none() && active[idx].logprobs.is_none(),
+                    ) {
                         Ok(outs) => {
-                            let (tok_id, lp) = Engine::sample_step_out(
+                            phonon_engine::sampling::set_logprob_capture(active[idx].logprobs);
+                            let (tok_id, lp) = engine.sample_slot_step_out(
+                                slot_id,
                                 outs.into_iter().next().unwrap(),
-                                sampling,
                                 &mut active[idx].rng_state,
                             );
+                            engine.push_slot_sampler_token(slot_id, tok_id);
                             let keep_going = active[idx].emit_token(tok_id, lp);
                             let new_gen = generated + 1;
                             let pos_now = engine.slot_pos(slot_id);
@@ -564,6 +605,7 @@ fn scheduler_loop_batched(
                 }
             } else {
                 let mut st = dflash_state.take().unwrap();
+                phonon_engine::sampling::set_logprob_capture(active[idx].logprobs);
                 match engine.dflash_solo_decode_step(
                     &mut st,
                     last_tok,
@@ -576,6 +618,7 @@ fn scheduler_loop_batched(
                         let mut cur_tok = last_tok;
                         let mut done = false;
                         for (tid, lp) in emitted {
+                            engine.push_slot_sampler_token(slot_id, tid);
                             let keep = active[idx].emit_token(tid, lp);
                             cur_gen += 1;
                             cur_tok = tid;
@@ -632,15 +675,20 @@ fn scheduler_loop_batched(
             .collect();
         let all_greedy = decoding_indices
             .iter()
-            .all(|&idx| active[idx].gen_opts.sampling.is_none());
+            .all(|&idx| active[idx].gen_opts.sampling.is_none() && active[idx].logprobs.is_none());
 
         match engine.decode_batch_step(&items, all_greedy) {
             Ok(outs) => {
                 let mut to_finish: Vec<usize> = Vec::new();
                 for (&idx, step_out) in decoding_indices.iter().zip(outs) {
-                    let sampling = active[idx].gen_opts.sampling;
-                    let (tok_id, lp) =
-                        Engine::sample_step_out(step_out, sampling, &mut active[idx].rng_state);
+                    let slot_id_s = active[idx].slot_id;
+                    phonon_engine::sampling::set_logprob_capture(active[idx].logprobs);
+                    let (tok_id, lp) = engine.sample_slot_step_out(
+                        slot_id_s,
+                        step_out,
+                        &mut active[idx].rng_state,
+                    );
+                    engine.push_slot_sampler_token(slot_id_s, tok_id);
                     let keep_going = active[idx].emit_token(tok_id, lp);
                     let (new_gen, max_toks, slot_id) = {
                         let s = &mut active[idx];
