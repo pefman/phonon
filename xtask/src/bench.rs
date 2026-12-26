@@ -326,6 +326,7 @@ pub fn write_engine_entry(
                         temperature: 0.7,
                         top_p: 0.9,
                         seed: 42,
+                        controls: Default::default(),
                     }),
                 },
                 &mut hooks,

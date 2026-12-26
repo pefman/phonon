@@ -91,6 +91,26 @@ impl Tok {
         Ok(ids.into_iter().map(|t| t.id()).collect())
     }
 
+    /// Vocabulary piece for a token id (byte-level BPE form, e.g. with the leading-space marker).
+    pub fn id_to_piece(&self, id: u32) -> Option<String> {
+        self.inner.id_to_token(id)
+    }
+
+    /// Raw bytes a token id contributes to the output. Byte-level BPE pieces are mapped
+    /// back to their bytes; added special tokens are plain text and map to themselves.
+    pub fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        let piece = self.inner.id_to_token(id)?;
+        let map = byte_level_inverse();
+        let mut out = Vec::with_capacity(piece.len());
+        for ch in piece.chars() {
+            match map.get(&ch) {
+                Some(&b) => out.push(b),
+                None => out.extend_from_slice(ch.to_string().as_bytes()),
+            }
+        }
+        Some(out)
+    }
+
     /// Decode generated token IDs into text (skipping special tokens, matching
     /// vLLM's detokenized `text` field in `trace.json`).
     pub fn decode_ids(&self, ids: &[u32]) -> EngineResult<String> {
@@ -111,6 +131,33 @@ impl Tok {
             .decode(ids, &opts)
             .map_err(|e| EngineError::Tokenizer(format!("decode_raw failed: {e}")))
     }
+}
+
+/// Inverse of the GPT-2 / byte-level BPE byte-to-unicode mapping.
+fn byte_level_inverse() -> &'static std::collections::HashMap<char, u8> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<char, u8>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut direct: Vec<u32> = Vec::new();
+        direct.extend(33..=126);
+        direct.extend(161..=172);
+        direct.extend(174..=255);
+        let mut map = std::collections::HashMap::new();
+        let mut n = 0u32;
+        for b in 0u32..256 {
+            let ch = if direct.contains(&b) {
+                b
+            } else {
+                let c = 256 + n;
+                n += 1;
+                c
+            };
+            if let Some(c) = char::from_u32(ch) {
+                map.insert(c, b as u8);
+            }
+        }
+        map
+    })
 }
 
 #[cfg(test)]

@@ -6,6 +6,9 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 ### Added
 - **Prompt-prefix cache with continuous batching:** the prompt-prefix cache now works with `--max-running` above 1. Each concurrent sequence tracks its own cached prefix, and all sequences share one cache, so requests that share a prompt prefix reuse it while running side by side. Snapshots taken by one sequence can be restored by another, including chunk-boundary snapshots made while the first request is still prefilling. Sequences still running are protected from cache eviction. With `--max-running 1` (the default), output and speed are unchanged.
+- **More sampling parameters** on `/v1/chat/completions`: `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty` and `logit_bias`, next to `temperature`, `top_p` and `seed`. They work with DFlash 2 speculative decoding, and with `temperature: 0` they still apply (the most likely token after the adjustments is chosen). See [docs/RUN.md](docs/RUN.md#chat-completion-parameters).
+- **Log-probabilities:** `logprobs` and `top_logprobs` (0 to 20) return per-token log-probabilities and the most likely alternatives, with token text and bytes, for streaming and non-streaming chat completions.
+- **Errors for unsupported parameters:** known parameters that are not supported and would change the output (`n` > 1, `best_of` > 1, `response_format` other than text, grammar fields) now return HTTP 400 naming the parameter instead of being silently ignored. Unknown extra fields are still ignored.
 
 ## [2.3.0] - 2026-12-25
 
