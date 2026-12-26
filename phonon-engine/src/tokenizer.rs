@@ -13,6 +13,7 @@ use crate::{EngineError, EngineResult};
 /// Loaded Qwen4 tokenizer backed by `tokenizer.json`.
 pub struct Tok {
     inner: Tokenizer,
+    json_path: std::path::PathBuf,
 }
 
 /// Resolve the tokenizer directory: an explicit `--tokenizer` wins; otherwise
@@ -64,18 +65,27 @@ impl Tok {
         {
             return Ok(Self {
                 inner: cached.clone(),
+                json_path: key,
             });
         }
         let inner = tokenizers::from_file(&file)
             .map_err(|e| EngineError::Tokenizer(format!("load {}: {e}", file.display())))?;
         if let Ok(mut cache) = CACHE.lock() {
-            *cache = Some((key, inner.clone()));
+            *cache = Some((key.clone(), inner.clone()));
         }
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            json_path: key,
+        })
     }
 
     /// Look up the vocabulary ID for a token string (including special tokens
     /// such as `<|im_end|>`, `<think>`, `</think>`).
+    /// Path to the loaded \`tokenizer.json\` file.
+    pub fn tokenizer_json_path(&self) -> &Path {
+        &self.json_path
+    }
+
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
         self.inner.token_to_id(token)
     }

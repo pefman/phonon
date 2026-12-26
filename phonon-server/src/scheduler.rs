@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread;
 
+use phonon_engine::constraint::TokenConstraint;
 use phonon_engine::dflash2::SoloDFlashState;
 use phonon_engine::engine::{Engine, GenerateOpts};
 use phonon_engine::hooks::HookBus;
@@ -38,6 +39,7 @@ pub struct SubmitRequest {
     pub token_tx: tokio_mpsc::UnboundedSender<TokenEvent>,
     pub cancel_flag: Arc<AtomicBool>,
     pub queue_ticket: QueueTicket,
+    pub constraint: Option<Box<dyn TokenConstraint>>,
 }
 
 enum SchedulerCmd {
@@ -112,7 +114,7 @@ fn scheduler_loop_solo(
             }
         }
 
-        let Some(req) = queue.pop_front() else {
+        let Some(mut req) = queue.pop_front() else {
             continue;
         };
         if is_cancelled(&req) {
@@ -128,9 +130,10 @@ fn scheduler_loop_solo(
         let cancel_flag = &req.cancel_flag;
         let mut first_token = true;
 
-        let res = engine.generate_streaming(
+        let res = engine.generate_streaming_constrained(
             &req.prompt_ids,
             req.gen_opts,
+            req.constraint.as_deref_mut(),
             &mut HookBus::disabled(),
             |tid, lp| {
                 if cancel_flag.load(Ordering::Relaxed) || token_tx.is_closed() {
@@ -188,6 +191,7 @@ struct ActiveSlot {
     rp: RequestProgress,
     phase: SlotPhase,
     rng_state: u64,
+    constraint: Option<Box<dyn TokenConstraint>>,
 }
 
 impl ActiveSlot {
@@ -201,6 +205,10 @@ impl ActiveSlot {
 
     fn is_decoding(&self) -> bool {
         matches!(self.phase, SlotPhase::Decoding { .. })
+    }
+
+    fn constraint_active(&self) -> bool {
+        self.constraint.as_deref().is_some_and(|c| c.is_active())
     }
 
     fn emit_token(&mut self, token_id: u32, logprob: f32) -> bool {
@@ -338,6 +346,7 @@ fn scheduler_loop_batched(
                 rp,
                 phase: SlotPhase::Prefilling { offset: 0 },
                 rng_state,
+                constraint: req.constraint,
             });
         }
 
@@ -367,7 +376,7 @@ fn scheduler_loop_batched(
                     s.slot_id,
                     offset,
                     s.prompt_ids.len(),
-                    s.gen_opts.sampling.is_none(),
+                    s.gen_opts.sampling.is_none() && !s.constraint_active(),
                 )
             };
             let end = (offset + chunk_limit).min(prompt_len);
@@ -381,7 +390,12 @@ fn scheduler_loop_batched(
                         let step_out = maybe_out.expect("last prefill chunk must return StepOut");
                         let (tok_id, lp) = {
                             let s = &mut active[pidx];
-                            Engine::sample_step_out(step_out, s.gen_opts.sampling, &mut s.rng_state)
+                            Engine::sample_step_out_constrained(
+                                step_out,
+                                s.gen_opts.sampling,
+                                &mut s.rng_state,
+                                s.constraint.as_deref_mut(),
+                            )
                         };
                         let keep_going = active[pidx].emit_token(tok_id, lp);
                         let max_toks = active[pidx].gen_opts.max_tokens;
@@ -464,12 +478,14 @@ fn scheduler_loop_batched(
                 if generated == 1 && engine.slot_pos(slot_id) > 0 {
                     match engine.dflash_prime_from_last_capture(slot_id) {
                         Ok(mut st) => {
-                            match engine.dflash_solo_decode_step(
+                            let slot = &mut active[idx];
+                            match engine.dflash_solo_decode_step_constrained(
                                 &mut st,
                                 last_tok,
                                 remaining,
                                 sampling,
-                                &mut active[idx].rng_state,
+                                &mut slot.rng_state,
+                                slot.constraint.as_deref_mut(),
                             ) {
                                 Ok(emitted) => {
                                     let mut cur_gen = generated;
@@ -521,12 +537,15 @@ fn scheduler_loop_batched(
                         }
                     }
                 } else {
-                    match engine.decode_batch_step(&[(slot_id, last_tok)], sampling.is_none()) {
+                    let b1_greedy = sampling.is_none() && !active[idx].constraint_active();
+                    match engine.decode_batch_step(&[(slot_id, last_tok)], b1_greedy) {
                         Ok(outs) => {
-                            let (tok_id, lp) = Engine::sample_step_out(
+                            let slot = &mut active[idx];
+                            let (tok_id, lp) = Engine::sample_step_out_constrained(
                                 outs.into_iter().next().unwrap(),
                                 sampling,
-                                &mut active[idx].rng_state,
+                                &mut slot.rng_state,
+                                slot.constraint.as_deref_mut(),
                             );
                             let keep_going = active[idx].emit_token(tok_id, lp);
                             let new_gen = generated + 1;
@@ -564,12 +583,14 @@ fn scheduler_loop_batched(
                 }
             } else {
                 let mut st = dflash_state.take().unwrap();
-                match engine.dflash_solo_decode_step(
+                let slot = &mut active[idx];
+                match engine.dflash_solo_decode_step_constrained(
                     &mut st,
                     last_tok,
                     remaining,
                     sampling,
-                    &mut active[idx].rng_state,
+                    &mut slot.rng_state,
+                    slot.constraint.as_deref_mut(),
                 ) {
                     Ok(emitted) => {
                         let mut cur_gen = generated;
@@ -632,15 +653,20 @@ fn scheduler_loop_batched(
             .collect();
         let all_greedy = decoding_indices
             .iter()
-            .all(|&idx| active[idx].gen_opts.sampling.is_none());
+            .all(|&idx| active[idx].gen_opts.sampling.is_none() && !active[idx].constraint_active());
 
         match engine.decode_batch_step(&items, all_greedy) {
             Ok(outs) => {
                 let mut to_finish: Vec<usize> = Vec::new();
                 for (&idx, step_out) in decoding_indices.iter().zip(outs) {
-                    let sampling = active[idx].gen_opts.sampling;
-                    let (tok_id, lp) =
-                        Engine::sample_step_out(step_out, sampling, &mut active[idx].rng_state);
+                    let slot = &mut active[idx];
+                    let sampling = slot.gen_opts.sampling;
+                    let (tok_id, lp) = Engine::sample_step_out_constrained(
+                        step_out,
+                        sampling,
+                        &mut slot.rng_state,
+                        slot.constraint.as_deref_mut(),
+                    );
                     let keep_going = active[idx].emit_token(tok_id, lp);
                     let (new_gen, max_toks, slot_id) = {
                         let s = &mut active[idx];

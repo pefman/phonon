@@ -31,6 +31,29 @@ Endpoints:
 - `GET /v1/models`: reports `context_length`, `max_model_len`, and `max_running`
 - `POST /v1/chat/completions`: JSON and SSE streaming (including `stream_options.include_usage`), OpenAI `tools` / `tool_choice` / `tool_calls` / `role: "tool"`. Per-request thinking via `chat_template_kwargs: {"enable_thinking": false}` or `reasoning_effort`; thinking text is returned in `reasoning_content`.
 
+### Structured output (`response_format`)
+
+`POST /v1/chat/completions` accepts the OpenAI `response_format` field:
+
+- `{"type": "text"}` (default): no constraint.
+- `{"type": "json_object"}`: the reply is always one valid JSON object.
+- `{"type": "json_schema", "json_schema": {"name": "...", "schema": {...}, "strict": true}}`: the reply always matches the schema.
+
+The constraint is applied token by token during generation. If `max_tokens` (or the context limit) ends the reply before the JSON value is complete, the text is a valid prefix of a matching document but not complete JSON, and `finish_reason` is `length`. It works with streaming and non-streaming responses and with DFlash 2 on or off. With thinking enabled, the reasoning text is not constrained; the JSON constraint starts after `</think>`.
+
+Supported schema keywords: `type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `enum`, `const`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `anyOf`, `oneOf`, and local `$ref` to `$defs` or `definitions` (recursive definitions allowed). Annotation keywords such as `title` and `description` are ignored. With `strict: true` (the default), any other keyword is rejected; with `strict: false`, unsupported keywords are ignored. Invalid or unsupported schemas, an unknown `type`, and combining `json_object` or `json_schema` with `tools` (unless `tool_choice` is `"none"`) return HTTP 400.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "qwen4-35b-a3b-nvfp4",
+  "messages": [{"role": "user", "content": "Capital and population of Sweden"}],
+  "response_format": {"type": "json_schema", "json_schema": {"name": "capital",
+    "schema": {"type": "object", "properties": {"capital": {"type": "string"}, "population": {"type": "integer"}},
+                "required": ["capital", "population"], "additionalProperties": false}}},
+  "chat_template_kwargs": {"enable_thinking": false}
+}'
+```
+
 The server also takes the tiering flags (`--vram-reserve`, `--max-vram`, `--ram-reserve`, `--max-ram`, `--vram-experts`, `--ram-experts`, `--ngram-location`, `--ngram-cache`, `--expert-profile`, `--calibrate`) and their `PHONON_*` environment variables; see [TIERING.md](TIERING.md).
 
 ## CLI: `phonon chat` and `phonon run`

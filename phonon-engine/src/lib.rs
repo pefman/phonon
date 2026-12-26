@@ -9,6 +9,7 @@
 // chunks_exact(N) is kept over as_chunks::<N>() to avoid churn in decode/convert paths.
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
+pub mod constraint;
 pub mod dense;
 pub mod dflash2;
 pub mod engine;

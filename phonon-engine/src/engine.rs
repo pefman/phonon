@@ -38,6 +38,7 @@ use crate::prefix_cache::{
 pub use crate::prefix_cache::{PrefixCacheMode, PrefixCacheStats, common_prefix_len};
 use crate::qsa::{QsaConfig, QsaGpuWorkspace, QsaWeightsGpu, qsa_core_forward};
 use crate::registry::{LayerKind, Registry};
+use crate::constraint::TokenConstraint;
 use crate::sampling::{logits_to_top_p_probs, sample_from_probs};
 use crate::tiering::{
     ExpertProfile, MIB, ModelMemDims, NgramMode, SystemMemoryProbe, TierOpts, TierPlan,
@@ -5609,11 +5610,28 @@ impl Engine {
     where
         F: FnMut(u32, f32) -> bool,
     {
+        self.generate_streaming_constrained(prompt_ids, gen_opts, None, hooks, on_token)
+    }
+
+    /// Stream generated tokens with an optional per-request TokenConstraint
+    /// (e.g. JSON / JSON Schema structured output). Passing None executes the exact
+    /// default path with zero overhead.
+    pub fn generate_streaming_constrained<F>(
+        &mut self,
+        prompt_ids: &[u32],
+        gen_opts: GenerateOpts,
+        constraint: Option<&mut (dyn TokenConstraint + '_)>,
+        hooks: &mut HookBus,
+        on_token: F,
+    ) -> EngineResult<Generation>
+    where
+        F: FnMut(u32, f32) -> bool,
+    {
         self.prefix_last_usable = false;
         let t = Instant::now();
         let mut first_ms = None;
         let mut on_token = on_token;
-        let g = self.generate_streaming_inner(prompt_ids, gen_opts, hooks, |id, lp| {
+        let g = self.generate_streaming_inner(prompt_ids, gen_opts, constraint, hooks, |id, lp| {
             if first_ms.is_none() {
                 first_ms = Some(t.elapsed().as_secs_f64() * 1000.0);
             }
@@ -5649,6 +5667,7 @@ impl Engine {
         &mut self,
         prompt_ids: &[u32],
         gen_opts: GenerateOpts,
+        mut constraint: Option<&mut (dyn TokenConstraint + '_)>,
         hooks: &mut HookBus,
         mut on_token: F,
     ) -> EngineResult<Generation>
@@ -5715,6 +5734,7 @@ impl Engine {
                 start,
                 prefix_usable,
                 gen_opts,
+                constraint,
                 hooks,
                 on_token,
             );
@@ -5729,11 +5749,13 @@ impl Engine {
         let mut last_out = ForwardOut::Logits(Vec::new());
         let chunks: Vec<&[u32]> = prefill_spans(prompt_ids, start, self.prefill_chunk);
         if prefix_usable {
+            let prefill_fast_greedy =
+                use_fast_greedy && !constraint.as_deref().is_some_and(|c| c.is_active());
             let Some((out, mut rchunk)) = self.prefill_chunks_chained(
                 &chunks,
                 start,
                 prefix_usable,
-                use_fast_greedy,
+                prefill_fast_greedy,
                 hooks,
                 gen_opts.record_routed_experts,
                 true,
@@ -5807,10 +5829,15 @@ impl Engine {
         let mut rng_state = gen_opts.sampling.map(|s| s.seed.max(1)).unwrap_or(1);
         let t_dec = Instant::now();
         for step in 0..gen_opts.max_tokens {
-            let (next_id, lp, t5) = match &last_out {
+            let (next_id, lp, t5) = match &mut last_out {
                 ForwardOut::GreedyTop5(id, lp, gt5) => (*id, *lp, gt5.clone()),
                 ForwardOut::VerifyGreedy(..) | ForwardOut::VerifyLogits(..) => unreachable!(),
                 ForwardOut::Logits(logits) => {
+                    if let Some(c) = constraint.as_deref_mut()
+                        && c.is_active()
+                    {
+                        c.mask_logits(logits);
+                    }
                     if let Some(s) = gen_opts.sampling {
                         let (sid, slp) =
                             sample_top_p(logits, s.temperature, s.top_p, &mut rng_state);
@@ -5821,6 +5848,9 @@ impl Engine {
                     }
                 }
             };
+            if let Some(c) = constraint.as_deref_mut() {
+                c.accept_token(next_id);
+            }
             token_ids.push(next_id);
             logprobs.push(lp);
             top5.push(t5);
@@ -5837,12 +5867,14 @@ impl Engine {
                     break;
                 }
                 if use_fast_greedy {
+                    let step_fast_greedy =
+                        !constraint.as_deref().is_some_and(|c| c.is_active());
                     let (out, mut rc) = self.forward_chunk_chained(
                         0,
                         &[next_id],
                         hooks,
                         gen_opts.record_routed_experts,
-                        true,
+                        step_fast_greedy,
                     )?;
                     last_out = out;
                     if gen_opts.record_routed_experts {
@@ -5891,9 +5923,23 @@ impl Engine {
         sampling: Option<SamplingOpts>,
         rng_state: &mut u64,
     ) -> (u32, f32) {
-        match out {
+        Self::sample_step_out_constrained(out, sampling, rng_state, None)
+    }
+
+    pub fn sample_step_out_constrained(
+        out: StepOut,
+        sampling: Option<SamplingOpts>,
+        rng_state: &mut u64,
+        mut constraint: Option<&mut (dyn TokenConstraint + '_)>,
+    ) -> (u32, f32) {
+        let (tid, lp) = match out {
             StepOut::Greedy { token_id, logprob } => (token_id, logprob),
-            StepOut::Logits(logits) => {
+            StepOut::Logits(mut logits) => {
+                if let Some(c) = constraint.as_deref_mut()
+                    && c.is_active()
+                {
+                    c.mask_logits(&mut logits);
+                }
                 if let Some(samp) = sampling {
                     sample_top_p(&logits, samp.temperature, samp.top_p, rng_state)
                 } else {
@@ -5901,7 +5947,11 @@ impl Engine {
                     (id, lp)
                 }
             }
+        };
+        if let Some(c) = constraint {
+            c.accept_token(tid);
         }
+        (tid, lp)
     }
 
     /// Run one prefill chunk for slot_id.
@@ -6675,6 +6725,7 @@ impl Engine {
         start: usize,
         prefix_usable: bool,
         gen_opts: GenerateOpts,
+        mut constraint: Option<&mut (dyn TokenConstraint + '_)>,
         hooks: &mut HookBus,
         mut on_token: F,
     ) -> EngineResult<Generation>
@@ -6694,11 +6745,13 @@ impl Engine {
         }
         let t0 = Instant::now();
         let chunks: Vec<&[u32]> = prefill_spans(prompt_ids, start, self.prefill_chunk);
+        let prefill_fast_greedy =
+            is_greedy && !constraint.as_deref().is_some_and(|c| c.is_active());
         let Some((last_out, _)) = self.prefill_chunks_chained(
             &chunks,
             start,
             prefix_usable,
-            is_greedy,
+            prefill_fast_greedy,
             hooks,
             false,
             true,
@@ -6741,7 +6794,12 @@ impl Engine {
 
         let (first_id, first_lp, first_top5) = match last_out {
             ForwardOut::GreedyTop5(id, lp, t5) => (id, lp, t5),
-            ForwardOut::Logits(logits) => {
+            ForwardOut::Logits(mut logits) => {
+                if let Some(c) = constraint.as_deref_mut()
+                    && c.is_active()
+                {
+                    c.mask_logits(&mut logits);
+                }
                 let (gid, glp, gt5) = sample_greedy_top5(&logits);
                 if let Some(samp) = gen_opts.sampling {
                     let (sid, slp) =
@@ -6753,6 +6811,9 @@ impl Engine {
             }
             _ => unreachable!(),
         };
+        if let Some(c) = constraint.as_deref_mut() {
+            c.accept_token(first_id);
+        }
 
         token_ids.push(first_id);
         logprobs.push(first_lp);
@@ -6793,6 +6854,7 @@ impl Engine {
                 gen_opts.sampling,
                 &mut rng_state,
                 &mut stats,
+                constraint.as_mut().map(|c| &mut **c as &mut dyn TokenConstraint),
             )?;
 
             let mut stopped = false;
@@ -6857,6 +6919,25 @@ impl Engine {
         sampling: Option<SamplingOpts>,
         rng_state: &mut u64,
     ) -> EngineResult<Vec<(u32, f32)>> {
+        self.dflash_solo_decode_step_constrained(
+            state,
+            last_emitted,
+            max_emit,
+            sampling,
+            rng_state,
+            None,
+        )
+    }
+
+    pub fn dflash_solo_decode_step_constrained(
+        &mut self,
+        state: &mut SoloDFlashState,
+        last_emitted: u32,
+        max_emit: usize,
+        sampling: Option<SamplingOpts>,
+        rng_state: &mut u64,
+        constraint: Option<&mut (dyn TokenConstraint + '_)>,
+    ) -> EngineResult<Vec<(u32, f32)>> {
         let mut dummy_stats = DFlash2Stats::default();
         let rows = self.dflash_solo_decode_step_ex(
             state,
@@ -6865,6 +6946,7 @@ impl Engine {
             sampling,
             rng_state,
             &mut dummy_stats,
+            constraint,
         )?;
         Ok(rows.into_iter().map(|(id, lp, _)| (id, lp)).collect())
     }
@@ -6877,9 +6959,11 @@ impl Engine {
         sampling: Option<SamplingOpts>,
         rng_state: &mut u64,
         stats: &mut DFlash2Stats,
+        mut constraint: Option<&mut (dyn TokenConstraint + '_)>,
     ) -> EngineResult<Vec<(u32, f32, Vec<(u32, f32)>)>> {
         let slot_id = state.slot_id;
         let is_greedy = sampling.is_none();
+        let use_fast_greedy = is_greedy && !constraint.as_deref().is_some_and(|c| c.is_active());
         let block_cfg = self.dflash.as_ref().unwrap().block_size;
         if state.cur_block == 0 {
             state.cur_block = block_cfg;
@@ -6892,7 +6976,7 @@ impl Engine {
 
         if q_len <= 1 || state.cooldown_remaining > 0 {
             let t1_start = Instant::now();
-            let outs = self.decode_batch_step(&[(slot_id, last_emitted)], is_greedy)?;
+            let outs = self.decode_batch_step(&[(slot_id, last_emitted)], use_fast_greedy)?;
             let t1_ms = t1_start.elapsed().as_secs_f64() * 1000.0;
             self.dflash_t1_samples += 1;
             if self.dflash_t1_samples >= 3 {
@@ -6902,8 +6986,12 @@ impl Engine {
                     self.dflash_t1_ms_ema = 0.8 * self.dflash_t1_ms_ema + 0.2 * t1_ms;
                 }
             }
-            let (tid, lp) =
-                Self::sample_step_out(outs.into_iter().next().unwrap(), sampling, rng_state);
+            let (tid, lp) = Self::sample_step_out_constrained(
+                outs.into_iter().next().unwrap(),
+                sampling,
+                rng_state,
+                constraint.as_mut().map(|c| &mut **c as &mut dyn TokenConstraint),
+            );
             let end_pos = self.slots[slot_id].pos_cursor;
             state.pending_ctx_len = 0;
             state.kv_pos = end_pos;
@@ -7024,14 +7112,18 @@ impl Engine {
         if verify_t == 1 {
             // Confidence too low to justify multi-token verify: run fast T=1 decode (skips GDN/PLE snapshots).
             let tv = Instant::now();
-            let outs = self.decode_batch_step(&[(slot_id, last_emitted)], is_greedy)?;
+            let outs = self.decode_batch_step(&[(slot_id, last_emitted)], use_fast_greedy)?;
             let v_ms = tv.elapsed().as_secs_f64() * 1000.0;
             stats.verify_ms += v_ms;
             if let Some(df) = self.dflash.as_mut() {
                 df.record_verify_ms(1, v_ms);
             }
-            let (tid, lp) =
-                Self::sample_step_out(outs.into_iter().next().unwrap(), sampling, rng_state);
+            let (tid, lp) = Self::sample_step_out_constrained(
+                outs.into_iter().next().unwrap(),
+                sampling,
+                rng_state,
+                constraint.as_mut().map(|c| &mut **c as &mut dyn TokenConstraint),
+            );
             emitted.push((tid, lp, vec![(tid, lp)]));
             state.pending_ctx_len = 1;
         } else {
@@ -7060,7 +7152,7 @@ impl Engine {
                 &mut hooks,
                 false,
                 ChainOutMode::DFlashVerify {
-                    fast_greedy: is_greedy,
+                    fast_greedy: use_fast_greedy,
                 },
             )?;
             let v_ms = tv.elapsed().as_secs_f64() * 1000.0;
@@ -7071,44 +7163,110 @@ impl Engine {
 
             match vout {
                 ForwardOut::VerifyGreedy(rows) => {
+                    let mut stopped_on_activation = false;
                     for j in 0..k {
                         let (tid, tlp, ref t5) = rows[j];
                         emitted.push((tid, tlp, t5.clone()));
+                        let just_activated = if let Some(c) = constraint.as_deref_mut() {
+                            let was = c.is_active();
+                            c.accept_token(tid);
+                            !was && c.is_active()
+                        } else {
+                            false
+                        };
+                        if just_activated {
+                            // Constraint activated mid-window (e.g. '</think>'): stop here
+                            // without incrementing accepted so emitted.len() == accepted + 1
+                            // and the next step masks the first constrained token with full logits.
+                            stopped_on_activation = true;
+                            break;
+                        }
                         if tid == drafts[j] {
                             accepted += 1;
                         } else {
                             break;
                         }
                     }
-                    if accepted == k {
+                    if !stopped_on_activation && accepted == k {
                         let (bid, blp, ref bt5) = rows[k];
                         emitted.push((bid, blp, bt5.clone()));
-                    }
-                }
-                ForwardOut::VerifyLogits(rows) => {
-                    let samp = sampling.unwrap();
-                    for j in 0..k {
-                        let p = logits_to_top_p_probs(&rows[j], samp.temperature, samp.top_p);
-                        let (_, _, gt5) = sample_greedy_top5(&rows[j]);
-                        let q_sparse = stochastic_qs
-                            .as_ref()
-                            .and_then(|qs| qs.get(j))
-                            .map(|v| v.as_slice())
-                            .unwrap_or(&[]);
-                        let (acc, tok, lp) =
-                            speculative_accept_stochastic(&p, drafts[j], q_sparse, rng_state);
-                        emitted.push((tok, lp, gt5));
-                        if acc {
-                            accepted += 1;
-                        } else {
-                            break;
+                        if let Some(c) = constraint.as_deref_mut() {
+                            c.accept_token(bid);
                         }
                     }
-                    if accepted == k {
-                        let p = logits_to_top_p_probs(&rows[k], samp.temperature, samp.top_p);
-                        let (_, _, gt5) = sample_greedy_top5(&rows[k]);
-                        let (btok, blp) = sample_from_probs(&p, rng_state);
-                        emitted.push((btok, blp, gt5));
+                }
+                ForwardOut::VerifyLogits(mut rows) => {
+                    if let Some(samp) = sampling {
+                        for j in 0..k {
+                            if let Some(c) = constraint.as_deref_mut()
+                                && c.is_active()
+                            {
+                                c.mask_logits(&mut rows[j]);
+                            }
+                            let p = logits_to_top_p_probs(&rows[j], samp.temperature, samp.top_p);
+                            let (_, _, gt5) = sample_greedy_top5(&rows[j]);
+                            let q_sparse = stochastic_qs
+                                .as_ref()
+                                .and_then(|qs| qs.get(j))
+                                .map(|v| v.as_slice())
+                                .unwrap_or(&[]);
+                            let (acc, tok, lp) =
+                                speculative_accept_stochastic(&p, drafts[j], q_sparse, rng_state);
+                            emitted.push((tok, lp, gt5));
+                            if let Some(c) = constraint.as_deref_mut() {
+                                c.accept_token(tok);
+                            }
+                            if acc {
+                                accepted += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if accepted == k {
+                            if let Some(c) = constraint.as_deref_mut()
+                                && c.is_active()
+                            {
+                                c.mask_logits(&mut rows[k]);
+                            }
+                            let p = logits_to_top_p_probs(&rows[k], samp.temperature, samp.top_p);
+                            let (_, _, gt5) = sample_greedy_top5(&rows[k]);
+                            let (btok, blp) = sample_from_probs(&p, rng_state);
+                            emitted.push((btok, blp, gt5));
+                            if let Some(c) = constraint.as_deref_mut() {
+                                c.accept_token(btok);
+                            }
+                        }
+                    } else {
+                        // Greedy verification with active token constraint (masked argmax).
+                        for j in 0..k {
+                            if let Some(c) = constraint.as_deref_mut()
+                                && c.is_active()
+                            {
+                                c.mask_logits(&mut rows[j]);
+                            }
+                            let (tid, tlp, gt5) = sample_greedy_top5(&rows[j]);
+                            emitted.push((tid, tlp, gt5));
+                            if let Some(c) = constraint.as_deref_mut() {
+                                c.accept_token(tid);
+                            }
+                            if tid == drafts[j] {
+                                accepted += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if accepted == k {
+                            if let Some(c) = constraint.as_deref_mut()
+                                && c.is_active()
+                            {
+                                c.mask_logits(&mut rows[k]);
+                            }
+                            let (bid, blp, bt5) = sample_greedy_top5(&rows[k]);
+                            emitted.push((bid, blp, bt5));
+                            if let Some(c) = constraint.as_deref_mut() {
+                                c.accept_token(bid);
+                            }
+                        }
                     }
                 }
                 _ => unreachable!(),
@@ -7221,6 +7379,13 @@ impl Engine {
                 || (state.active_steps >= 3 && state.ema_al < DFLASH2_INITIAL_MIN_AL)
         };
 
+        // While a grammar constraint is active, never pause speculation: isolated
+        // zero-accept steps at grammar boundaries (e.g. inside numbers) made the
+        // gating park DFlash in long T=1 cooldowns (doubling up to 128 steps) even
+        // though acceptance stayed high (~0.85-0.9) and speculation was ~1.5x faster
+        // than T=1, which halved constrained decode speed on some requests.
+        let should_pause =
+            should_pause && !constraint.as_deref().is_some_and(|c| c.is_active());
         if should_pause {
             if self.dflash_t1_ms_ema == 0.0 {
                 // First calibration cooldown: 16 T=1 steps measures steady-state T=1 speed.
@@ -7483,7 +7648,9 @@ pub fn sample_greedy_top5(logits: &[f32]) -> (u32, f32, Vec<(u32, f32)>) {
     let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum_exp = 0.0f64;
     for &l in logits {
-        sum_exp += ((l - max_l) as f64).exp();
+        if l != f32::NEG_INFINITY {
+            sum_exp += ((l - max_l) as f64).exp();
+        }
     }
     let lse = (max_l as f64) + sum_exp.ln();
 

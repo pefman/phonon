@@ -7,6 +7,7 @@ members = [
     "phonon-codecs",
     "phonon-convert",
     "phonon-tool",
+    "phonon-grammar",
     "phonon-engine",
     "phonon-cli",
     "phonon-server",

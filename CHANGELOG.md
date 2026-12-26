@@ -4,6 +4,9 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- **Structured output:** `POST /v1/chat/completions` supports `response_format` with `text`, `json_object` and `json_schema`. A built-in grammar constrains generation token by token, so replies are valid JSON that matches the schema, with streaming and non-streaming responses, with thinking on (the constraint starts after the reasoning) or off, and with DFlash 2 on or off. Invalid or unsupported schemas return HTTP 400, as does combining structured output with `tools` unless `tool_choice` is `"none"`. See [docs/RUN.md](docs/RUN.md#structured-output-response_format).
+
 ## [2.3.0] - 2026-12-25
 
 ### Added

@@ -6,6 +6,7 @@ pub mod openai;
 pub mod parser;
 pub mod progress;
 pub mod scheduler;
+pub mod structured;
 pub mod tier_flags;
 
 use std::convert::Infallible;
@@ -21,6 +22,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use phonon_engine::engine::{Engine, GenerateOpts, SamplingOpts};
 use phonon_engine::tokenizer::Tok;
+use phonon_grammar::vocab::VocabIndex;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
@@ -52,6 +54,8 @@ pub struct AppState {
     pub default_thinking: bool,
     pub eos_token_id: u32,
     pub im_end_id: Option<u32>,
+    pub think_close_id: Option<u32>,
+    pub vocab_index: Arc<VocabIndex>,
     pub created_ts: u64,
 }
 
@@ -88,6 +92,11 @@ impl AppState {
         let dflash_block = engine.dflash_block();
         let eos_token_id = engine.eos_token_id();
         let im_end_id = tok.token_to_id("<|im_end|>");
+        let think_close_id = tok.token_to_id("</think>");
+        let vocab_index = Arc::new(
+            VocabIndex::from_tokenizer_json(tok.tokenizer_json_path())
+                .unwrap_or_else(|e| panic!("build VocabIndex: {e}")),
+        );
         let scheduler = SchedulerHandle::spawn(engine, progress.clone());
         Self {
             scheduler,
@@ -101,6 +110,8 @@ impl AppState {
             default_thinking,
             eos_token_id,
             im_end_id,
+            think_close_id,
+            vocab_index,
             created_ts: now_unix(),
         }
     }
@@ -293,6 +304,14 @@ async fn handle_chat_completions(
         req.tools.unwrap_or_default()
     };
 
+    let compiled_grammar = match structured::compile_request_response_format(
+        req.response_format.as_ref(),
+        !active_tools.is_empty(),
+    ) {
+        Ok(g) => g,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+    };
+
     let prompt_text = match render_qwen4_prompt(
         &req.messages,
         &RenderOpts {
@@ -374,6 +393,13 @@ async fn handle_chat_completions(
             record_routed_experts: false,
             sampling,
         };
+        let constraint = structured::build_constraint(
+            compiled_grammar,
+            state.vocab_index.clone(),
+            stop_token_ids.clone(),
+            pre_opened_think,
+            state.think_close_id,
+        );
         if let Err(e) = scheduler.submit(SubmitRequest {
             req_id: req_id_bg.clone(),
             prompt_ids,
@@ -382,6 +408,7 @@ async fn handle_chat_completions(
             token_tx,
             cancel_flag: cancel_flag.clone(),
             queue_ticket: ticket,
+            constraint,
         }) {
             return api_error(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
@@ -512,6 +539,8 @@ async fn handle_chat_completions(
         let req_id_bg = req_id.clone();
         let model_bg = model.clone();
         let tools_bg = active_tools;
+        let vocab_index_bg = state.vocab_index.clone();
+        let think_close_id_bg = state.think_close_id;
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_for_stream = cancel_flag.clone();
 
@@ -543,6 +572,13 @@ async fn handle_chat_completions(
                 record_routed_experts: false,
                 sampling,
             };
+            let constraint = structured::build_constraint(
+                compiled_grammar,
+                vocab_index_bg,
+                stop_token_ids.clone(),
+                pre_opened_think,
+                think_close_id_bg,
+            );
             if let Err(e) = scheduler.submit(SubmitRequest {
                 req_id: req_id_bg.clone(),
                 prompt_ids,
@@ -551,6 +587,7 @@ async fn handle_chat_completions(
                 token_tx,
                 cancel_flag: cancel_flag.clone(),
                 queue_ticket: ticket,
+                constraint,
             }) {
                 let _ = tx.send(Event::default().data(format!("{{\"error\":\"{e}\"}}")));
                 return;
