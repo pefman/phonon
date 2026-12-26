@@ -676,3 +676,515 @@ fn prefix_cache_lru_eviction() {
         "evicted p1 must miss under tight budget"
     );
 }
+
+fn load_batched(max_running: usize, dflash: bool) -> Engine {
+    let pack = find(
+        "PHONON_PACK",
+        &[
+            "models/packs/qwen4-35b-a3b-nvfp4-v2.phonon",
+            "../models/packs/qwen4-35b-a3b-nvfp4-v2.phonon",
+        ],
+        false,
+    )
+    .expect("pack not found");
+    let tok = find(
+        "PHONON_TOKENIZER",
+        &[
+            "models/source/nvfp4-official/tokenizer-compat",
+            "models/source/nvfp4-official",
+            "../models/source/nvfp4-official/tokenizer-compat",
+            "../models/source/nvfp4-official",
+        ],
+        true,
+    )
+    .expect("tokenizer dir not found");
+    Engine::load(
+        &pack,
+        Some(&tok),
+        EngineOpts {
+            kv_mode: KvMode::Nvfp4,
+            max_seq_len: 16384,
+            mlock_host: false,
+            upload_dense_to_vram: true,
+            tier: TierOpts::default(),
+            max_running,
+            dflash: Some(dflash),
+            dflash_block: 4,
+        },
+    )
+    .expect("load batched engine")
+}
+
+/// Prefill one slot from `start` to `prompt.len()` in aligned chunks of `chunk_limit`,
+/// snapshotting each chunk end when `snapshot` is true, and return the first greedy token.
+fn prefill_slot_aligned(
+    eng: &mut Engine,
+    slot_id: usize,
+    prompt: &[u32],
+    start: usize,
+    chunk_limit: usize,
+    snapshot: bool,
+) -> u32 {
+    let mut off = start;
+    loop {
+        let end = ((off / chunk_limit + 1) * chunk_limit).min(prompt.len());
+        let is_last = end == prompt.len();
+        let out = eng
+            .prefill_slot_chunk(slot_id, &prompt[off..end], is_last, true)
+            .expect("prefill_slot_chunk");
+        if snapshot {
+            eng.snapshot_slot_prefix(slot_id, end)
+                .expect("snapshot_slot_prefix");
+        }
+        if is_last {
+            let mut rng = 1u64;
+            return Engine::sample_step_out(out.expect("last chunk out"), None, &mut rng).0;
+        }
+        off = end;
+    }
+}
+
+/// Cold greedy reference for a single prompt on a batched engine using exact `chunk_limit` chunks.
+fn cold_slot_greedy(
+    eng: &mut Engine,
+    slot_id: usize,
+    prompt: &[u32],
+    chunk_limit: usize,
+    n_tokens: usize,
+) -> Vec<u32> {
+    eng.reset_slot(slot_id);
+    let mut toks = Vec::with_capacity(n_tokens);
+    let first = prefill_slot_aligned(eng, slot_id, prompt, 0, chunk_limit, false);
+    toks.push(first);
+    let mut rng = 1u64;
+    for _ in 1..n_tokens {
+        let last = *toks.last().unwrap();
+        let outs = eng
+            .decode_batch_step(&[(slot_id, last)], true)
+            .expect("decode_batch_step");
+        let tid = Engine::sample_step_out(outs.into_iter().next().unwrap(), None, &mut rng).0;
+        toks.push(tid);
+    }
+    toks
+}
+
+/// Batched Exact mode (`--max-running 4`): concurrent slots sharing a full or partial prefix
+/// restore from live sibling slots (including flushing deferred KV owned by another active slot),
+/// decode concurrently in a batch, and produce greedy output 100% bit-identical to cold prefill.
+#[test]
+#[ignore = "requires GPU + Phonon pack"]
+fn prefix_cache_batched_exact_bit_identical() {
+    let mut eng = load_batched(4, false);
+    let tok = eng.tokenizer().unwrap();
+    let chunk = eng.prefill_chunk_size();
+
+    let shared_a = long_text(501, 140);
+    let shared_b = long_text(502, 140);
+    let p_a = tok
+        .encode_ids(&format!(
+            "<|im_start|>system
+{shared_a}{shared_b}<|im_end|>
+<|im_start|>user
+Summarize rule 501.0 in one sentence.<|im_end|>
+<|im_start|>assistant
+"
+        ))
+        .unwrap();
+    let p_b = tok
+        .encode_ids(&format!(
+            "<|im_start|>system
+{shared_a}{shared_b}<|im_end|>
+<|im_start|>user
+Summarize rule 502.3 in one sentence.<|im_end|>
+<|im_start|>assistant
+"
+        ))
+        .unwrap();
+    let p_partial = tok
+        .encode_ids(&format!(
+            "<|im_start|>system
+{shared_a}Extra override section.
+<|im_end|>
+<|im_start|>user
+List two key rules.<|im_end|>
+<|im_start|>assistant
+"
+        ))
+        .unwrap();
+    assert!(p_a.len() > 2 * chunk && p_b.len() > 2 * chunk && p_partial.len() > chunk);
+
+    let n = 16usize;
+
+    // 1. Cold references on same slot config.
+    eng.set_prefix_cache_mode(PrefixCacheMode::Off);
+    let cold_a = cold_slot_greedy(&mut eng, 0, &p_a, chunk, n);
+    let cold_b = cold_slot_greedy(&mut eng, 1, &p_b, chunk, n);
+    let cold_partial = cold_slot_greedy(&mut eng, 2, &p_partial, chunk, n);
+
+    // 2. Concurrent warm run in Exact mode.
+    eng.set_prefix_cache_mode(PrefixCacheMode::Exact);
+    eng.reset_state();
+
+    // Slot 0 prefills p_a (cold miss -> populates chunk-aligned nodes with deferred KV on slot 0).
+    let hit_a = eng.begin_slot_prefix(0, &p_a).unwrap();
+    assert_eq!(hit_a, 0, "first request must miss");
+    let mut out_a = vec![prefill_slot_aligned(&mut eng, 0, &p_a, hit_a, chunk, true)];
+
+    // While slot 0 is STILL active (deferred KV un-flushed, nodes pinned!), slot 1 restores p_b
+    // from slot 0's cached prefix, and slot 2 restores p_partial (partial shared prefix).
+    let hit_b = eng.begin_slot_prefix(1, &p_b).unwrap();
+    assert!(
+        hit_b >= 2 * chunk && hit_b.is_multiple_of(chunk) && hit_b < p_b.len(),
+        "slot 1 expected chunk-aligned hit >= {}, got {}",
+        2 * chunk,
+        hit_b
+    );
+    let mut out_b = vec![prefill_slot_aligned(&mut eng, 1, &p_b, hit_b, chunk, true)];
+
+    let hit_partial = eng.begin_slot_prefix(2, &p_partial).unwrap();
+    assert!(
+        hit_partial >= chunk && hit_partial.is_multiple_of(chunk) && hit_partial < p_partial.len(),
+        "slot 2 expected partial prefix hit >= {}, got {}",
+        chunk,
+        hit_partial
+    );
+    let mut out_partial = vec![prefill_slot_aligned(
+        &mut eng,
+        2,
+        &p_partial,
+        hit_partial,
+        chunk,
+        true,
+    )];
+
+    // Concurrent B=3 batched decode across slots 0, 1, 2.
+    let mut rng = 1u64;
+    for _ in 1..n {
+        let items = [
+            (0, *out_a.last().unwrap()),
+            (1, *out_b.last().unwrap()),
+            (2, *out_partial.last().unwrap()),
+        ];
+        let outs = eng.decode_batch_step(&items, true).unwrap();
+        out_a.push(Engine::sample_step_out(outs[0].clone(), None, &mut rng).0);
+        out_b.push(Engine::sample_step_out(outs[1].clone(), None, &mut rng).0);
+        out_partial.push(Engine::sample_step_out(outs[2].clone(), None, &mut rng).0);
+    }
+
+    assert_eq!(out_a, cold_a, "slot 0 (miss) diverged from cold");
+    assert_eq!(
+        out_b, cold_b,
+        "slot 1 (warm sibling hit) diverged from cold"
+    );
+    assert_eq!(
+        out_partial, cold_partial,
+        "slot 2 (warm partial-prefix hit) diverged from cold"
+    );
+
+    // Finish slots (preserves prefix cache) and verify slot reuse + resident KV skip.
+    eng.finish_slot_prefix(0, None, false).unwrap();
+    eng.finish_slot_prefix(1, None, false).unwrap();
+    eng.finish_slot_prefix(2, None, false).unwrap();
+
+    // Replay p_a on slot 0 (resident KV hit) and p_b on slot 3 (fresh slot, full KV DMA restore).
+    let hit_a2 = eng.begin_slot_prefix(0, &p_a).unwrap();
+    let hit_b2 = eng.begin_slot_prefix(3, &p_b).unwrap();
+    assert!(hit_a2 >= 2 * chunk && hit_b2 >= 2 * chunk);
+    let mut out_a2 = vec![prefill_slot_aligned(&mut eng, 0, &p_a, hit_a2, chunk, true)];
+    let mut out_b2 = vec![prefill_slot_aligned(&mut eng, 3, &p_b, hit_b2, chunk, true)];
+    for _ in 1..n {
+        let items = [(0, *out_a2.last().unwrap()), (3, *out_b2.last().unwrap())];
+        let outs = eng.decode_batch_step(&items, true).unwrap();
+        out_a2.push(Engine::sample_step_out(outs[0].clone(), None, &mut rng).0);
+        out_b2.push(Engine::sample_step_out(outs[1].clone(), None, &mut rng).0);
+    }
+    assert_eq!(out_a2, cold_a, "slot 0 resident replay diverged");
+    assert_eq!(out_b2, cold_b, "slot 3 cross-slot replay diverged");
+    eprintln!(
+        "batched exact pass: chunk={chunk} hit_b={hit_b} hit_partial={hit_partial} hit_a2={hit_a2} hit_b2={hit_b2}"
+    );
+}
+
+/// Batched cancellation, slot reuse, Fast post-reply caching, and LRU eviction with pinned slots.
+#[test]
+#[ignore = "requires GPU + Phonon pack"]
+fn prefix_cache_batched_cancel_eviction_and_fast() {
+    let mut eng = load_batched(3, false);
+    let tok = eng.tokenizer().unwrap();
+    let chunk = eng.prefill_chunk_size();
+
+    let sys1 = long_text(601, 180);
+    let sys2 = long_text(602, 180);
+    let p1 = tok
+        .encode_ids(&format!(
+            "<|im_start|>system
+{sys1}<|im_end|>
+<|im_start|>user
+Question A.<|im_end|>
+<|im_start|>assistant
+"
+        ))
+        .unwrap();
+    let p1_alt = tok
+        .encode_ids(&format!(
+            "<|im_start|>system
+{sys1}<|im_end|>
+<|im_start|>user
+Question B.<|im_end|>
+<|im_start|>assistant
+"
+        ))
+        .unwrap();
+    let p2 = tok
+        .encode_ids(&format!(
+            "<|im_start|>system
+{sys2}<|im_end|>
+<|im_start|>user
+Question C.<|im_end|>
+<|im_start|>assistant
+"
+        ))
+        .unwrap();
+    let follow_suffix = tok
+        .encode_ids("<|im_end|>\n<|im_start|>user\nNext?<|im_end|>\n<|im_start|>assistant\n")
+        .unwrap();
+    assert!(p1.len() > chunk && p2.len() > chunk);
+
+    let n = 12usize;
+    eng.set_prefix_cache_mode(PrefixCacheMode::Off);
+    let cold1 = cold_slot_greedy(&mut eng, 0, &p1, chunk, n);
+    let cold1_alt = cold_slot_greedy(&mut eng, 1, &p1_alt, chunk, n);
+
+    // Exact mode: cancel slot 1 mid-prefill and slot 2 mid-decode; verify slot 0 is unaffected
+    // and reused slot 1 produces bit-identical output.
+    eng.set_prefix_cache_mode(PrefixCacheMode::Exact);
+    eng.reset_state();
+
+    let _ = eng.begin_slot_prefix(0, &p1).unwrap();
+    let mut out0 = vec![prefill_slot_aligned(&mut eng, 0, &p1, 0, chunk, true)];
+
+    // Slot 1 begins p2, runs only 1 chunk, then cancels mid-prefill.
+    let _ = eng.begin_slot_prefix(1, &p2).unwrap();
+    let _ = eng
+        .prefill_slot_chunk(1, &p2[..chunk], false, true)
+        .unwrap();
+    eng.snapshot_slot_prefix(1, chunk).unwrap();
+    eng.finish_slot_prefix(1, None, false).unwrap();
+
+    // Slot 2 begins p1_alt (warm hit from slot 0), decodes 3 steps alongside slot 0, then cancels.
+    let hit2 = eng.begin_slot_prefix(2, &p1_alt).unwrap();
+    assert!(hit2 >= chunk);
+    let mut out2 = vec![prefill_slot_aligned(
+        &mut eng, 2, &p1_alt, hit2, chunk, true,
+    )];
+
+    let mut rng = 1u64;
+    for _ in 1..4 {
+        let outs = eng
+            .decode_batch_step(
+                &[(0, *out0.last().unwrap()), (2, *out2.last().unwrap())],
+                true,
+            )
+            .unwrap();
+        out0.push(Engine::sample_step_out(outs[0].clone(), None, &mut rng).0);
+        out2.push(Engine::sample_step_out(outs[1].clone(), None, &mut rng).0);
+    }
+    // Cancel slot 2 mid-decode.
+    eng.finish_slot_prefix(2, None, false).unwrap();
+
+    // Immediately reuse cancelled slot 1 for p1_alt while tightening RAM budget so unpinned p2
+    // gets evicted while pinned slot 0 + slot 1 stay intact!
+    let st_before = eng.prefix_cache_stats();
+    let hit1 = eng.begin_slot_prefix(1, &p1_alt).unwrap();
+    assert!(hit1 >= chunk);
+    let mut out1 = vec![prefill_slot_aligned(
+        &mut eng, 1, &p1_alt, hit1, chunk, true,
+    )];
+    // Tighten budget to ~60% of current RAM -> forces eviction of unpinned p2, keeping pinned p1/p1_alt.
+    eng.set_prefix_cache_budgets((st_before.ram_bytes * 6) / 10, 0);
+    let st_after = eng.prefix_cache_stats();
+    assert!(
+        st_after.evictions > st_before.evictions,
+        "expected eviction of unpinned p2 branch: before={st_before:?} after={st_after:?}"
+    );
+
+    // Finish decoding slot 0 and slot 1 concurrently.
+    for step in 4..n {
+        let mut items = vec![(0, *out0.last().unwrap())];
+        if out1.len() < n {
+            items.push((1, *out1.last().unwrap()));
+        }
+        let outs = eng.decode_batch_step(&items, true).unwrap();
+        out0.push(Engine::sample_step_out(outs[0].clone(), None, &mut rng).0);
+        if items.len() == 2 {
+            out1.push(Engine::sample_step_out(outs[1].clone(), None, &mut rng).0);
+        }
+        let _ = step;
+    }
+    while out1.len() < n {
+        let outs = eng
+            .decode_batch_step(&[(1, *out1.last().unwrap())], true)
+            .unwrap();
+        out1.push(Engine::sample_step_out(outs[0].clone(), None, &mut rng).0);
+    }
+
+    assert_eq!(
+        out0, cold1,
+        "uninterrupted slot 0 diverged after sibling cancel + eviction"
+    );
+    assert_eq!(
+        out1, cold1_alt,
+        "reused slot 1 diverged after cancel + eviction"
+    );
+
+    eng.finish_slot_prefix(0, None, false).unwrap();
+    eng.finish_slot_prefix(1, None, false).unwrap();
+
+    // Fast mode: verify post-reply snapshot on batched slot lets follow-up turn hit beyond prompt_len.
+    eng.set_prefix_cache_budgets(2 * 1024 * 1024 * 1024, 0);
+    eng.set_prefix_cache_mode(PrefixCacheMode::Fast);
+    eng.reset_state();
+
+    let _ = eng.begin_slot_prefix(1, &p1).unwrap();
+    let mut gen1 = vec![prefill_slot_aligned(&mut eng, 1, &p1, 0, chunk, true)];
+    for _ in 1..8 {
+        let outs = eng
+            .decode_batch_step(&[(1, *gen1.last().unwrap())], true)
+            .unwrap();
+        gen1.push(Engine::sample_step_out(outs[0].clone(), None, &mut rng).0);
+    }
+    let mut full1 = p1.clone();
+    full1.extend_from_slice(&gen1);
+    eng.finish_slot_prefix(1, Some(&full1), false).unwrap();
+
+    // Follow-up turn on a DIFFERENT slot (slot 2) extending p1 + fed reply tokens.
+    let mut follow = p1.clone();
+    follow.extend_from_slice(&gen1[..gen1.len() - 1]);
+    follow.extend_from_slice(&follow_suffix);
+    let hit_follow = eng.begin_slot_prefix(2, &follow).unwrap();
+    assert_eq!(
+        hit_follow,
+        p1.len() + gen1.len() - 1,
+        "Fast post-reply snapshot must cache prompt + fed reply across slots"
+    );
+    eprintln!(
+        "batched cancel/eviction/fast pass: evictions={} fast_post_reply_hit={hit_follow} (prompt_len={})",
+        st_after.evictions,
+        p1.len()
+    );
+}
+
+/// Batched Exact mode with DFlash 2 enabled (`--max-running 2`):
+/// slot 0 runs DFlash solo -> slot 1 arrives with warm prefix hit (pauses DFlash, B=2 decode) ->
+/// slot 1 finishes -> slot 0 resumes DFlash solo. Both slots stay 100% bit-identical to cold.
+#[test]
+#[ignore = "requires GPU + Phonon pack"]
+fn prefix_cache_batched_dflash_transition() {
+    let mut eng = load_batched(2, true);
+    assert!(eng.dflash_enabled(), "DFlash 2 must be enabled on v2 pack");
+    let tok = eng.tokenizer().unwrap();
+    let chunk = eng.prefill_chunk_size();
+
+    let shared = long_text(701, 200);
+    let p0 = tok
+        .encode_ids(&format!(
+            "<|im_start|>system
+{shared}<|im_end|>
+<|im_start|>user
+Explain rule 701.1 briefly.<|im_end|>
+<|im_start|>assistant
+"
+        ))
+        .unwrap();
+    let p1 = tok
+        .encode_ids(&format!(
+            "<|im_start|>system
+{shared}<|im_end|>
+<|im_start|>user
+Explain rule 701.5 briefly.<|im_end|>
+<|im_start|>assistant
+"
+        ))
+        .unwrap();
+    assert!(p0.len() > chunk && p1.len() > chunk);
+
+    let n = 20usize;
+    eng.set_prefix_cache_mode(PrefixCacheMode::Off);
+    let cold0 = cold_slot_greedy(&mut eng, 0, &p0, chunk, n);
+    let cold1 = cold_slot_greedy(&mut eng, 1, &p1, chunk, n);
+
+    eng.set_prefix_cache_mode(PrefixCacheMode::Exact);
+    eng.reset_state();
+
+    // Phase 1: Slot 0 solo with DFlash.
+    let _ = eng.begin_slot_prefix(0, &p0).unwrap();
+    let mut out0 = vec![prefill_slot_aligned(&mut eng, 0, &p0, 0, chunk, true)];
+    let mut df_st = eng.dflash_prime_from_last_capture(0).expect("prime slot 0");
+    let mut rng = 1u64;
+    while out0.len() < 6 {
+        let rem = 6 - out0.len();
+        let emitted = eng
+            .dflash_solo_decode_step(&mut df_st, *out0.last().unwrap(), rem, None, &mut rng)
+            .expect("dflash solo phase 1");
+        for (tid, _) in emitted {
+            out0.push(tid);
+        }
+    }
+
+    // Phase 2: Slot 1 arrives with warm prefix hit from slot 0; DFlash pauses -> B=2 decode.
+    drop(df_st);
+    let hit1 = eng.begin_slot_prefix(1, &p1).unwrap();
+    assert!(hit1 >= chunk && hit1.is_multiple_of(chunk));
+    let mut out1 = vec![prefill_slot_aligned(&mut eng, 1, &p1, hit1, chunk, true)];
+
+    while out1.len() < n && out0.len() < 12 {
+        let outs = eng
+            .decode_batch_step(
+                &[(0, *out0.last().unwrap()), (1, *out1.last().unwrap())],
+                true,
+            )
+            .unwrap();
+        out0.push(Engine::sample_step_out(outs[0].clone(), None, &mut rng).0);
+        out1.push(Engine::sample_step_out(outs[1].clone(), None, &mut rng).0);
+    }
+    // Finish slot 1 (preserving cache).
+    while out1.len() < n {
+        let outs = eng
+            .decode_batch_step(&[(1, *out1.last().unwrap())], true)
+            .unwrap();
+        out1.push(Engine::sample_step_out(outs[0].clone(), None, &mut rng).0);
+    }
+    eng.finish_slot_prefix(1, None, false).unwrap();
+
+    // Phase 3: Slot 0 is solo again -> capture 1 B=1 step and resume DFlash!
+    // Verify dflash_prime_from_last_capture rejects stale slot 1 capture first.
+    assert!(
+        eng.dflash_prime_from_last_capture(0).is_err(),
+        "stale tap capture from slot 1 must be rejected for slot 0"
+    );
+    if out0.len() < n {
+        let outs = eng
+            .decode_batch_step(&[(0, *out0.last().unwrap())], true)
+            .unwrap();
+        out0.push(Engine::sample_step_out(outs[0].clone(), None, &mut rng).0);
+    }
+    let mut df_st2 = eng
+        .dflash_prime_from_last_capture(0)
+        .expect("re-prime slot 0 after B=1 step");
+    while out0.len() < n {
+        let rem = n - out0.len();
+        let emitted = eng
+            .dflash_solo_decode_step(&mut df_st2, *out0.last().unwrap(), rem, None, &mut rng)
+            .expect("dflash solo phase 3");
+        for (tid, _) in emitted {
+            out0.push(tid);
+        }
+    }
+
+    assert_eq!(
+        out0, cold0,
+        "slot 0 diverged across DFlash pause/resume with warm sibling"
+    );
+    assert_eq!(out1, cold1, "slot 1 (warm hit) diverged");
+    eprintln!("batched dflash transition pass: hit1={hit1}");
+}

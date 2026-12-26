@@ -361,7 +361,7 @@ pub fn capture_kv_slice_async(
     Ok(())
 }
 
-/// Restore a `KvSlice` covering `[slice.start .. slice.end]` into slot 0's GPU KV caches.
+/// Restore a `KvSlice` covering `[slice.start .. slice.end]` into a slot's GPU KV caches.
 pub fn restore_kv_slice_async(
     kv_caches: &mut [Option<KvCacheGpu>],
     slice: &KvSlice,
@@ -589,15 +589,20 @@ pub struct RadixPrefixCache {
     vram_budget_bytes: usize,
     max_snaps_override: Option<usize>,
     evictions: usize,
-    /// Nodes whose KV edge slice has not been captured yet (capture is deferred until
-    /// after the response, or before the slot's KV is overwritten / the edge is split).
-    pending_kv: Vec<NodeId>,
+    /// Nodes whose KV edge slice has not been captured yet, tagged with the owning `slot_id`
+    /// whose live VRAM KV cache currently holds the edge (capture is deferred until after the
+    /// response, or before the slot's KV is overwritten, another slot restores the edge, or
+    /// the edge is split).
+    pending_kv: Vec<(usize, NodeId)>,
     /// KV slice buffers released by eviction, kept for reuse (bounded).
     free_kv_pinned: Vec<PinnedBuf>,
-    /// Exact token prefix currently resident in slot 0's VRAM KV cache.
-    pub slot0_tokens: Vec<u32>,
-    /// Token sequence for the active request being prefilled/decoded.
-    pub active_tokens: Vec<u32>,
+    /// Exact token prefix currently resident in each slot's VRAM KV cache.
+    slot_resident_tokens: Vec<Vec<u32>>,
+    /// Token sequence for each active slot currently being prefilled/decoded.
+    slot_active_tokens: Vec<Vec<u32>>,
+    /// Deepest cached node currently pinned by each active slot (prevents LRU eviction of
+    /// in-use prefixes while concurrent slots run).
+    slot_pin_tip: Vec<Option<NodeId>>,
 }
 
 impl Default for RadixPrefixCache {
@@ -625,9 +630,80 @@ impl RadixPrefixCache {
             evictions: 0,
             pending_kv: Vec::new(),
             free_kv_pinned: Vec::new(),
-            slot0_tokens: Vec::new(),
-            active_tokens: Vec::new(),
+            slot_resident_tokens: vec![Vec::new()],
+            slot_active_tokens: vec![Vec::new()],
+            slot_pin_tip: vec![None],
         }
+    }
+
+    fn ensure_slot(&mut self, slot_id: usize) {
+        if slot_id >= self.slot_resident_tokens.len() {
+            let new_len = slot_id + 1;
+            self.slot_resident_tokens.resize_with(new_len, Vec::new);
+            self.slot_active_tokens.resize_with(new_len, Vec::new);
+            self.slot_pin_tip.resize(new_len, None);
+        }
+    }
+
+    pub fn slot_resident_tokens(&self, slot_id: usize) -> &[u32] {
+        self.slot_resident_tokens
+            .get(slot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn take_slot_resident_tokens(&mut self, slot_id: usize) -> Vec<u32> {
+        self.ensure_slot(slot_id);
+        std::mem::take(&mut self.slot_resident_tokens[slot_id])
+    }
+
+    pub fn set_slot_resident_tokens(&mut self, slot_id: usize, tokens: Vec<u32>) {
+        self.ensure_slot(slot_id);
+        self.slot_resident_tokens[slot_id] = tokens;
+    }
+
+    pub fn clear_slot_resident_tokens(&mut self, slot_id: usize) {
+        if let Some(v) = self.slot_resident_tokens.get_mut(slot_id) {
+            v.clear();
+        }
+    }
+
+    pub fn slot_active_tokens(&self, slot_id: usize) -> &[u32] {
+        self.slot_active_tokens
+            .get(slot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn set_slot_active_tokens(&mut self, slot_id: usize, tokens: Vec<u32>) {
+        self.ensure_slot(slot_id);
+        self.slot_active_tokens[slot_id] = tokens;
+    }
+
+    pub fn clear_slot_active_tokens(&mut self, slot_id: usize) {
+        if let Some(v) = self.slot_active_tokens.get_mut(slot_id) {
+            v.clear();
+        }
+    }
+
+    pub fn pin_slot(&mut self, slot_id: usize, tip: NodeId) {
+        self.ensure_slot(slot_id);
+        self.slot_pin_tip[slot_id] = Some(tip);
+    }
+
+    pub fn unpin_slot(&mut self, slot_id: usize) {
+        if let Some(p) = self.slot_pin_tip.get_mut(slot_id) {
+            *p = None;
+        }
+    }
+
+    /// Clear per-slot tracking (residency, active tokens, pin, uncaptured pending KV) for one slot
+    /// without invalidating the shared radix tree.
+    pub fn clear_slot_tracking(&mut self, slot_id: usize) {
+        self.clear_slot_resident_tokens(slot_id);
+        self.clear_slot_active_tokens(slot_id);
+        self.unpin_slot(slot_id);
+        self.pending_kv.retain(|&(sid, _)| sid != slot_id);
     }
 
     /// Auto-size host RAM and spare VRAM budgets after model & expert pool initialization.
@@ -641,7 +717,7 @@ impl RadixPrefixCache {
     pub fn set_budgets(&mut self, ram_budget_bytes: usize, vram_budget_bytes: usize) {
         self.ram_budget_bytes = ram_budget_bytes;
         self.vram_budget_bytes = vram_budget_bytes;
-        self.evict_to_budget(&[], 1);
+        self.evict_to_budget_with_pins(None, 1);
     }
 
     pub fn stats(&self) -> PrefixCacheStats {
@@ -692,8 +768,13 @@ impl RadixPrefixCache {
         self.pending_kv.clear();
         self.ram_bytes = 0;
         self.vram_bytes = 0;
-        self.slot0_tokens.clear();
-        self.active_tokens.clear();
+        for v in &mut self.slot_resident_tokens {
+            v.clear();
+        }
+        for v in &mut self.slot_active_tokens {
+            v.clear();
+        }
+        self.slot_pin_tip.fill(None);
     }
 
     pub fn clear_free_pool(&mut self) {
@@ -751,6 +832,14 @@ impl RadixPrefixCache {
 
     pub fn has_pending_kv(&self) -> bool {
         !self.pending_kv.is_empty()
+    }
+
+    pub fn has_pending_kv_for_slot(&self, slot_id: usize) -> bool {
+        self.pending_kv.iter().any(|&(sid, _)| sid == slot_id)
+    }
+
+    pub fn has_pending_kv_on_path(&self, path: &[NodeId]) -> bool {
+        self.pending_kv.iter().any(|&(_, nid)| path.contains(&nid))
     }
 
     fn alloc_kv_buf(&mut self, bytes: usize) -> Option<CacheBuf> {
@@ -831,7 +920,7 @@ impl RadixPrefixCache {
         }
     }
 
-    /// Capture the KV edge of one node with deferred capture from the slot's live KV cache.
+    /// Capture the KV edge of one node with deferred capture from its owning slot's live KV cache.
     fn capture_node_kv<F>(
         &mut self,
         id: NodeId,
@@ -840,9 +929,15 @@ impl RadixPrefixCache {
         capture_kv: &mut F,
     ) -> EngineResult<()>
     where
-        F: FnMut(usize, usize, &mut CacheBuf) -> EngineResult<()>,
+        F: FnMut(usize, usize, usize, &mut CacheBuf) -> EngineResult<()>,
     {
-        self.pending_kv.retain(|&p| p != id);
+        let owner_slot = self
+            .pending_kv
+            .iter()
+            .find(|&&(_, nid)| nid == id)
+            .map(|&(sid, _)| sid)
+            .unwrap_or(0);
+        self.pending_kv.retain(|&(_, nid)| nid != id);
         let Some(node) = self.nodes.get(id).and_then(|n| n.as_ref()) else {
             return Ok(());
         };
@@ -861,7 +956,7 @@ impl RadixPrefixCache {
         let Some(mut buf) = self.alloc_kv_buf(bytes) else {
             return Ok(());
         };
-        capture_kv(start, end, &mut buf)?;
+        capture_kv(owner_slot, start, end, &mut buf)?;
         let _ = stream;
         self.account_add_buf(&buf);
         if let Some(n) = self.nodes[id].as_mut() {
@@ -870,9 +965,63 @@ impl RadixPrefixCache {
         Ok(())
     }
 
-    /// Materialize every deferred KV edge from the slot's live KV cache. The caller must
-    /// guarantee the slot still holds the KV of each pending node's token path (true until
-    /// the next request starts on slot 0).
+    /// Materialize deferred KV edges owned by `slot_id` from that slot's live KV cache.
+    pub fn flush_pending_kv_for_slot<F>(
+        &mut self,
+        slot_id: usize,
+        specs: &[KvLayerSpec],
+        chunk: usize,
+        stream: Option<&CudaStream>,
+        mut capture_kv: F,
+    ) -> EngineResult<()>
+    where
+        F: FnMut(usize, usize, usize, &mut CacheBuf) -> EngineResult<()>,
+    {
+        let to_flush: Vec<NodeId> = self
+            .pending_kv
+            .iter()
+            .filter_map(|&(sid, nid)| (sid == slot_id).then_some(nid))
+            .collect();
+        if to_flush.is_empty() {
+            return Ok(());
+        }
+        let last = to_flush.last().copied();
+        for id in to_flush {
+            self.capture_node_kv(id, specs, stream, &mut capture_kv)?;
+        }
+        self.evict_to_budget_with_pins(last, chunk);
+        Ok(())
+    }
+
+    /// Materialize any deferred KV edges along `path` from whichever active slot owns each edge.
+    pub fn flush_pending_kv_for_path<F>(
+        &mut self,
+        path: &[NodeId],
+        specs: &[KvLayerSpec],
+        chunk: usize,
+        stream: Option<&CudaStream>,
+        mut capture_kv: F,
+    ) -> EngineResult<()>
+    where
+        F: FnMut(usize, usize, usize, &mut CacheBuf) -> EngineResult<()>,
+    {
+        let to_flush: Vec<NodeId> = self
+            .pending_kv
+            .iter()
+            .filter_map(|&(_, nid)| path.contains(&nid).then_some(nid))
+            .collect();
+        if to_flush.is_empty() {
+            return Ok(());
+        }
+        let protect_tip = path.last().copied();
+        for id in to_flush {
+            self.capture_node_kv(id, specs, stream, &mut capture_kv)?;
+        }
+        self.evict_to_budget_with_pins(protect_tip, chunk);
+        Ok(())
+    }
+
+    /// Materialize every deferred KV edge from its owning slot's live KV cache.
     pub fn flush_pending_kv<F>(
         &mut self,
         specs: &[KvLayerSpec],
@@ -881,21 +1030,14 @@ impl RadixPrefixCache {
         mut capture_kv: F,
     ) -> EngineResult<()>
     where
-        F: FnMut(usize, usize, &mut CacheBuf) -> EngineResult<()>,
+        F: FnMut(usize, usize, usize, &mut CacheBuf) -> EngineResult<()>,
     {
-        let pending = std::mem::take(&mut self.pending_kv);
-        let last = pending.last().copied();
-        for id in pending {
+        let to_flush: Vec<NodeId> = self.pending_kv.iter().map(|&(_, nid)| nid).collect();
+        let last = to_flush.last().copied();
+        for id in to_flush {
             self.capture_node_kv(id, specs, stream, &mut capture_kv)?;
         }
-        if let Some(tid) = last
-            && self.nodes.get(tid).and_then(|n| n.as_ref()).is_some()
-        {
-            let protected = self.path_to(tid);
-            self.evict_to_budget(&protected, chunk);
-        } else {
-            self.evict_to_budget(&[], chunk);
-        }
+        self.evict_to_budget_with_pins(last, chunk);
         Ok(())
     }
 
@@ -1012,11 +1154,22 @@ impl RadixPrefixCache {
         self.nodes[id].as_ref().and_then(|n| n.recurrent.as_ref())
     }
 
+    /// Return `(start, end)` token range for `id`'s KV edge.
+    pub fn node_edge_range(&self, id: NodeId) -> Option<(usize, usize)> {
+        let node = self.nodes.get(id)?.as_ref()?;
+        let start = node
+            .parent
+            .and_then(|pid| self.nodes.get(pid)?.as_ref())
+            .map_or(0, |p| p.boundary);
+        Some((start, node.boundary))
+    }
+
     /// Insert a recurrent checkpoint at `tokens[..boundary]`, capturing only the incremental KV
     /// edge `[parent.boundary .. boundary]` via `capture_kv`, splitting an existing edge if the
     /// prefix diverges mid-edge, and enforcing LRU memory budgets.
     pub fn insert_snapshot<F>(
         &mut self,
+        slot_id: usize,
         tokens: &[u32],
         boundary: usize,
         rec: RecurrentSnap,
@@ -1026,7 +1179,7 @@ impl RadixPrefixCache {
         mut capture_kv: F,
     ) -> EngineResult<()>
     where
-        F: FnMut(usize, usize, &mut CacheBuf) -> EngineResult<()>,
+        F: FnMut(usize, usize, usize, &mut CacheBuf) -> EngineResult<()>,
     {
         if boundary == 0 || boundary > tokens.len() || self.is_disabled_by_budget() {
             if let CacheBuf::Pinned(pb) = rec.buf {
@@ -1067,7 +1220,7 @@ impl RadixPrefixCache {
             }
             // Diverged mid-edge (or `boundary` falls strictly inside `cid`'s edge): split `cid` at `pos + lcp`.
             let split_boundary = pos + lcp;
-            if self.pending_kv.contains(&cid) {
+            if self.pending_kv.iter().any(|&(_, nid)| nid == cid) {
                 self.capture_node_kv(cid, specs, stream, &mut capture_kv)?;
             }
             let (left_kv, right_kv) = {
@@ -1155,14 +1308,15 @@ impl RadixPrefixCache {
             let leaf_id = self.alloc_node_id(leaf);
             self.nodes[cur].as_mut().unwrap().children.push(leaf_id);
             if boundary > pos && kv_slice_total_bytes(specs, pos, boundary) > 0 {
-                self.pending_kv.push(leaf_id);
+                self.pending_kv.push((slot_id, leaf_id));
             }
             leaf_id
         };
 
-        let protected = self.path_to(target_id);
-        self.touch_path(&protected);
-        self.evict_to_budget(&protected, chunk);
+        let path = self.path_to(target_id);
+        self.touch_path(&path);
+        self.pin_slot(slot_id, target_id);
+        self.evict_to_budget_with_pins(Some(target_id), chunk);
         Ok(())
     }
 
@@ -1178,7 +1332,46 @@ impl RadixPrefixCache {
         false
     }
 
-    fn evict_to_budget(&mut self, protected: &[NodeId], chunk: usize) {
+    fn collect_protected(&self, extra_target: Option<NodeId>) -> (Vec<NodeId>, Vec<NodeId>) {
+        let mut pinned_tips: Vec<NodeId> = Vec::new();
+        for tip in self.slot_pin_tip.iter().flatten().copied() {
+            if self.nodes.get(tip).and_then(|n| n.as_ref()).is_some() && !pinned_tips.contains(&tip)
+            {
+                pinned_tips.push(tip);
+            }
+        }
+        if let Some(tid) = extra_target
+            && self.nodes.get(tid).and_then(|n| n.as_ref()).is_some()
+            && !pinned_tips.contains(&tid)
+        {
+            pinned_tips.push(tid);
+        }
+        let mut protected: Vec<NodeId> = Vec::new();
+        for &tip in &pinned_tips {
+            for nid in self.path_to(tip) {
+                if !protected.contains(&nid) {
+                    protected.push(nid);
+                }
+            }
+        }
+        for &(_, nid) in &self.pending_kv {
+            if self.nodes.get(nid).and_then(|n| n.as_ref()).is_some() {
+                for aid in self.path_to(nid) {
+                    if !protected.contains(&aid) {
+                        protected.push(aid);
+                    }
+                }
+            }
+        }
+        (protected, pinned_tips)
+    }
+
+    fn evict_to_budget_with_pins(&mut self, extra_target: Option<NodeId>, chunk: usize) {
+        let (protected, pinned_tips) = self.collect_protected(extra_target);
+        self.evict_to_budget(&protected, &pinned_tips, chunk);
+    }
+
+    fn evict_to_budget(&mut self, protected: &[NodeId], pinned_tips: &[NodeId], chunk: usize) {
         while self.over_budget() {
             // 1. Prefer evicting the least-recently-used unprotected leaf node.
             let mut victim: Option<(NodeId, u64)> = None;
@@ -1199,45 +1392,42 @@ impl RadixPrefixCache {
                 continue;
             }
 
-            // 2. All remaining nodes are on the protected path: thin older internal recurrent
-            //    snapshots (unaligned junctions first, then oldest internal snap), keeping the
-            //    deepest snapshot and all KV slices intact so the active branch stays restorable.
-            if protected.len() >= 2 {
-                let internal = &protected[..protected.len() - 1];
-                let drop_id = internal
-                    .iter()
-                    .copied()
-                    .find(|&id| {
-                        self.nodes[id].as_ref().is_some_and(|n| {
-                            n.recurrent.is_some() && !n.boundary.is_multiple_of(chunk)
+            // 2. All remaining nodes are on protected paths: thin older internal recurrent
+            //    snapshots (unaligned junctions first, then oldest internal snap), keeping every
+            //    pinned tip snapshot and all KV slices intact so active branches stay restorable.
+            let drop_id = protected
+                .iter()
+                .copied()
+                .filter(|id| !pinned_tips.contains(id))
+                .find(|&id| {
+                    self.nodes[id]
+                        .as_ref()
+                        .is_some_and(|n| n.recurrent.is_some() && !n.boundary.is_multiple_of(chunk))
+                })
+                .or_else(|| {
+                    protected
+                        .iter()
+                        .copied()
+                        .filter(|id| !pinned_tips.contains(id))
+                        .filter(|&id| {
+                            self.nodes[id]
+                                .as_ref()
+                                .is_some_and(|n| n.recurrent.is_some())
                         })
-                    })
-                    .or_else(|| {
-                        internal
-                            .iter()
-                            .copied()
-                            .filter(|&id| {
-                                self.nodes[id]
-                                    .as_ref()
-                                    .is_some_and(|n| n.recurrent.is_some())
-                            })
-                            .min_by_key(|&id| {
-                                self.nodes[id].as_ref().map_or(u64::MAX, |n| n.last_used)
-                            })
-                    });
-                if let Some(id) = drop_id
-                    && let Some(rec) = self.nodes[id].as_mut().and_then(|n| n.recurrent.take())
-                {
-                    self.account_sub_buf(&rec.buf);
-                    if let CacheBuf::Pinned(pb) = rec.buf {
-                        self.recycle_recurrent_pinned(pb);
-                    }
-                    self.evictions += 1;
-                    continue;
+                        .min_by_key(|&id| self.nodes[id].as_ref().map_or(u64::MAX, |n| n.last_used))
+                });
+            if let Some(id) = drop_id
+                && let Some(rec) = self.nodes[id].as_mut().and_then(|n| n.recurrent.take())
+            {
+                self.account_sub_buf(&rec.buf);
+                if let CacheBuf::Pinned(pb) = rec.buf {
+                    self.recycle_recurrent_pinned(pb);
                 }
+                self.evictions += 1;
+                continue;
             }
 
-            // Cannot evict further without destroying the single active request's state.
+            // Cannot evict further without destroying an active slot's pinned state.
             break;
         }
     }
@@ -1249,7 +1439,7 @@ impl RadixPrefixCache {
             };
             let parent_id = node.parent.unwrap_or(ROOT);
             self.account_remove_node(node);
-            self.pending_kv.retain(|&p| p != id);
+            self.pending_kv.retain(|&(_, nid)| nid != id);
             self.free_ids.push(id);
 
             let prune_parent = if let Some(parent) = self.nodes[parent_id].as_mut() {
@@ -1322,29 +1512,32 @@ mod tests {
 
         cache
             .insert_snapshot(
+                0,
                 &sess_a,
                 200,
                 dummy_rec(4096),
                 &specs,
                 100,
                 None,
-                |_, _, _| Ok(()),
+                |_, _, _, _| Ok(()),
             )
             .unwrap();
         cache
             .insert_snapshot(
+                0,
                 &sess_b,
                 200,
                 dummy_rec(4096),
                 &specs,
                 100,
                 None,
-                |_, _, _| Ok(()),
+                |_, _, _, _| Ok(()),
             )
             .unwrap();
         cache
-            .flush_pending_kv(&specs, 100, None, |_, _, _| Ok(()))
+            .flush_pending_kv(&specs, 100, None, |_, _, _, _| Ok(()))
             .unwrap();
+        cache.unpin_slot(0);
 
         // Both A and B hit when interleaved.
         let mut a_follow = sess_a.clone();
@@ -1405,28 +1598,30 @@ mod tests {
 
         cache
             .insert_snapshot(
+                0,
                 &a,
                 200,
                 dummy_rec(1024),
                 &specs,
                 100,
                 None,
-                |_, _, _| Ok(()),
+                |_, _, _, _| Ok(()),
             )
             .unwrap();
         cache
             .insert_snapshot(
+                0,
                 &b,
                 220,
                 dummy_rec(1024),
                 &specs,
                 100,
                 None,
-                |_, _, _| Ok(()),
+                |_, _, _, _| Ok(()),
             )
             .unwrap();
         cache
-            .flush_pending_kv(&specs, 100, None, |_, _, _| Ok(()))
+            .flush_pending_kv(&specs, 100, None, |_, _, _, _| Ok(()))
             .unwrap();
 
         // Shared 100 tokens stored once: total KV bytes == 100 + 100 + 120 = 320 tokens, not 420!
@@ -1451,5 +1646,165 @@ mod tests {
                 .map(|(_, b)| b),
             Some(220)
         );
+    }
+
+    #[test]
+    fn host_pinned_slot_nodes_survive_lru_eviction() {
+        if !phonon_kernels::has_cuda() {
+            return;
+        }
+        let specs = vec![KvLayerSpec {
+            mode: KvMode::Nvfp4,
+            num_kv_heads: 2,
+            head_dim: 256,
+        }];
+        let mut cache = RadixPrefixCache::new(10 * MIB, 0, None);
+        let sess_a: Vec<u32> = (1..=200).collect();
+        let sess_b: Vec<u32> = (1001..=1200).collect();
+        let sess_c: Vec<u32> = (2001..=2200).collect();
+
+        // Slot 0 pins A, slot 1 pins B, slot 2 inserts C and finishes (unpinned).
+        cache
+            .insert_snapshot(
+                0,
+                &sess_a,
+                200,
+                dummy_rec(4096),
+                &specs,
+                100,
+                None,
+                |_, _, _, _| Ok(()),
+            )
+            .unwrap();
+        cache
+            .insert_snapshot(
+                1,
+                &sess_b,
+                200,
+                dummy_rec(4096),
+                &specs,
+                100,
+                None,
+                |_, _, _, _| Ok(()),
+            )
+            .unwrap();
+        cache
+            .insert_snapshot(
+                2,
+                &sess_c,
+                200,
+                dummy_rec(4096),
+                &specs,
+                100,
+                None,
+                |_, _, _, _| Ok(()),
+            )
+            .unwrap();
+        cache
+            .flush_pending_kv(&specs, 100, None, |_, _, _, _| Ok(()))
+            .unwrap();
+        // Make C most-recently-used, but unpin slot 2 while slots 0 and 1 remain pinned.
+        cache.unpin_slot(2);
+
+        // Tighten budget below 2 sessions: unpinned C must be evicted even though it is newer,
+        // while pinned A and B survive.
+        let one_sess = kv_slice_total_bytes(&specs, 0, 200) + 4096;
+        cache.set_budgets(one_sess + 512, 0);
+
+        let mut a_q = sess_a.clone();
+        a_q.push(9);
+        let mut b_q = sess_b.clone();
+        b_q.push(9);
+        let mut c_q = sess_c.clone();
+        c_q.push(9);
+        assert_eq!(
+            cache
+                .match_prefix(&a_q, 100, PrefixCacheMode::Fast)
+                .map(|(_, b)| b),
+            Some(200)
+        );
+        assert_eq!(
+            cache
+                .match_prefix(&b_q, 100, PrefixCacheMode::Fast)
+                .map(|(_, b)| b),
+            Some(200)
+        );
+        assert_eq!(cache.match_prefix(&c_q, 100, PrefixCacheMode::Fast), None);
+
+        // Once slot 0 unpins A, tightening budget again evicts A (older than B).
+        cache.unpin_slot(0);
+        cache.set_budgets(one_sess + 512, 0);
+        assert_eq!(cache.match_prefix(&a_q, 100, PrefixCacheMode::Fast), None);
+        assert_eq!(
+            cache
+                .match_prefix(&b_q, 100, PrefixCacheMode::Fast)
+                .map(|(_, b)| b),
+            Some(200)
+        );
+    }
+
+    #[test]
+    fn host_pending_kv_per_slot_routes_capture_to_owner_slot() {
+        if !phonon_kernels::has_cuda() {
+            return;
+        }
+        let specs = vec![KvLayerSpec {
+            mode: KvMode::Nvfp4,
+            num_kv_heads: 2,
+            head_dim: 256,
+        }];
+        let mut cache = RadixPrefixCache::new(10 * MIB, 0, None);
+        let mut a: Vec<u32> = (1..=100).collect();
+        a.extend(1001..=1100);
+        let mut b: Vec<u32> = (1..=100).collect();
+        b.extend(2001..=2120);
+
+        // Slot 0 inserts A (deferred KV owned by slot 0).
+        cache
+            .insert_snapshot(
+                0,
+                &a,
+                200,
+                dummy_rec(1024),
+                &specs,
+                100,
+                None,
+                |_, _, _, _| Ok(()),
+            )
+            .unwrap();
+        assert!(cache.has_pending_kv_for_slot(0));
+        assert!(!cache.has_pending_kv_for_slot(1));
+
+        // Slot 1 inserts B which splits A's deferred edge mid-edge: capture MUST read from slot 0!
+        let mut captured_owners = Vec::new();
+        cache
+            .insert_snapshot(
+                1,
+                &b,
+                220,
+                dummy_rec(1024),
+                &specs,
+                100,
+                None,
+                |owner, s, e, _| {
+                    captured_owners.push((owner, s, e));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(captured_owners, vec![(0, 0, 200)]);
+        assert!(!cache.has_pending_kv_for_slot(0));
+        assert!(cache.has_pending_kv_for_slot(1));
+
+        // Flushing slot 1's pending KV captures from slot 1 only.
+        captured_owners.clear();
+        cache
+            .flush_pending_kv_for_slot(1, &specs, 100, None, |owner, s, e, _| {
+                captured_owners.push((owner, s, e));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(captured_owners, vec![(1, 100, 220)]);
+        assert!(!cache.has_pending_kv());
     }
 }
