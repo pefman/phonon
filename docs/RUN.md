@@ -23,6 +23,8 @@ Everything runs through one program, `phonon`. The engine commands are `phonon s
 | `--max-running N` | `1` | Maximum concurrent sequences in continuous batching (`1..=16`, env `PHONON_MAX_RUNNING`). At `1`, requests run sequentially. Above `1`, active requests share batched GPU decode passes with chunked prefill interleaving; startup refuses `N` that would breach the 1 GiB VRAM reserve or the 1,024-expert floor and reports the largest fitting `N`. DFlash 2 runs while 1 request is active and pauses automatically while 2+ run |
 | `--dflash on\|off` | `on` | DFlash 2 block speculative decoding. Needs a pack with a `drafter` section (Format v2); packs without one use normal decoding. Greedy output is identical to `off`, and sampling at temperature > 0 keeps the exact output distribution. It measures its own speed while running and falls back to one-token decoding when drafting does not pay off. It pauses while 2+ requests run under `--max-running` and resumes at 1 |
 | `--dflash-block N` | `4` | Tokens per DFlash 2 draft block (`4..=8`) |
+| `--api-key KEY[,KEY...]` | off | Require an API key on every endpoint except `GET /health`, sent as `Authorization: Bearer <key>` or `x-api-key: <key>` (env `PHONON_API_KEY`). `--api-key-file PATH` reads keys from a file, one per line |
+| `--cors-origins LIST` | off | Comma-separated browser origins allowed through CORS, or `*` for any origin. Answers `OPTIONS` preflight requests |
 | `--progress on\|off` | on when stderr is a terminal | Live per-request line on stderr: a prefill bar (prompt tokens done / total), then tokens generated, live tok/s and elapsed time, replaced by a one-line summary (prompt and generated tokens, TTFT, decode tok/s, total time) when the request ends; shows queued requests. Off when stderr is a file or pipe (env `PHONON_PROGRESS`) |
 
 Endpoints:
@@ -30,6 +32,25 @@ Endpoints:
 - `GET /health`
 - `GET /v1/models`: reports `context_length`, `max_model_len`, and `max_running`
 - `POST /v1/chat/completions`: JSON and SSE streaming (including `stream_options.include_usage`), OpenAI `tools` / `tool_choice` / `tool_calls` / `role: "tool"`. Per-request thinking via `chat_template_kwargs: {"enable_thinking": false}` or `reasoning_effort`; thinking text is returned in `reasoning_content`.
+- `POST /v1/completions`: raw text completion without the chat template. `prompt` is a string or a list of token ids; supports `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `stream` and `stream_options.include_usage`. A list of several prompts returns HTTP 400.
+- `POST /v1/responses`: stateless Responses API. `input` is a string or a list of items (`message` with role user/system/developer/assistant, `function_call`, `function_call_output`, `reasoning`). Also accepts `instructions`, `max_output_tokens`, `temperature`, `top_p`, `seed`, `tools` (Responses format), `tool_choice`, `reasoning: {"effort": ...}` and `stream`. The output list holds `reasoning`, `message` (with `output_text`) and `function_call` items; streaming sends the Responses events. `previous_response_id` and `store: true` return HTTP 400, so resend the conversation in `input`.
+- `POST /tokenize`: `{"content": "..."}` or `{"messages": [...]}` (rendered with the chat template, tools optional) returns `{"tokens": [...], "count": N}`.
+- `POST /detokenize`: `{"tokens": [...]}` returns `{"content": "..."}`.
+- `GET /metrics`: Prometheus text format with request counts, running and queued requests, prompt and generated tokens, prefix-cache hits and cached tokens, time to first token, decode tokens per second, DFlash 2 draft acceptance and expert tier placement.
+
+`tool_choice` accepts `"auto"` (default), `"none"` (tools are not offered to the model), and a named function `{"type": "function", "function": {"name": "..."}}`, which offers only that tool and asks the model to call it. `"required"` returns HTTP 400.
+
+Errors use the OpenAI error shape `{"error": {"message", "type", "code", "param"}}`. A prompt that does not fit the context, or a prompt plus an explicit `max_tokens` that exceeds it, returns HTTP 400 with `code: "context_length_exceeded"`.
+
+### Network access
+
+By default the server listens on `127.0.0.1` and needs no API key. If you bind to `0.0.0.0` or another network address, set `--api-key` (or `PHONON_API_KEY`) so that only clients with the key can use it:
+
+```bash
+./bin/phonon serve --model <pack.phonon> --host 0.0.0.0 --api-key "<secret>"
+```
+
+The server does not provide TLS; put it behind a reverse proxy if traffic leaves a trusted network.
 
 The server also takes the tiering flags (`--vram-reserve`, `--max-vram`, `--ram-reserve`, `--max-ram`, `--vram-experts`, `--ram-experts`, `--ngram-location`, `--ngram-cache`, `--expert-profile`, `--calibrate`) and their `PHONON_*` environment variables; see [TIERING.md](TIERING.md).
 

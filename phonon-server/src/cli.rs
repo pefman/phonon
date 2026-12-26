@@ -4,8 +4,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crate::access::{AccessConfig, read_key_file, split_list};
 use crate::tier_flags::{TIER_FLAGS_HELP, parse_tier_flag};
-use crate::{AppState, build_router};
+use crate::{AppState, build_router_with_access};
 use phonon_engine::engine::{Engine, EngineOpts, PrefixCacheMode};
 use phonon_engine::loader::KvMode;
 use phonon_engine::tiering::TierOpts;
@@ -33,12 +34,26 @@ Options:
   --prefix-cache <fast|exact|off> Reuse cached prompt prefixes across requests (default: fast; exact is bit-identical to cold)
   --max-running <N>              Max concurrent requests for continuous batching (env PHONON_MAX_RUNNING; 1..=16, default: 1)
 
+Access control:
+  --api-key <KEY[,KEY...]>       Require an API key (Authorization: Bearer <key> or x-api-key: <key>)
+                                 on every endpoint except GET /health (env PHONON_API_KEY; default: off)
+  --api-key-file <PATH>          Read API keys from a file (one per line)
+  --cors-origins <LIST>          Comma-separated browser origins allowed via CORS, or * (default: off)
+
 Memory tiering:
 {TIER_FLAGS_HELP}
 
   -V, --version                  Show version
   -h, --help                     Show this help"
     )
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }
 
 fn parse_thinking_flag(raw: &str) -> Option<bool> {
@@ -119,6 +134,13 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         },
         _ => true,
     };
+
+    let mut api_keys: Vec<String> = std::env::var("PHONON_API_KEY")
+        .map(|v| split_list(&v))
+        .unwrap_or_default();
+    let mut cors_origins: Vec<String> = std::env::var("PHONON_CORS_ORIGINS")
+        .map(|v| split_list(&v))
+        .unwrap_or_default();
 
     let mut i = 0;
     while i < args.len() {
@@ -311,6 +333,59 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
                 }
                 i += 2;
             }
+            "--api-key" => {
+                match args.get(i + 1) {
+                    Some(v) => api_keys = split_list(v),
+                    None => {
+                        eprintln!(
+                            "phonon-server: --api-key requires a value
+
+{usage}"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--api-key-file" => {
+                match args
+                    .get(i + 1)
+                    .map(|v| read_key_file(std::path::Path::new(v)))
+                {
+                    Some(Ok(keys)) if !keys.is_empty() => api_keys = keys,
+                    Some(Ok(_)) => {
+                        eprintln!("phonon-server: --api-key-file contains no keys");
+                        return ExitCode::FAILURE;
+                    }
+                    Some(Err(e)) => {
+                        eprintln!("phonon-server: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    None => {
+                        eprintln!(
+                            "phonon-server: --api-key-file requires a path
+
+{usage}"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--cors-origins" => {
+                match args.get(i + 1) {
+                    Some(v) => cors_origins = split_list(v),
+                    None => {
+                        eprintln!(
+                            "phonon-server: --cors-origins requires a value
+
+{usage}"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             other => {
                 eprintln!("phonon-server: unknown argument: {other}\n\n{usage}");
                 return ExitCode::FAILURE;
@@ -395,7 +470,22 @@ async fn serve_main(args: Vec<String>, prog: &str) -> ExitCode {
         }
     };
     let state = AppState::with_options(engine, tok, model_id, default_thinking, progress);
-    let app = build_router(state);
+    let access = AccessConfig {
+        api_keys,
+        cors_origins,
+    };
+    if !access.auth_enabled() && !is_loopback_host(&host) {
+        eprintln!(
+            "phonon-server: warning: listening on {host} without an API key; anyone who can reach this port can use the server. Set --api-key or PHONON_API_KEY."
+        );
+    }
+    if access.auth_enabled() {
+        eprintln!(
+            "phonon-server: API key required ({} key(s)); GET /health stays open",
+            access.api_keys.len()
+        );
+    }
+    let app = build_router_with_access(state, access);
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,

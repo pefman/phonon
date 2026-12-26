@@ -190,6 +190,12 @@ pub struct HealthResponse {
 pub struct ErrorBody {
     pub message: String,
     pub r#type: &'static str,
+    /// Machine-readable error code (OpenAI style), e.g. `context_length_exceeded`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    /// Request parameter that caused the error, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub param: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]

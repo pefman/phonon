@@ -4,6 +4,18 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- **Responses API:** `POST /v1/responses` (stateless). Accepts a text `input` or a list of `message`, `function_call`, `function_call_output` and `reasoning` items, plus `instructions`, `tools`, `tool_choice`, `reasoning.effort`, sampling fields and `max_output_tokens`. Returns `reasoning`, `message` and `function_call` output items, with streaming events (`response.created`, `response.output_item.added`, `response.reasoning_text.delta`, `response.output_text.delta`, `response.function_call_arguments.delta`, the matching `done` events, `response.completed`). `previous_response_id` and `store: true` return HTTP 400.
+- **Text completions:** `POST /v1/completions` with a prompt string or a list of token ids, JSON and SSE streaming (including `stream_options.include_usage`). Batched prompt lists return HTTP 400.
+- **Tokenize endpoints:** `POST /tokenize` (raw `content`, or chat `messages` rendered with the chat template) and `POST /detokenize`.
+- **Metrics:** `GET /metrics` in Prometheus text format: requests, running and queued requests, prompt and generated tokens, prefix-cache hits and cached tokens, time to first token, decode speed, DFlash 2 draft acceptance, and expert tier placement.
+- **API key and CORS (optional, off by default):** `--api-key` / `--api-key-file` / `PHONON_API_KEY` require `Authorization: Bearer <key>` or `x-api-key: <key>` on every endpoint except `GET /health`. `--cors-origins` enables CORS for the listed browser origins. When the server binds to a non-loopback address without a key, it prints a warning.
+
+### Changed
+- **`tool_choice`:** a named function (`{"type": "function", "function": {"name": ...}}`) now renders only that tool and instructs the model to call it. `"required"` returns HTTP 400 instead of being treated as `"auto"`. A named function that is not in `tools` returns HTTP 400.
+- **Over-long prompts:** a prompt longer than the context, or a prompt plus an explicitly requested `max_tokens` that exceeds the context, now returns HTTP 400 with `code: "context_length_exceeded"` instead of HTTP 500.
+- Error bodies can carry the OpenAI-style `code` and `param` fields.
+
 ## [2.3.0] - 2026-12-25
 
 ### Added
