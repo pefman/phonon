@@ -242,8 +242,10 @@ pub struct TokenLogprobInfo {
 pub struct ErrorBody {
     pub message: String,
     pub r#type: &'static str,
+    /// Request parameter that caused the error, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub param: Option<String>,
+    /// Machine-readable error code (OpenAI style), e.g. `context_length_exceeded`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
 }

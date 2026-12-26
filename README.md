@@ -68,7 +68,7 @@ The source checkpoint is [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/n
 
 ### OpenAI-compatible server (`phonon serve`)
 
-- **Endpoints:** `GET /health`, `GET /v1/models` (reports `context_length` and `max_model_len`), `POST /v1/chat/completions` (JSON and SSE streaming, including `stream_options: {"include_usage": true}`).
+- **Endpoints:** `GET /health`, `GET /v1/models` (reports `context_length` and `max_model_len`), `POST /v1/chat/completions` (JSON and SSE streaming, including `stream_options: {"include_usage": true}`). Also `POST /v1/completions`, `POST /v1/responses` (stateless), `POST /tokenize`, `POST /detokenize` and `GET /metrics` (Prometheus). Optional API key (`--api-key`) and CORS (`--cors-origins`); set an API key when binding to `0.0.0.0`. See [docs/RUN.md](docs/RUN.md).
 - **Thinking on/off:** Set the startup default with `--thinking on|off` (or `PHONON_THINKING=on|off`, default `on`), or override per request via `chat_template_kwargs: {"enable_thinking": false}` (or `reasoning_effort`). Thinking text is returned in `reasoning_content` (and SSE `delta.reasoning_content`), separate from the final answer in `content`.
 - **Tool calling:** Supports OpenAI `tools`, `tool_choice`, assistant `tool_calls`, and `role: "tool"` messages (both JSON and streaming) using Qwen4's native chat template and XML tool-call format. Verified end-to-end with `pi` and `opencode` via `./scripts/harness-test.sh`.
 

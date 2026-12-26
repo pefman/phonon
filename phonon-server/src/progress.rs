@@ -114,6 +114,16 @@ impl Progress {
         (self.epoch.elapsed().as_nanos() as u64).max(1)
     }
 
+    /// Requests waiting for an engine slot.
+    pub fn queued_count(&self) -> usize {
+        self.queued.load(Relaxed)
+    }
+
+    /// Requests currently running on the engine.
+    pub fn active_count(&self) -> usize {
+        self.active_count.load(Relaxed)
+    }
+
     /// A request is waiting for the engine.
     pub fn enqueue(self: &Arc<Self>) -> QueueTicket {
         self.queued.fetch_add(1, Relaxed);

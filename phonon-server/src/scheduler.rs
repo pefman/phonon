@@ -61,7 +61,16 @@ pub struct SchedulerHandle {
 
 impl SchedulerHandle {
     /// Spawn the dedicated OS worker thread owning Engine.
-    pub fn spawn(mut engine: Engine, progress: Arc<Progress>) -> Self {
+    pub fn spawn(engine: Engine, progress: Arc<Progress>) -> Self {
+        Self::spawn_with_metrics(engine, progress, Arc::new(crate::metrics::Metrics::new()))
+    }
+
+    /// Spawn the worker thread and record DFlash 2 acceptance statistics in `metrics`.
+    pub fn spawn_with_metrics(
+        mut engine: Engine,
+        progress: Arc<Progress>,
+        metrics: Arc<crate::metrics::Metrics>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<SchedulerCmd>();
         engine.set_prefill_progress(Some(progress.prefill_counter()));
         progress.set_max_running(engine.max_running());
@@ -70,7 +79,7 @@ impl SchedulerHandle {
             .name("phonon-scheduler".into())
             .spawn(move || {
                 if engine.max_running() <= 1 {
-                    scheduler_loop_solo(engine, progress, cmd_rx);
+                    scheduler_loop_solo(engine, progress, metrics, cmd_rx);
                 } else {
                     scheduler_loop_batched(engine, progress, cmd_rx);
                 }
@@ -97,6 +106,7 @@ fn is_cancelled(req: &SubmitRequest) -> bool {
 fn scheduler_loop_solo(
     mut engine: Engine,
     progress: Arc<Progress>,
+    metrics: Arc<crate::metrics::Metrics>,
     cmd_rx: std_mpsc::Receiver<SchedulerCmd>,
 ) {
     let mut queue: VecDeque<SubmitRequest> = VecDeque::new();
@@ -176,6 +186,16 @@ fn scheduler_loop_solo(
         engine.set_cancel_flag(None);
         phonon_engine::sampling::set_logprob_capture(None);
         rp.finish();
+
+        if let Ok(g) = &res
+            && let Some(st) = &g.dflash_stats
+        {
+            metrics.record_dflash(
+                st.draft_steps,
+                st.draft_tokens_proposed,
+                st.draft_tokens_accepted,
+            );
+        }
 
         match res {
             Ok(_) => {

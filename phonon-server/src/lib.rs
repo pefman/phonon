@@ -1,11 +1,17 @@
 //! Phonon OpenAI-compatible HTTP server library.
 
+pub mod access;
 pub mod chat_template;
 pub mod cli;
+pub mod completions;
+pub mod generate;
+pub mod metrics;
 pub mod openai;
 pub mod params;
 pub mod parser;
 pub mod progress;
+pub mod request_params;
+pub mod responses;
 pub mod scheduler;
 pub mod structured;
 pub mod tier_flags;
@@ -21,7 +27,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use phonon_engine::engine::{Engine, GenerateOpts, SamplingOpts};
+use phonon_engine::engine::{Engine, GenerateOpts};
 use phonon_engine::tokenizer::Tok;
 use phonon_grammar::vocab::VocabIndex;
 use serde_json::Value;
@@ -30,6 +36,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::chat_template::{RenderOpts, render_qwen4_prompt, resolve_effort};
+use crate::metrics::{Metrics, RequestTimer};
 use crate::openai::{
     ChatChoice, ChatChunkChoice, ChatCompletionChunk, ChatCompletionRequest,
     ChatCompletionResponse, ChatDelta, ChatResponseMessage, ErrorBody, ErrorResponse,
@@ -37,6 +44,10 @@ use crate::openai::{
     ToolCallFunctionDelta, Usage,
 };
 use crate::parser::{OutputParser, ParseOutput};
+use crate::request_params::{
+    SamplingParams, ToolChoice, apply_tool_instruction, check_context, is_context_error,
+    parse_tool_choice, select_tools,
+};
 use crate::scheduler::{SchedulerHandle, SubmitRequest, TokenEvent};
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -58,6 +69,8 @@ pub struct AppState {
     pub think_close_id: Option<u32>,
     pub vocab_index: Arc<VocabIndex>,
     pub created_ts: u64,
+    /// Prometheus counters (see `GET /metrics`).
+    pub metrics: Arc<Metrics>,
 }
 
 impl AppState {
@@ -98,7 +111,18 @@ impl AppState {
             VocabIndex::from_tokenizer_json(tok.tokenizer_json_path())
                 .unwrap_or_else(|e| panic!("build VocabIndex: {e}")),
         );
-        let scheduler = SchedulerHandle::spawn(engine, progress.clone());
+        let metrics = Arc::new(Metrics::new());
+        let residency = engine.residency_stats();
+        let _ = metrics.tier.set(metrics::TierSnapshot {
+            vram_experts: residency.vram_experts,
+            ram_experts: residency.ram_experts,
+            ssd_experts: residency.ssd_experts,
+            total_experts: residency.total_experts,
+            vram_expert_bytes: residency.vram_expert_bytes,
+            ram_expert_bytes: residency.ram_expert_bytes,
+        });
+        let scheduler =
+            SchedulerHandle::spawn_with_metrics(engine, progress.clone(), metrics.clone());
         Self {
             scheduler,
             progress,
@@ -114,23 +138,24 @@ impl AppState {
             think_close_id,
             vocab_index,
             created_ts: now_unix(),
+            metrics,
         }
     }
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn next_req_id() -> String {
+pub(crate) fn next_req_id() -> String {
     let n = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("chatcmpl-phonon-{n}")
 }
 
-fn api_error_param(
+pub(crate) fn api_error_param(
     status: StatusCode,
     msg: impl Into<String>,
     param: Option<String>,
@@ -150,27 +175,72 @@ fn api_error_param(
         .into_response()
 }
 
-fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
-    (
-        status,
-        Json(ErrorResponse {
-            error: ErrorBody {
-                message: msg.into(),
-                r#type: "invalid_request_error",
-                param: None,
-                code: None,
-            },
-        }),
-    )
-        .into_response()
+pub(crate) fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    api_error_param(status, msg, None, None)
+}
+
+/// Error response with OpenAI-style `code` and `param` fields.
+pub(crate) fn api_error_code(
+    status: StatusCode,
+    msg: impl Into<String>,
+    code: &'static str,
+    param: Option<&'static str>,
+) -> Response {
+    api_error_param(status, msg, param.map(|p| p.to_string()), Some(code))
+}
+
+/// Map an engine/scheduler error to a response: a prompt longer than the
+/// context is a client error (400 `context_length_exceeded`), others stay 500.
+fn engine_error_response(e: String) -> Response {
+    if is_context_error(&e) {
+        api_error_code(
+            StatusCode::BAD_REQUEST,
+            e,
+            "context_length_exceeded",
+            Some("messages"),
+        )
+    } else {
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_access(state, access::AccessConfig::default())
+}
+
+/// Build the router with optional API-key authentication and CORS.
+pub fn build_router_with_access(state: AppState, cfg: access::AccessConfig) -> Router {
+    let cfg = Arc::new(cfg);
     Router::new()
         .route("/health", get(handle_health))
+        .route("/metrics", get(handle_metrics))
         .route("/v1/models", get(handle_models))
         .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/completions", post(completions::handle_completions))
+        .route("/v1/responses", post(responses::handle_responses))
+        .route("/tokenize", post(completions::handle_tokenize))
+        .route("/detokenize", post(completions::handle_detokenize))
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            cfg,
+            access::access_middleware,
+        ))
+}
+
+async fn handle_metrics(State(state): State<AppState>) -> Response {
+    let body = metrics::render(
+        &state.metrics,
+        state.progress.active_count(),
+        state.progress.queued_count(),
+    );
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        body,
+    )
+        .into_response()
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -360,74 +430,22 @@ fn token_logprob_info(
     }
 }
 
-/// Validate and normalize the sampler controls of a chat request.
+#[cfg(test)]
 fn parse_sampling(
     req: &ChatCompletionRequest,
 ) -> Result<phonon_engine::sampling::SamplerControls, (String, String)> {
-    use phonon_engine::sampling::SamplerControls;
-    let mut c = SamplerControls::default();
-    if let Some(k) = req.top_k {
-        if k < 0 {
-            return Err(("top_k".into(), "parameter 'top_k' must be >= 0".into()));
-        }
-        c.top_k = k.min(u32::MAX as i64) as u32;
+    SamplingParams {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        seed: req.seed,
+        top_k: req.top_k,
+        min_p: req.min_p,
+        repetition_penalty: req.repetition_penalty,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        logit_bias: req.logit_bias.clone(),
     }
-    if let Some(m) = req.min_p {
-        if !(0.0..=1.0).contains(&m) {
-            return Err((
-                "min_p".into(),
-                "parameter 'min_p' must be between 0 and 1".into(),
-            ));
-        }
-        c.min_p = m;
-    }
-    if let Some(r) = req.repetition_penalty {
-        if r <= 0.0 || !r.is_finite() {
-            return Err((
-                "repetition_penalty".into(),
-                "parameter 'repetition_penalty' must be > 0".into(),
-            ));
-        }
-        c.repetition_penalty = r;
-    }
-    if let Some(p) = req.presence_penalty {
-        if !(-2.0..=2.0).contains(&p) {
-            return Err((
-                "presence_penalty".into(),
-                "parameter 'presence_penalty' must be between -2 and 2".into(),
-            ));
-        }
-        c.presence_penalty = p;
-    }
-    if let Some(f) = req.frequency_penalty {
-        if !(-2.0..=2.0).contains(&f) {
-            return Err((
-                "frequency_penalty".into(),
-                "parameter 'frequency_penalty' must be between -2 and 2".into(),
-            ));
-        }
-        c.frequency_penalty = f;
-    }
-    if let Some(bias) = &req.logit_bias {
-        for (k, &v) in bias {
-            let Ok(id) = k.parse::<u32>() else {
-                return Err((
-                    "logit_bias".into(),
-                    format!("parameter 'logit_bias' has invalid token id '{k}'"),
-                ));
-            };
-            if !(-100.0..=100.0).contains(&v) {
-                return Err((
-                    "logit_bias".into(),
-                    "parameter 'logit_bias' values must be between -100 and 100".into(),
-                ));
-            }
-            if v != 0.0 {
-                c.logit_bias.push((id, v));
-            }
-        }
-    }
-    Ok(c)
+    .parse_controls()
 }
 
 /// Validate logprobs / top_logprobs. Returns Some(top_n) when logprobs are requested.
@@ -475,12 +493,6 @@ async fn handle_chat_completions(
             );
         }
     };
-    let controls = match parse_sampling(&req) {
-        Ok(c) => c,
-        Err((param, msg)) => {
-            return api_error_param(StatusCode::BAD_REQUEST, msg, Some(param), None);
-        }
-    };
     let logprobs_top = match parse_logprobs(&req) {
         Ok(v) => v,
         Err((param, msg)) => {
@@ -502,17 +514,24 @@ async fn handle_chat_completions(
     };
     let preserve_thinking = kwargs.preserve_thinking.unwrap_or(true);
 
-    let tool_choice_is_none = req
-        .tool_choice
-        .as_ref()
-        .and_then(|v| v.as_str())
-        .map(|s| s.eq_ignore_ascii_case("none"))
-        .unwrap_or(false);
-    let active_tools: Vec<Value> = if tool_choice_is_none {
-        Vec::new()
-    } else {
-        req.tools.unwrap_or_default()
+    let tool_choice = match parse_tool_choice(req.tool_choice.as_ref()) {
+        Ok(c) => c,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
     };
+    let selection = match select_tools(&tool_choice, req.tools.unwrap_or_default(), false) {
+        Ok(s) => s,
+        Err(msg) => {
+            return api_error_code(
+                StatusCode::BAD_REQUEST,
+                msg,
+                "unsupported_parameter",
+                Some("tool_choice"),
+            );
+        }
+    };
+    let tool_instruction = selection.instruction;
+    let active_tools: Vec<Value> = selection.tools;
+    let _ = ToolChoice::Auto;
 
     let compiled_grammar = match structured::compile_request_response_format(
         req.response_format.as_ref(),
@@ -535,25 +554,42 @@ async fn handle_chat_completions(
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
     };
 
+    let prompt_text = if let Some(instr) = tool_instruction.as_deref() {
+        let mut p = prompt_text;
+        apply_tool_instruction(&mut p, Some(instr));
+        p
+    } else {
+        prompt_text
+    };
+
+    let explicit_max = req.max_completion_tokens.or(req.max_tokens).is_some();
     let max_tokens = req
         .max_completion_tokens
         .or(req.max_tokens)
         .unwrap_or(4096)
         .clamp(1, state.max_seq_len);
-    let temperature = req.temperature.unwrap_or(0.0);
-    let top_p = req.top_p.unwrap_or(1.0);
-    let seed = req.seed.unwrap_or(1);
-    // Temperature 0 stays greedy; with active controls it runs the logits path and
-    // picks the argmax after the adjustments.
-    let sampling = if temperature > 0.0 || !controls.is_default() {
-        Some(SamplingOpts {
-            temperature,
-            top_p: top_p.clamp(1e-6, 1.0),
-            seed,
-            controls,
-        })
-    } else {
-        None
+    let sampling = match (SamplingParams {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        seed: req.seed,
+        top_k: req.top_k,
+        min_p: req.min_p,
+        repetition_penalty: req.repetition_penalty,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        logit_bias: req.logit_bias.clone(),
+    })
+    .to_sampling_opts()
+    {
+        Ok(s) => s,
+        Err((param, msg)) => {
+            return api_error_param(
+                StatusCode::BAD_REQUEST,
+                msg,
+                Some(param),
+                Some("invalid_value"),
+            );
+        }
     };
     let stop_seqs: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
     let stream = req.stream.unwrap_or(false);
@@ -575,26 +611,36 @@ async fn handle_chat_completions(
         stop_token_ids.push(im_end);
     }
 
+    let tok_arc = state.tok.clone();
+    let prompt_ids = match tokio::task::spawn_blocking(move || {
+        tok_arc
+            .encode_ids(&prompt_text)
+            .map_err(|e| format!("tokenize: {e}"))
+    })
+    .await
+    {
+        Ok(Ok(ids)) => ids,
+        Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}"));
+        }
+    };
+    let prompt_len = prompt_ids.len();
+    if let Err(e) = check_context(prompt_len, max_tokens, explicit_max, state.max_seq_len) {
+        return api_error_code(
+            StatusCode::BAD_REQUEST,
+            e,
+            "context_length_exceeded",
+            Some("messages"),
+        );
+    }
+
     if !stream {
         let scheduler = state.scheduler.clone();
         let progress = state.progress.clone();
-        let tok_arc = state.tok.clone();
         let req_id_bg = req_id.clone();
         let tools_bg = active_tools;
 
-        let prompt_ids = match tokio::task::spawn_blocking(move || {
-            tok_arc
-                .encode_ids(&prompt_text)
-                .map_err(|e| format!("tokenize: {e}"))
-        })
-        .await
-        {
-            Ok(Ok(ids)) => ids,
-            Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-            Err(e) => {
-                return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}"));
-            }
-        };
         let prompt_len = prompt_ids.len();
 
         let (token_tx, mut token_rx) = mpsc::unbounded_channel::<TokenEvent>();
@@ -632,6 +678,7 @@ async fn handle_chat_completions(
         let mut total_gen = 0usize;
         let mut cached_tok = 0usize;
         let mut hit_stop = false;
+        let mut timer = RequestTimer::start();
         let tok_arc = state.tok.clone();
 
         while let Some(ev) = token_rx.recv().await {
@@ -642,6 +689,7 @@ async fn handle_chat_completions(
                     details,
                 } => {
                     total_gen += 1;
+                    timer.on_token();
                     if tid == eos_id || Some(tid) == im_end_id {
                         hit_stop = true;
                         cancel_flag.store(true, Ordering::Relaxed);
@@ -669,7 +717,8 @@ async fn handle_chat_completions(
                 TokenEvent::Prefilled { cached_tokens } => cached_tok = cached_tokens,
                 TokenEvent::Done => break,
                 TokenEvent::Error(e) => {
-                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+                    timer.finish(&state.metrics, prompt_len, cached_tok, true);
+                    return engine_error_response(e);
                 }
             }
         }
@@ -687,6 +736,7 @@ async fn handle_chat_completions(
             }
         }
 
+        timer.finish(&state.metrics, prompt_len, cached_tok, false);
         let tools_count = tools_bg.len();
         let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
         let mut parsed = parser.feed(&raw_text);
@@ -774,25 +824,10 @@ async fn handle_chat_completions(
         let think_close_id_bg = state.think_close_id;
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_for_stream = cancel_flag.clone();
+        let prompt_ids_stream = prompt_ids;
 
         tokio::spawn(async move {
-            let tok_enc = tok_arc.clone();
-            let prompt_ids =
-                match tokio::task::spawn_blocking(move || tok_enc.encode_ids(&prompt_text)).await {
-                    Ok(Ok(ids)) => ids,
-                    Ok(Err(e)) => {
-                        let _ = tx.send(
-                            Event::default().data(format!("{{\"error\":\"tokenize: {e}\"}}")),
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = tx.send(
-                            Event::default().data(format!("{{\"error\":\"task join: {e}\"}}")),
-                        );
-                        return;
-                    }
-                };
+            let prompt_ids = prompt_ids_stream;
             let prompt_tokens = prompt_ids.len();
 
             let (token_tx, mut token_rx) = mpsc::unbounded_channel::<TokenEvent>();
@@ -853,6 +888,7 @@ async fn handle_chat_completions(
             let mut hit_stop = false;
             let mut hit_error = false;
             let mut cached_tok = 0usize;
+            let mut timer = RequestTimer::start();
             let mut completion_tokens = 0usize;
             let tools_count = tools_bg.len();
             let mut parser = OutputParser::new(&req_id_bg, pre_opened_think, tools_bg);
@@ -867,6 +903,7 @@ async fn handle_chat_completions(
                         details,
                     } => {
                         completion_tokens += 1;
+                        timer.on_token();
                         if tid == eos_id || Some(tid) == im_end_id {
                             hit_stop = true;
                             cancel_flag.store(true, Ordering::Relaxed);
@@ -967,6 +1004,7 @@ async fn handle_chat_completions(
                 }
             }
 
+            timer.finish(&state.metrics, prompt_tokens, cached_tok, hit_error);
             let finish_reason = if parser.tool_call_count() > 0 {
                 "tool_calls"
             } else if hit_stop || hit_error {
