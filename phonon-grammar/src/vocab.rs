@@ -49,8 +49,7 @@ impl TokenBitMask {
     pub fn apply_to_logits(&self, logits: &mut [f32]) {
         let n_words = self.words.len();
         let full_words = (logits.len() / 64).min(n_words);
-        for w_idx in 0..full_words {
-            let word = self.words[w_idx];
+        for (w_idx, &word) in self.words.iter().enumerate().take(full_words) {
             if word == u64::MAX {
                 continue;
             }
@@ -462,7 +461,7 @@ fn gpt2_unicode_to_byte_map() -> HashMap<char, u8> {
         }
     }
     let mut map = HashMap::with_capacity(256);
-    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+    for (b, c) in bs.into_iter().zip(cs) {
         map.insert(char::from_u32(c).unwrap(), b);
     }
     map

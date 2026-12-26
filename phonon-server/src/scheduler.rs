@@ -445,9 +445,7 @@ fn scheduler_loop_batched(
                     offset,
                     prefix_begun,
                     s.prompt_ids.len(),
-                    s.gen_opts.sampling.is_none()
-                        && s.logprobs.is_none()
-                        && !s.constraint_active(),
+                    s.gen_opts.sampling.is_none() && s.logprobs.is_none() && !s.constraint_active(),
                 )
             };
             if !prefix_begun {
@@ -764,13 +762,11 @@ fn scheduler_loop_batched(
                 (s.slot_id, last_tok)
             })
             .collect();
-        let all_greedy = decoding_indices
-            .iter()
-            .all(|&idx| {
-                active[idx].gen_opts.sampling.is_none()
-                    && active[idx].logprobs.is_none()
-                    && !active[idx].constraint_active()
-            });
+        let all_greedy = decoding_indices.iter().all(|&idx| {
+            active[idx].gen_opts.sampling.is_none()
+                && active[idx].logprobs.is_none()
+                && !active[idx].constraint_active()
+        });
 
         match engine.decode_batch_step(&items, all_greedy) {
             Ok(outs) => {

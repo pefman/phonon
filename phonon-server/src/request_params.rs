@@ -287,7 +287,12 @@ mod tests {
 
     #[test]
     fn host_sampling_params_match_previous_defaults() {
-        assert!(SamplingParams::default().to_sampling_opts().unwrap().is_none());
+        assert!(
+            SamplingParams::default()
+                .to_sampling_opts()
+                .unwrap()
+                .is_none()
+        );
         let s = SamplingParams {
             temperature: Some(0.7),
             top_p: Some(0.0),

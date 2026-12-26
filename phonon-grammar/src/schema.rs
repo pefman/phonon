@@ -908,12 +908,10 @@ impl Compiler {
         }
 
         if let Some(pat_val) = obj.get("pattern") {
-            if min_len.is_some() || max_len.is_some() {
-                if self.strict {
-                    return Err(GrammarError::UnsupportedKeyword(format!(
-                        "{hint}: combining 'pattern' with minLength/maxLength is not supported"
-                    )));
-                }
+            if (min_len.is_some() || max_len.is_some()) && self.strict {
+                return Err(GrammarError::UnsupportedKeyword(format!(
+                    "{hint}: combining 'pattern' with minLength/maxLength is not supported"
+                )));
             }
             let pat = pat_val.as_str().ok_or_else(|| {
                 GrammarError::InvalidSchema(format!("{hint}: pattern must be a string"))
@@ -997,12 +995,12 @@ impl Compiler {
             (None, None) => None,
         };
 
-        if let (Some((lo, lo_inc)), Some((hi, hi_inc))) = (lower, upper) {
-            if lo > hi || (lo == hi && (!lo_inc || !hi_inc)) {
-                return Err(GrammarError::InvalidSchema(format!(
-                    "{hint}: empty numeric range [{lo}, {hi}]"
-                )));
-            }
+        if let (Some((lo, lo_inc)), Some((hi, hi_inc))) = (lower, upper)
+            && (lo > hi || (lo == hi && (!lo_inc || !hi_inc)))
+        {
+            return Err(GrammarError::InvalidSchema(format!(
+                "{hint}: empty numeric range [{lo}, {hi}]"
+            )));
         }
 
         let name = self.fresh(&format!("{hint}_num"));
@@ -1083,7 +1081,7 @@ impl Compiler {
                         } else {
                             lo_int
                         };
-                        if interior_start <= hi_int - 1 {
+                        if interior_start < hi_int {
                             let r = compile_int_range(
                                 &mut self.g,
                                 &format!("{name}_pos_mid"),
@@ -1092,9 +1090,7 @@ impl Compiler {
                             );
                             alts.push(vec![Atom::Rule(r), Atom::Rule(opt_frac)]);
                         }
-                        if hi_inc && (hi_int as f64) == hi {
-                            alts.push(vec![Atom::Literal(hi_int.to_string().into_bytes())]);
-                        } else if (hi_int as f64) < hi {
+                        if (hi_inc && (hi_int as f64) == hi) || (hi_int as f64) < hi {
                             alts.push(vec![Atom::Literal(hi_int.to_string().into_bytes())]);
                         }
                     } else if lo_int == hi_int {

@@ -34,6 +34,19 @@
         "pack_id": "08d647911c4a0a9e0079fbab05f065fe",
         "file_sha256": "64a5f4699b17a9261c868e91680b051af97838e21514f37b355de33e1be68af8"
       }
+    ],
+    "2.4.0": [
+      {
+        "name": "qwen4-35b-a3b-nvfp4-v2",
+        "format_version": 2,
+        "file_sha256": "9f6780266b5b418bf4feb8e601216a574b8bcfa93b18bf13563aaeb5b9cc5590"
+      },
+      {
+        "name": "qwen4-35b-a3b-nvfp4-v3",
+        "format_version": 3,
+        "pack_id": "08d647911c4a0a9e0079fbab05f065fe",
+        "file_sha256": "64a5f4699b17a9261c868e91680b051af97838e21514f37b355de33e1be68af8"
+      }
     ]
   }
 }

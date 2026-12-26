@@ -7,6 +7,7 @@ use std::time::Instant;
 use phonon_codecs::bf16_to_f32;
 use phonon_kernels::DeviceBuf;
 
+use crate::constraint::TokenConstraint;
 use crate::dense::{
     ChainWorkspace, DenseMat, HcWorkspace, LinearWorkspace, bf16_slice_to_f32, hc_combine_cpu,
     hc_mix_cpu, linear_bf16_cpu, linear_bf16_gpu_dev, shared_expert_gate_up_silu_sgate_mat_dev,
@@ -38,7 +39,6 @@ use crate::prefix_cache::{
 pub use crate::prefix_cache::{PrefixCacheMode, PrefixCacheStats, common_prefix_len};
 use crate::qsa::{QsaConfig, QsaGpuWorkspace, QsaWeightsGpu, qsa_core_forward};
 use crate::registry::{LayerKind, Registry};
-use crate::constraint::TokenConstraint;
 use crate::sampling::{logits_to_top_p_probs, sample_from_probs};
 use crate::tiering::{
     ExpertProfile, MIB, ModelMemDims, NgramMode, SystemMemoryProbe, TierOpts, TierPlan,
@@ -5921,12 +5921,13 @@ impl Engine {
         let t = Instant::now();
         let mut first_ms = None;
         let mut on_token = on_token;
-        let g = self.generate_streaming_inner(prompt_ids, gen_opts, constraint, hooks, |id, lp| {
-            if first_ms.is_none() {
-                first_ms = Some(t.elapsed().as_secs_f64() * 1000.0);
-            }
-            on_token(id, lp)
-        })?;
+        let g =
+            self.generate_streaming_inner(prompt_ids, gen_opts, constraint, hooks, |id, lp| {
+                if first_ms.is_none() {
+                    first_ms = Some(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                on_token(id, lp)
+            })?;
         if prefix_trace() {
             eprintln!(
                 "prefix-trace: first_token_ms={:.2} prefill_ms={:.2}",
@@ -6167,8 +6168,7 @@ impl Engine {
                     break;
                 }
                 if use_fast_greedy {
-                    let step_fast_greedy =
-                        !constraint.as_deref().is_some_and(|c| c.is_active());
+                    let step_fast_greedy = !constraint.as_deref().is_some_and(|c| c.is_active());
                     let (out, mut rc) = self.forward_chunk_chained(
                         0,
                         &[next_id],
@@ -7330,7 +7330,9 @@ impl Engine {
                 gen_opts.sampling.clone(),
                 &mut rng_state,
                 &mut stats,
-                constraint.as_mut().map(|c| &mut **c as &mut dyn TokenConstraint),
+                constraint
+                    .as_mut()
+                    .map(|c| &mut **c as &mut dyn TokenConstraint),
             )?;
 
             let mut stopped = false;
@@ -7486,7 +7488,9 @@ impl Engine {
                 sampling,
                 Some(&sc),
                 rng_state,
-                constraint.as_mut().map(|c| &mut **c as &mut dyn TokenConstraint),
+                constraint
+                    .as_mut()
+                    .map(|c| &mut **c as &mut dyn TokenConstraint),
             );
             let end_pos = self.slots[slot_id].pos_cursor;
             state.pending_ctx_len = 0;
@@ -7621,7 +7625,9 @@ impl Engine {
                 sampling,
                 Some(&sc),
                 rng_state,
-                constraint.as_mut().map(|c| &mut **c as &mut dyn TokenConstraint),
+                constraint
+                    .as_mut()
+                    .map(|c| &mut **c as &mut dyn TokenConstraint),
             );
             emitted.push((tid, lp, vec![(tid, lp)]));
             state.pending_ctx_len = 1;
@@ -7900,8 +7906,7 @@ impl Engine {
         // gating park DFlash in long T=1 cooldowns (doubling up to 128 steps) even
         // though acceptance stayed high (~0.85-0.9) and speculation was ~1.5x faster
         // than T=1, which halved constrained decode speed on some requests.
-        let should_pause =
-            should_pause && !constraint.as_deref().is_some_and(|c| c.is_active());
+        let should_pause = should_pause && !constraint.as_deref().is_some_and(|c| c.is_active());
         if should_pause {
             if self.dflash_t1_ms_ema == 0.0 {
                 // First calibration cooldown: 16 T=1 steps measures steady-state T=1 speed.

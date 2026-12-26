@@ -347,7 +347,9 @@ fn prepare(state: &AppState, req: &ResponsesRequest) -> Result<Prepared, Respons
             other => {
                 return Err(api_error_code(
                     StatusCode::BAD_REQUEST,
-                    format!("text.format type {other:?} is not supported (expected 'text', 'json_object', or 'json_schema')"),
+                    format!(
+                        "text.format type {other:?} is not supported (expected 'text', 'json_object', or 'json_schema')"
+                    ),
                     "unsupported_parameter",
                     Some("text.format"),
                 ));
@@ -566,10 +568,7 @@ fn engine_err(msg: String) -> Response {
     }
 }
 
-pub async fn handle_responses(
-    State(state): State<AppState>,
-    Json(body): Json<Value>,
-) -> Response {
+pub async fn handle_responses(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     if let Some((param, msg)) = crate::params::check_unsupported(&body) {
         return api_error_param(
             StatusCode::BAD_REQUEST,

@@ -93,20 +93,20 @@ impl ParserState {
     pub fn plain_string_char_budget(&self, grammar: &Grammar) -> Option<Option<u16>> {
         let mut best: Option<Option<u16>> = None;
         for s in &self.stacks {
-            if let Some(f) = s.last() {
-                if f.str_sub == StrSub::Normal {
-                    let alt = &grammar.rule(f.rule).alts[f.alt as usize];
-                    if let Some(Atom::JsonString { max_len, .. }) = alt.get(f.atom as usize) {
-                        match max_len {
-                            None => return Some(None),
-                            Some(mx) => {
-                                let rem = mx.saturating_sub(f.lit_pos);
-                                if rem > 0 {
-                                    best = Some(match best {
-                                        Some(Some(cur)) => Some(cur.max(rem)),
-                                        _ => Some(rem),
-                                    });
-                                }
+            if let Some(f) = s.last()
+                && f.str_sub == StrSub::Normal
+            {
+                let alt = &grammar.rule(f.rule).alts[f.alt as usize];
+                if let Some(Atom::JsonString { max_len, .. }) = alt.get(f.atom as usize) {
+                    match max_len {
+                        None => return Some(None),
+                        Some(mx) => {
+                            let rem = mx.saturating_sub(f.lit_pos);
+                            if rem > 0 {
+                                best = Some(match best {
+                                    Some(Some(cur)) => Some(cur.max(rem)),
+                                    _ => Some(rem),
+                                });
                             }
                         }
                     }

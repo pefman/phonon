@@ -171,12 +171,15 @@ fn split_intervals(mut lo: u64, mut hi: u64, out: &mut Vec<(u64, u64)>) {
 
     while lo <= hi {
         // If lo..hi fit in one single-digit-varying block at scale pow10:
-        if lo / (pow10 * 10) == hi / (pow10 * 10) && lo % pow10 == 0 && (hi + 1) % pow10 == 0 {
+        if lo / (pow10 * 10) == hi / (pow10 * 10)
+            && lo.is_multiple_of(pow10)
+            && (hi + 1).is_multiple_of(pow10)
+        {
             out.push((lo, hi));
             break;
         }
         // Align lo up to a multiple of pow10 * 10.
-        if lo % (pow10 * 10) != 0 {
+        if !lo.is_multiple_of(pow10 * 10) {
             let step_end = ((lo / (pow10 * 10)) + 1) * (pow10 * 10) - 1;
             if step_end >= hi {
                 // Narrower block: step down by aligning inside this decade.
@@ -190,7 +193,7 @@ fn split_intervals(mut lo: u64, mut hi: u64, out: &mut Vec<(u64, u64)>) {
             break;
         }
         // Align hi down so (hi + 1) is a multiple of pow10 * 10.
-        if (hi + 1) % (pow10 * 10) != 0 {
+        if !(hi + 1).is_multiple_of(pow10 * 10) {
             let step_start = (hi / (pow10 * 10)) * (pow10 * 10);
             if step_start <= lo {
                 out.push((lo, hi));
