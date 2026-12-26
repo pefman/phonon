@@ -12,13 +12,13 @@ use crate::AppState;
 use crate::metrics::RequestTimer;
 use crate::scheduler::{SubmitRequest, TokenEvent};
 
-#[derive(Debug, Clone)]
 pub struct GenParams {
     pub req_id: String,
     pub prompt_ids: Vec<u32>,
     pub max_tokens: usize,
     pub sampling: Option<SamplingOpts>,
     pub stop_seqs: Vec<String>,
+    pub constraint: Option<Box<dyn phonon_engine::constraint::TokenConstraint>>,
 }
 
 /// Incrementally decoded generated text.
@@ -110,7 +110,7 @@ where
             cancel_flag: cancel_flag.clone(),
             queue_ticket: ticket,
             logprobs: None,
-            constraint: None,
+            constraint: params.constraint,
         })
         .map_err(GenError::Submit)?;
 

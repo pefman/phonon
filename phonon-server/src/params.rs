@@ -34,32 +34,32 @@ pub const UNSUPPORTED_PARAMS: &[(&str, UnsupportedRule, &str)] = &[
     (
         "grammar",
         UnsupportedRule::Always,
-        "grammar-constrained output is not supported",
+        "raw grammar decoding is not supported; use response_format (or text.format on /v1/responses) with json_object or json_schema instead",
     ),
     (
         "guided_json",
         UnsupportedRule::Always,
-        "structured output is not supported",
+        "use response_format (or text.format on /v1/responses) with json_object or json_schema instead",
     ),
     (
         "guided_regex",
         UnsupportedRule::Always,
-        "structured output is not supported",
+        "use response_format (or text.format on /v1/responses) with json_object or json_schema instead",
     ),
     (
         "guided_choice",
         UnsupportedRule::Always,
-        "structured output is not supported",
+        "use response_format (or text.format on /v1/responses) with json_object or json_schema instead",
     ),
     (
         "guided_grammar",
         UnsupportedRule::Always,
-        "structured output is not supported",
+        "use response_format (or text.format on /v1/responses) with json_object or json_schema instead",
     ),
     (
         "structured_outputs",
         UnsupportedRule::Always,
-        "structured output is not supported",
+        "use response_format (or text.format on /v1/responses) with json_object or json_schema instead",
     ),
 ];
 

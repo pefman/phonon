@@ -178,6 +178,7 @@ pub async fn handle_completions(
         max_tokens,
         sampling,
         stop_seqs: stop_seqs.clone(),
+        constraint: None,
     };
 
     if !stream {

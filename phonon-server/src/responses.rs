@@ -257,6 +257,7 @@ struct Prepared {
     sampling: Option<phonon_engine::engine::SamplingOpts>,
     model: String,
     tool_choice_echo: Value,
+    compiled_grammar: Option<std::sync::Arc<phonon_grammar::CompiledGrammar>>,
 }
 
 fn prepare(state: &AppState, req: &ResponsesRequest) -> Result<Prepared, Response> {
@@ -280,17 +281,7 @@ fn prepare(state: &AppState, req: &ResponsesRequest) -> Result<Prepared, Respons
             Some("store"),
         ));
     }
-    if let Some(fmt) = req.text.as_ref().and_then(|t| t.get("format")) {
-        let ty = fmt.get("type").and_then(|t| t.as_str()).unwrap_or("text");
-        if ty != "text" {
-            return Err(api_error_code(
-                StatusCode::BAD_REQUEST,
-                format!("text.format type {ty:?} is not supported"),
-                "unsupported_parameter",
-                Some("text.format"),
-            ));
-        }
-    }
+    let raw_text_format = req.text.as_ref().and_then(|t| t.get("format")).cloned();
 
     let messages = input_to_messages(req.input.as_ref(), req.instructions.as_deref())
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
@@ -333,6 +324,51 @@ fn prepare(state: &AppState, req: &ResponsesRequest) -> Result<Prepared, Respons
     .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
     apply_tool_instruction(&mut prompt_text, selection.instruction.as_deref());
 
+    let normalized_rf = if let Some(fmt) = raw_text_format {
+        let ty = fmt.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+        match ty {
+            "text" => Some(json!({"type": "text"})),
+            "json_object" => Some(json!({"type": "json_object"})),
+            "json_schema" => {
+                if fmt.get("json_schema").is_some() {
+                    Some(fmt)
+                } else {
+                    let mut inner = serde_json::Map::new();
+                    if let Some(obj) = fmt.as_object() {
+                        for (k, v) in obj {
+                            if k != "type" {
+                                inner.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    Some(json!({"type": "json_schema", "json_schema": Value::Object(inner)}))
+                }
+            }
+            other => {
+                return Err(api_error_code(
+                    StatusCode::BAD_REQUEST,
+                    format!("text.format type {other:?} is not supported (expected 'text', 'json_object', or 'json_schema')"),
+                    "unsupported_parameter",
+                    Some("text.format"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let compiled_grammar = crate::structured::compile_request_response_format(
+        normalized_rf.as_ref(),
+        !selection.tools.is_empty(),
+    )
+    .map_err(|msg| {
+        api_error_code(
+            StatusCode::BAD_REQUEST,
+            msg,
+            "invalid_value",
+            Some("text.format"),
+        )
+    })?;
+
     Ok(Prepared {
         prompt_text,
         tools: selection.tools,
@@ -365,6 +401,7 @@ fn prepare(state: &AppState, req: &ResponsesRequest) -> Result<Prepared, Respons
         })?,
         model: req.model.clone().unwrap_or_else(|| state.model_id.clone()),
         tool_choice_echo: req.tool_choice.clone().unwrap_or(json!("auto")),
+        compiled_grammar,
     })
 }
 
@@ -575,12 +612,26 @@ pub async fn handle_responses(
     let created = now_unix();
     let stream = req.stream.unwrap_or(false);
     let parallel = req.parallel_tool_calls.unwrap_or(true);
+    let mut stop_token_ids = vec![state.eos_token_id];
+    if let Some(im_end) = state.im_end_id
+        && !stop_token_ids.contains(&im_end)
+    {
+        stop_token_ids.push(im_end);
+    }
+    let constraint = crate::structured::build_constraint(
+        p.compiled_grammar,
+        state.vocab_index.clone(),
+        stop_token_ids,
+        p.pre_opened_think,
+        state.think_close_id,
+    );
     let params = GenParams {
         req_id: ids.resp.clone(),
         prompt_ids,
         max_tokens: p.max_tokens,
         sampling: p.sampling,
         stop_seqs: Vec::new(),
+        constraint,
     };
 
     if !stream {
