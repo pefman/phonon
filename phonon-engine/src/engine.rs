@@ -291,6 +291,7 @@ pub struct Engine {
     dflash: Option<DFlash2Runtime>,
     dflash_last_captured_len: usize,
     dflash_last_captured_end_pos: usize,
+    dflash_last_captured_slot: Option<usize>,
     /// Rolling steady-state T=1 decode step wall-clock time (ms) measured on this engine.
     dflash_t1_ms_ema: f64,
     /// Number of T=1 decode steps timed so far (first 2 skipped to avoid CUDA-graph capture noise).
@@ -327,7 +328,11 @@ impl Engine {
         macro_rules! dbg_mark {
             ($name:expr) => {
                 if dbg {
-                    eprintln!("load timing: {} at {:.1} ms", $name, t_dbg.elapsed().as_secs_f64() * 1000.0);
+                    eprintln!(
+                        "load timing: {} at {:.1} ms",
+                        $name,
+                        t_dbg.elapsed().as_secs_f64() * 1000.0
+                    );
                 }
             };
         }
@@ -978,10 +983,9 @@ impl Engine {
             reg,
             weights,
             tok: match tok_loader {
-                Some(Ok(h)) => Some(
-                    h.join()
-                        .map_err(|_| EngineError::Invalid("tokenizer loader thread panicked".into()))??,
-                ),
+                Some(Ok(h)) => Some(h.join().map_err(|_| {
+                    EngineError::Invalid("tokenizer loader thread panicked".into())
+                })??),
                 Some(Err(dir)) => Some(Tok::load(&dir)?),
                 None => None,
             },
@@ -1010,6 +1014,7 @@ impl Engine {
             dflash: dflash_runtime,
             dflash_last_captured_len: 0,
             dflash_last_captured_end_pos: 0,
+            dflash_last_captured_slot: None,
             dflash_t1_ms_ema: 0.0,
             dflash_t1_samples: 0,
             prefix_cache: RadixPrefixCache::default(),
@@ -1266,8 +1271,8 @@ impl Engine {
             .set_budgets(ram_budget_bytes, vram_budget_bytes);
     }
 
-    fn prefix_kv_specs(&self) -> Vec<KvLayerSpec> {
-        self.slots[0]
+    fn prefix_kv_specs(&self, slot_id: usize) -> Vec<KvLayerSpec> {
+        self.slots[slot_id]
             .kv_caches_gpu
             .iter()
             .flatten()
@@ -1275,9 +1280,24 @@ impl Engine {
             .collect()
     }
 
-    /// Capture every deferred KV edge from slot 0's live KV cache (no-op when none pending).
-    fn prefix_flush_kv(&mut self) -> EngineResult<()> {
-        if !self.prefix_cache.has_pending_kv() {
+    /// Whether the GPU chain and workspaces required by the prefix cache are active.
+    pub fn prefix_usable(&self) -> bool {
+        self.chain_ws.is_some()
+            && self.expert_pool.is_some()
+            && self
+                .slots
+                .first()
+                .is_some_and(|s| s.ple_state_gpu.is_some())
+            && self.ple_weights_gpu.is_some()
+            && self.gdn_ws.is_some()
+            && self.qsa_ws.is_some()
+            && self.moe_ws.is_some()
+            && self.hc_ws.is_some()
+    }
+
+    /// Capture every deferred KV edge owned by `slot_id` from its live KV cache.
+    fn prefix_flush_kv_slot(&mut self, slot_id: usize) -> EngineResult<()> {
+        if !self.prefix_cache.has_pending_kv_for_slot(slot_id) {
             return Ok(());
         }
         let Some(chain) = self.chain_ws.as_ref() else {
@@ -1285,27 +1305,67 @@ impl Engine {
         };
         let stream = &chain.stream;
         let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
-        let specs = self.prefix_kv_specs();
-        let kv_caches = &self.slots[0].kv_caches_gpu;
-        self.prefix_cache.flush_pending_kv(
+        let specs = self.prefix_kv_specs(slot_id);
+        let slots = &self.slots;
+        self.prefix_cache.flush_pending_kv_for_slot(
+            slot_id,
             &specs,
             self.prefill_chunk,
             Some(stream),
-            |start, end, dst| {
-                capture_kv_slice_async(kv_caches, start, end, dst, stream)?;
+            |owner_sid, start, end, dst| {
+                capture_kv_slice_async(&slots[owner_sid].kv_caches_gpu, start, end, dst, stream)?;
                 phonon_kernels::stream_sync(stream).map_err(map_err)
             },
         )
     }
 
-    /// Reset slot 0 for a new prompt and restore the deepest cached snapshot whose boundary
+    /// Materialize any deferred KV edges along `path` from whichever active slot owns each edge.
+    fn prefix_flush_kv_path(&mut self, path: &[NodeId]) -> EngineResult<()> {
+        if !self.prefix_cache.has_pending_kv_on_path(path) {
+            return Ok(());
+        }
+        let Some(chain) = self.chain_ws.as_ref() else {
+            return Ok(());
+        };
+        let stream = &chain.stream;
+        let map_err = |e: phonon_kernels::CudaError| EngineError::Cuda(e.to_string());
+        let specs = self.prefix_kv_specs(0);
+        let slots = &self.slots;
+        self.prefix_cache.flush_pending_kv_for_path(
+            path,
+            &specs,
+            self.prefill_chunk,
+            Some(stream),
+            |owner_sid, start, end, dst| {
+                capture_kv_slice_async(&slots[owner_sid].kv_caches_gpu, start, end, dst, stream)?;
+                phonon_kernels::stream_sync(stream).map_err(map_err)
+            },
+        )
+    }
+
+    /// Capture every deferred KV edge from slot 0's live KV cache (no-op when none pending).
+    fn prefix_flush_kv(&mut self) -> EngineResult<()> {
+        self.prefix_flush_kv_slot(0)
+    }
+
+    /// Reset `slot_id` for a new prompt and restore the deepest cached snapshot whose boundary
     /// lies within the matched radix prefix (and strictly before the prompt end). Returns the
     /// number of prompt tokens that no longer need prefill.
-    fn prefix_begin(&mut self, prompt: &[u32], usable: bool) -> EngineResult<usize> {
-        // Materialize deferred KV edges while slot 0 still holds the previous request's KV.
-        self.prefix_flush_kv()?;
-        let prev_slot0 = std::mem::take(&mut self.prefix_cache.slot0_tokens);
-        self.reset_state_keep_prefix();
+    fn prefix_begin_slot(
+        &mut self,
+        slot_id: usize,
+        prompt: &[u32],
+        usable: bool,
+    ) -> EngineResult<usize> {
+        // Materialize deferred KV edges owned by this slot before overwriting its KV cache.
+        self.prefix_flush_kv_slot(slot_id)?;
+        let prev_resident = self.prefix_cache.take_slot_resident_tokens(slot_id);
+        self.prefix_cache.unpin_slot(slot_id);
+        if slot_id == 0 && self.opts.max_running == 1 {
+            self.reset_state_keep_prefix();
+        } else {
+            self.reset_slot_inner(slot_id, false);
+        }
         let mut start = 0usize;
         let mode = self.prefix_cache_mode;
         if usable && mode.is_enabled() {
@@ -1313,40 +1373,132 @@ impl Engine {
                 self.prefix_cache
                     .match_prefix(prompt, self.prefill_chunk, mode)
             {
-                let resident = common_prefix_len(&prev_slot0, prompt).min(boundary);
-                let tr = Instant::now();
-                if let Err(e) = self.prefix_restore_node(target_id, boundary, resident) {
-                    self.prefix_cache.invalidate();
-                    self.reset_state_keep_prefix();
-                    return Err(e);
-                }
                 let path = self.prefix_cache.path_to(target_id);
-                self.prefix_cache.touch_path(&path);
-                start = boundary;
-                if prefix_trace() {
-                    eprintln!(
-                        "prefix-trace: restore boundary={} resident={} kv_dma_tok={} new_tok={} restore_ms={:.2}",
-                        start,
-                        resident,
-                        start.saturating_sub(resident),
-                        prompt.len() - start,
-                        tr.elapsed().as_secs_f64() * 1000.0
-                    );
+                // If another active slot owns a deferred KV edge along this path, capture it now.
+                self.prefix_flush_kv_path(&path)?;
+                let resident = common_prefix_len(&prev_resident, prompt).min(boundary);
+                let tr = Instant::now();
+                match self.prefix_restore_node_slot(slot_id, target_id, boundary, resident) {
+                    Ok(()) => {
+                        let path = self.prefix_cache.path_to(target_id);
+                        self.prefix_cache.touch_path(&path);
+                        self.prefix_cache.pin_slot(slot_id, target_id);
+                        start = boundary;
+                        if prefix_trace() {
+                            eprintln!(
+                                "prefix-trace: slot={} restore boundary={} resident={} kv_dma_tok={} new_tok={} restore_ms={:.2}",
+                                slot_id,
+                                start,
+                                resident,
+                                start.saturating_sub(resident),
+                                prompt.len() - start,
+                                tr.elapsed().as_secs_f64() * 1000.0
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if self.opts.max_running == 1 {
+                            self.prefix_cache.invalidate();
+                            self.reset_state_keep_prefix();
+                            return Err(e);
+                        }
+                        // In batched mode, never invalidate the shared cache while other slots may
+                        // be running; reset only this slot and fall back to cold prefill.
+                        self.reset_slot_inner(slot_id, false);
+                        start = 0;
+                    }
                 }
             }
-            self.prefix_cache.active_tokens = prompt.to_vec();
-            self.prefix_cache.slot0_tokens = prompt[..start].to_vec();
+            self.prefix_cache
+                .set_slot_active_tokens(slot_id, prompt.to_vec());
+            self.prefix_cache
+                .set_slot_resident_tokens(slot_id, prompt[..start].to_vec());
         } else {
-            self.prefix_cache.active_tokens.clear();
-            self.prefix_cache.slot0_tokens.clear();
+            self.prefix_cache.clear_slot_active_tokens(slot_id);
+            self.prefix_cache.clear_slot_resident_tokens(slot_id);
         }
         self.prefix_hit
             .store(start, std::sync::atomic::Ordering::Relaxed);
         Ok(start)
     }
 
-    fn prefix_restore_node(
+    fn prefix_begin(&mut self, prompt: &[u32], usable: bool) -> EngineResult<usize> {
+        self.prefix_begin_slot(0, prompt, usable)
+    }
+
+    /// Public batched-scheduler entry: reset `slot_id` without invalidating the shared prefix
+    /// cache, restore the longest cached prefix for `prompt_ids`, and return cached token count.
+    pub fn begin_slot_prefix(&mut self, slot_id: usize, prompt_ids: &[u32]) -> EngineResult<usize> {
+        if slot_id >= self.slots.len() {
+            return Err(EngineError::Invalid(format!(
+                "begin_slot_prefix: slot_id {slot_id} out of range (max_running={})",
+                self.slots.len()
+            )));
+        }
+        let usable = self.prefix_usable();
+        self.prefix_begin_slot(slot_id, prompt_ids, usable)
+    }
+
+    /// Public batched-scheduler entry: record a prefix snapshot on `slot_id` at `boundary`
+    /// when eligible under `prefix_cache_mode`, and keep slot-local KV residency up to date.
+    pub fn snapshot_slot_prefix(&mut self, slot_id: usize, boundary: usize) -> EngineResult<()> {
+        if slot_id >= self.slots.len() || !self.prefix_cache_mode.is_enabled() {
+            return Ok(());
+        }
+        let usable = self.prefix_usable();
+        if !usable {
+            return Ok(());
+        }
+        if prefix_restorable(boundary, self.prefill_chunk, self.prefix_cache_mode) {
+            self.prefix_snapshot_slot(slot_id, boundary)?;
+        } else if boundary > 0 && boundary <= self.prefix_cache.slot_active_tokens(slot_id).len() {
+            let toks = self.prefix_cache.slot_active_tokens(slot_id)[..boundary].to_vec();
+            self.prefix_cache.set_slot_resident_tokens(slot_id, toks);
+        }
+        Ok(())
+    }
+
+    /// Public batched-scheduler entry: finalize `slot_id` on completion, cancellation, or error.
+    /// In Fast mode on clean completion, captures a post-reply snapshot; then flushes deferred KV
+    /// owned by `slot_id`, unpins `slot_id`, and resets only `slot_id` (preserving the cache).
+    pub fn finish_slot_prefix(
         &mut self,
+        slot_id: usize,
+        full_tokens: Option<&[u32]>,
+        had_error: bool,
+    ) -> EngineResult<()> {
+        if slot_id >= self.slots.len() {
+            return Ok(());
+        }
+        if !had_error
+            && self.prefix_usable()
+            && self.prefix_cache_mode == PrefixCacheMode::Fast
+            && let Some(toks) = full_tokens
+        {
+            let pos = self.slots[slot_id].pos_cursor;
+            if pos > 0 && pos <= toks.len() {
+                self.prefix_cache
+                    .set_slot_active_tokens(slot_id, toks[..pos].to_vec());
+                self.prefix_snapshot_slot(slot_id, pos)?;
+            }
+        }
+        self.prefix_flush_kv_slot(slot_id)?;
+        self.prefix_cache.unpin_slot(slot_id);
+        self.prefix_cache.clear_slot_active_tokens(slot_id);
+        if had_error {
+            self.prefix_cache.clear_slot_resident_tokens(slot_id);
+        }
+        self.reset_slot_inner(slot_id, false);
+        if self.prefix_cache_mode.is_enabled() {
+            let rec_bytes = self.prefix_state_bytes();
+            self.prefix_cache.replenish_recurrent(rec_bytes);
+        }
+        Ok(())
+    }
+
+    fn prefix_restore_node_slot(
+        &mut self,
+        slot_id: usize,
         target_id: NodeId,
         boundary: usize,
         resident: usize,
@@ -1359,9 +1511,29 @@ impl Engine {
         };
         let stream = &chain.stream;
         let path = self.prefix_cache.path_to(target_id);
-        let slot = &mut self.slots[0];
+        let specs = self.prefix_kv_specs(slot_id);
 
-        // 1. Restore any KV edge along the radix path that is not already resident in slot 0 VRAM.
+        // Verify recurrent snapshot and every required KV edge exist before mutating slot state.
+        if self.prefix_cache.node_recurrent(target_id).is_none() {
+            return Err(EngineError::Invalid(
+                "missing recurrent snapshot on target node".into(),
+            ));
+        }
+        for &nid in &path {
+            if let Some((start, end)) = self.prefix_cache.node_edge_range(nid)
+                && end > resident
+                && crate::prefix_cache::kv_slice_total_bytes(&specs, start, end) > 0
+                && self.prefix_cache.node_kv(nid).is_none()
+            {
+                return Err(EngineError::Invalid(
+                    "missing KV slice on prefix path".into(),
+                ));
+            }
+        }
+
+        let slot = &mut self.slots[slot_id];
+
+        // 1. Restore any KV edge along the radix path that is not already resident in this slot's VRAM.
         for &nid in &path {
             if let Some(kv_slice) = self.prefix_cache.node_kv(nid)
                 && kv_slice.end > resident
@@ -1421,20 +1593,22 @@ impl Engine {
         n
     }
 
-    /// Snapshot slot 0's recurrent state and incremental KV edge at boundary into the radix
+    /// Snapshot `slot_id`'s recurrent state and incremental KV edge at boundary into the radix
     /// prefix cache. Allocation failure only skips the snapshot (the cache is an optimization).
-    fn prefix_snapshot(&mut self, boundary: usize) -> EngineResult<()> {
+    fn prefix_snapshot_slot(&mut self, slot_id: usize, boundary: usize) -> EngineResult<()> {
         if !self.prefix_cache_mode.is_enabled() || self.prefix_cache.is_disabled_by_budget() {
             return Ok(());
         }
-        if boundary == 0 || boundary > self.prefix_cache.active_tokens.len() {
+        if boundary == 0 || boundary > self.prefix_cache.slot_active_tokens(slot_id).len() {
             return Ok(());
         }
-        // Slot 0 VRAM KV now holds active_tokens[..boundary].
-        self.prefix_cache.slot0_tokens = self.prefix_cache.active_tokens[..boundary].to_vec();
+        // Slot VRAM KV now holds active_tokens[..boundary].
+        let resident_toks = self.prefix_cache.slot_active_tokens(slot_id)[..boundary].to_vec();
+        self.prefix_cache
+            .set_slot_resident_tokens(slot_id, resident_toks);
         if self
             .prefix_cache
-            .has_snapshot(&self.prefix_cache.active_tokens, boundary)
+            .has_snapshot(self.prefix_cache.slot_active_tokens(slot_id), boundary)
         {
             return Ok(());
         }
@@ -1452,7 +1626,7 @@ impl Engine {
         };
         let stream = &chain.stream;
         phonon_kernels::stream_sync(stream).map_err(map_err)?;
-        let slot = &self.slots[0];
+        let slot = &self.slots[slot_id];
         let mut off = 0usize;
         for s in slot.gdn_states_gpu.iter().flatten() {
             let c = s.conv_state.len_bytes();
@@ -1474,11 +1648,12 @@ impl Engine {
         }
         phonon_kernels::stream_sync(stream).map_err(map_err)?;
         let ngram = slot.ple_state.ngram_context.clone();
-        let specs = self.prefix_kv_specs();
-        let tokens = self.prefix_cache.active_tokens.clone();
+        let specs = self.prefix_kv_specs(slot_id);
+        let tokens = self.prefix_cache.slot_active_tokens(slot_id).to_vec();
         let chunk = self.prefill_chunk;
-        let kv_caches = &self.slots[0].kv_caches_gpu;
+        let slots = &self.slots;
         self.prefix_cache.insert_snapshot(
+            slot_id,
             &tokens,
             boundary,
             RecurrentSnap {
@@ -1488,11 +1663,15 @@ impl Engine {
             &specs,
             chunk,
             Some(stream),
-            |start, end, dst| {
-                capture_kv_slice_async(kv_caches, start, end, dst, stream)?;
+            |owner_sid, start, end, dst| {
+                capture_kv_slice_async(&slots[owner_sid].kv_caches_gpu, start, end, dst, stream)?;
                 phonon_kernels::stream_sync(stream).map_err(map_err)
             },
         )
+    }
+
+    fn prefix_snapshot(&mut self, boundary: usize) -> EngineResult<()> {
+        self.prefix_snapshot_slot(0, boundary)
     }
 
     pub fn prefill_chunk_size(&self) -> usize {
@@ -1510,8 +1689,12 @@ impl Engine {
     }
 
     fn reset_slot_inner(&mut self, slot_id: usize, invalidate_prefix: bool) {
-        if slot_id == 0 && invalidate_prefix {
-            self.prefix_cache.invalidate();
+        if invalidate_prefix {
+            if slot_id == 0 {
+                self.prefix_cache.invalidate();
+            } else {
+                self.prefix_cache.clear_slot_tracking(slot_id);
+            }
         }
         let slot = &mut self.slots[slot_id];
         for s in slot.gdn_states.iter_mut().flatten() {
@@ -1867,7 +2050,7 @@ impl Engine {
             for &b in snap_boundaries {
                 if self
                     .prefix_cache
-                    .has_snapshot(&self.prefix_cache.active_tokens, b)
+                    .has_snapshot(self.prefix_cache.slot_active_tokens(slot_id), b)
                 {
                     continue;
                 }
@@ -2720,27 +2903,30 @@ impl Engine {
         if let Some(df) = self.dflash.as_ref() {
             self.dflash_last_captured_len = last_chunk_len.min(df.max_taps_tokens);
             self.dflash_last_captured_end_pos = slot.pos_cursor;
+            self.dflash_last_captured_slot = Some(slot_id);
         }
 
         // Finalize any captured prefix snapshots (KV is append-only across micro-chunks,
         // so we capture each new edge's KV slice now after all layers finished).
         if !pending_snaps.is_empty() {
             phonon_kernels::stream_sync(&chain.stream).map_err(map_err)?;
-            let specs: Vec<KvLayerSpec> = slot
+            let specs: Vec<KvLayerSpec> = self.slots[slot_id]
                 .kv_caches_gpu
                 .iter()
                 .flatten()
                 .map(KvLayerSpec::from_kv)
                 .collect();
-            let tokens = self.prefix_cache.active_tokens.clone();
+            let tokens = self.prefix_cache.slot_active_tokens(slot_id).to_vec();
             let chunk_grid = self.prefill_chunk;
             let stream = &chain.stream;
-            let kv_caches = &slot.kv_caches_gpu;
+            let slots = &self.slots;
             for (boundary, buf, ngram) in pending_snaps {
                 if boundary <= tokens.len() {
-                    self.prefix_cache.slot0_tokens = tokens[..boundary].to_vec();
+                    self.prefix_cache
+                        .set_slot_resident_tokens(slot_id, tokens[..boundary].to_vec());
                 }
                 self.prefix_cache.insert_snapshot(
+                    slot_id,
                     &tokens,
                     boundary,
                     RecurrentSnap {
@@ -2750,8 +2936,14 @@ impl Engine {
                     &specs,
                     chunk_grid,
                     Some(stream),
-                    |start, end, dst| {
-                        capture_kv_slice_async(kv_caches, start, end, dst, stream)?;
+                    |owner_sid, start, end, dst| {
+                        capture_kv_slice_async(
+                            &slots[owner_sid].kv_caches_gpu,
+                            start,
+                            end,
+                            dst,
+                            stream,
+                        )?;
                         phonon_kernels::stream_sync(stream).map_err(map_err)
                     },
                 )?;
@@ -2993,9 +3185,10 @@ impl Engine {
         drop(ephemeral_macro_ws);
         if prefix_usable
             && self.prefix_cache_mode.is_enabled()
-            && chunk_end <= self.prefix_cache.active_tokens.len()
+            && chunk_end <= self.prefix_cache.slot_active_tokens(0).len()
         {
-            self.prefix_cache.slot0_tokens = self.prefix_cache.active_tokens[..chunk_end].to_vec();
+            let toks = self.prefix_cache.slot_active_tokens(0)[..chunk_end].to_vec();
+            self.prefix_cache.set_slot_resident_tokens(0, toks);
         }
         Ok(Some((last_out, routed_all)))
     }
@@ -3810,6 +4003,7 @@ impl Engine {
             if let Some(df) = self.dflash.as_ref() {
                 self.dflash_last_captured_len = t.min(df.max_taps_tokens);
                 self.dflash_last_captured_end_pos = slot.pos_cursor + t;
+                self.dflash_last_captured_slot = Some(slot_id);
             }
 
             if is_dflash_verify {
@@ -3961,8 +4155,8 @@ impl Engine {
             && pool.can_tiered_device_plan()
             && moe_ws.can_use_tiered_nosync(t);
         // Run the GPU hit planner on a side stream so it overlaps the shared expert.
-        let plan_side = use_tiered_nosync
-            && std::env::var("PHONON_PLAN_SIDE").ok().as_deref() != Some("0");
+        let plan_side =
+            use_tiered_nosync && std::env::var("PHONON_PLAN_SIDE").ok().as_deref() != Some("0");
         if use_tiered_nosync {
             pool.flush_vram_ptr_patches(&chain.stream)?;
         }
@@ -4488,15 +4682,21 @@ impl Engine {
                     // GPU-side hit planner writes VRAM hit descriptors + mapped host status (seq)
                     // WITHOUT stopping the GPU; immediately enqueue shared_expert + hit MoE!
                     if plan_side {
-                        moe_ws.fork_tiered_hit_plan(pool, li, &chain.routed_ids_dev, t, &chain.stream)?;
+                        moe_ws.fork_tiered_hit_plan(
+                            pool,
+                            li,
+                            &chain.routed_ids_dev,
+                            t,
+                            &chain.stream,
+                        )?;
                     } else {
-                    moe_ws.launch_tiered_hit_plan_dev(
-                        pool,
-                        li,
-                        &chain.routed_ids_dev,
-                        t,
-                        &chain.stream,
-                    )?;
+                        moe_ws.launch_tiered_hit_plan_dev(
+                            pool,
+                            li,
+                            &chain.routed_ids_dev,
+                            t,
+                            &chain.stream,
+                        )?;
                     }
                     if t <= 16 && (h & 7) == 0 {
                         shared_expert_gate_up_silu_sgate_mat_dev(
@@ -4564,7 +4764,12 @@ impl Engine {
                     if plan_side {
                         moe_ws.join_tiered_hit_plan(&chain.stream)?;
                     }
-                    moe_ws.launch_tiered_hit_moe_dev(&chain.block_in_dev, pool.all_gate_up_same_in_scale(), t, &chain.stream)?;
+                    moe_ws.launch_tiered_hit_moe_dev(
+                        &chain.block_in_dev,
+                        pool.all_gate_up_same_in_scale(),
+                        t,
+                        &chain.stream,
+                    )?;
                 } else {
                     phonon_kernels::router_topk_softmax_mapped_dev(
                         &chain.router_logits_dev,
@@ -4840,6 +5045,7 @@ impl Engine {
         if let Some(df) = self.dflash.as_ref() {
             self.dflash_last_captured_len = t.min(df.max_taps_tokens);
             self.dflash_last_captured_end_pos = slot.pos_cursor + t;
+            self.dflash_last_captured_slot = Some(slot_id);
         }
 
         if is_dflash_verify {
@@ -5631,7 +5837,7 @@ impl Engine {
             if pos > prompt_ids.len() && pos <= prompt_ids.len() + g.token_ids.len() {
                 let mut toks = prompt_ids.to_vec();
                 toks.extend_from_slice(&g.token_ids[..pos - prompt_ids.len()]);
-                self.prefix_cache.active_tokens = toks;
+                self.prefix_cache.set_slot_active_tokens(0, toks);
                 self.prefix_snapshot(pos)?;
             }
         }
@@ -6835,6 +7041,13 @@ impl Engine {
         &mut self,
         slot_id: usize,
     ) -> EngineResult<SoloDFlashState> {
+        if self.dflash_last_captured_slot != Some(slot_id)
+            || self.dflash_last_captured_end_pos != self.slots[slot_id].pos_cursor
+        {
+            return Err(EngineError::Invalid(
+                "dflash tap capture does not match slot".into(),
+            ));
+        }
         let cap_len = self.dflash_last_captured_len;
         let end_pos = self.dflash_last_captured_end_pos;
         if cap_len > 0 {

@@ -4,6 +4,9 @@ All notable changes to Phonon are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- **Prompt-prefix cache with continuous batching:** the prompt-prefix cache now works with `--max-running` above 1. Each concurrent sequence tracks its own cached prefix, and all sequences share one cache, so requests that share a prompt prefix reuse it while running side by side. Snapshots taken by one sequence can be restored by another, including chunk-boundary snapshots made while the first request is still prefilling. Sequences still running are protected from cache eviction. With `--max-running 1` (the default), output and speed are unchanged.
+
 ## [2.3.0] - 2026-12-25
 
 ### Added

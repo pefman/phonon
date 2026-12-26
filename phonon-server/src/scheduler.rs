@@ -174,13 +174,15 @@ fn scheduler_loop_solo(
 }
 
 enum SlotPhase {
-    Prefilling { offset: usize },
+    Prefilling { offset: usize, prefix_begun: bool },
     Decoding { last_tok: u32, generated: usize },
 }
 
 struct ActiveSlot {
     slot_id: usize,
     prompt_ids: Vec<u32>,
+    generated_ids: Vec<u32>,
+    cached_tokens: usize,
     gen_opts: GenerateOpts,
     stop_token_ids: Vec<u32>,
     token_tx: tokio_mpsc::UnboundedSender<TokenEvent>,
@@ -207,6 +209,7 @@ impl ActiveSlot {
         if self.is_cancelled() {
             return false;
         }
+        self.generated_ids.push(token_id);
         self.rp.token();
         if self
             .token_tx
@@ -228,6 +231,16 @@ fn finish_slot(
     err: Option<String>,
 ) {
     let sid = slot.slot_id;
+    let cancelled = slot.is_cancelled();
+    let had_error = err.is_some();
+    let full_tokens = if !had_error && !cancelled && !slot.generated_ids.is_empty() {
+        let mut toks = Vec::with_capacity(slot.prompt_ids.len() + slot.generated_ids.len());
+        toks.extend_from_slice(&slot.prompt_ids);
+        toks.extend_from_slice(&slot.generated_ids);
+        Some(toks)
+    } else {
+        None
+    };
     slot.rp.finish();
     match err {
         None => {
@@ -237,7 +250,7 @@ fn finish_slot(
             let _ = slot.token_tx.send(TokenEvent::Error(msg));
         }
     }
-    engine.reset_slot(sid);
+    let _ = engine.finish_slot_prefix(sid, full_tokens.as_deref(), had_error);
     if dflash_state.as_ref().is_some_and(|d| d.slot_id == sid) {
         *dflash_state = None;
     }
@@ -321,22 +334,22 @@ fn scheduler_loop_batched(
                 req.stop_token_ids.push(eos_id);
             }
             let slot_id = free_slots.pop_front().unwrap();
-            engine.reset_slot(slot_id);
             let rng_state = req.gen_opts.sampling.map(|s| s.seed.max(1)).unwrap_or(1);
             let rp = progress.begin(req.queue_ticket, req.prompt_ids.len());
-            // Create a dummy QueueTicket? No, req.queue_ticket was moved into progress.begin;
-            // we can't move req after moving one field unless we store the rest or pass a dummy.
-            // Wait: let's destructure or Option-wrap queue_ticket? Better: ActiveSlot doesn't need req.queue_ticket!
-            // (See SubmitRequest: we'll take a dummy or destructure cleanly below.)
             active.push(ActiveSlot {
                 slot_id,
                 prompt_ids: req.prompt_ids,
+                generated_ids: Vec::new(),
+                cached_tokens: 0,
                 gen_opts: req.gen_opts,
                 stop_token_ids: req.stop_token_ids,
                 token_tx: req.token_tx,
                 cancel_flag: req.cancel_flag,
                 rp,
-                phase: SlotPhase::Prefilling { offset: 0 },
+                phase: SlotPhase::Prefilling {
+                    offset: 0,
+                    prefix_begun: false,
+                },
                 rng_state,
             });
         }
@@ -358,26 +371,59 @@ fn scheduler_loop_batched(
             } else {
                 full_prefill_chunk
             };
-            let (slot_id, offset, prompt_len, fast_greedy) = {
+            let (slot_id, mut offset, prefix_begun, prompt_len, fast_greedy) = {
                 let s = &active[pidx];
-                let SlotPhase::Prefilling { offset } = s.phase else {
+                let SlotPhase::Prefilling {
+                    offset,
+                    prefix_begun,
+                } = s.phase
+                else {
                     unreachable!()
                 };
                 (
                     s.slot_id,
                     offset,
+                    prefix_begun,
                     s.prompt_ids.len(),
                     s.gen_opts.sampling.is_none(),
                 )
             };
-            let end = (offset + chunk_limit).min(prompt_len);
+            if !prefix_begun {
+                match engine.begin_slot_prefix(slot_id, &active[pidx].prompt_ids) {
+                    Ok(cached) => {
+                        offset = cached;
+                        active[pidx].cached_tokens = cached;
+                        active[pidx].phase = SlotPhase::Prefilling {
+                            offset: cached,
+                            prefix_begun: true,
+                        };
+                        prefill_counter.store(cached, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        let failed = active.remove(pidx);
+                        finish_slot(
+                            &mut engine,
+                            &mut free_slots,
+                            &mut dflash_state,
+                            failed,
+                            Some(format!("prefix restore: {e}")),
+                        );
+                        continue;
+                    }
+                }
+            }
+            let end = ((offset / chunk_limit + 1) * chunk_limit).min(prompt_len);
             let is_last = end == prompt_len;
             let chunk_vec = active[pidx].prompt_ids[offset..end].to_vec();
 
             match engine.prefill_slot_chunk(slot_id, &chunk_vec, is_last, fast_greedy) {
                 Ok(maybe_out) => {
                     prefill_counter.store(end, Ordering::Relaxed);
+                    let _ = engine.snapshot_slot_prefix(slot_id, end);
                     if is_last {
+                        let _ = active[pidx].token_tx.send(TokenEvent::Prefilled {
+                            cached_tokens: active[pidx].cached_tokens,
+                        });
                         let step_out = maybe_out.expect("last prefill chunk must return StepOut");
                         let (tok_id, lp) = {
                             let s = &mut active[pidx];
@@ -402,7 +448,10 @@ fn scheduler_loop_batched(
                             };
                         }
                     } else {
-                        active[pidx].phase = SlotPhase::Prefilling { offset: end };
+                        active[pidx].phase = SlotPhase::Prefilling {
+                            offset: end,
+                            prefix_begun: true,
+                        };
                     }
                 }
                 Err(e) => {

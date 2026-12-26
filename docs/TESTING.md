@@ -158,6 +158,11 @@ Verified in `phonon-engine/tests/prefix_cache.rs` (run serially under `/tmp/phon
     - *Cold `chunk=512` vs `chunk=2048` (`--prefix-cache off`):* mean KLD `0.0898`, Top-1 `88.03%`, PPL ratio `0.9823`.
   - **Gate thresholds:** `live_vs_restore_max_kld < 1e-7`, `PPL_warm / PPL_cold <= 1.010`, and `mean_kld <= cold_split_kld + 0.02`.
 
+- **Batched prefix cache (`--max-running` > 1):** three more tests in the same file cover the prefix cache under continuous batching:
+  - `prefix_cache_batched_exact_bit_identical`: with `--prefix-cache exact` and several slots, a restored prefix gives greedy output bit-identical to cold prefill, including a partial chunk-boundary hit and reuse of a prefix cached by a different slot.
+  - `prefix_cache_batched_cancel_eviction_and_fast`: cancellation and slot reuse leave no stale state, eviction never drops a prefix that a running slot still uses, and `fast` mode hits across slots.
+  - `prefix_cache_batched_dflash_transition`: with DFlash 2, output stays identical when the number of active slots changes between 1 and 2 and prefix hits happen in between.
+
 ## 7. Governance & decision log
 
 - **Changing any gate limit or tier requires explicit owner sign-off** (PLAN.md §9.5).
